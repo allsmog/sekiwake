@@ -98,7 +98,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Attest build provenance for release artifacts
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/sekiwake-*.tar.gz
@@ -223,7 +223,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
       - name: Attest build provenance for container image
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/allsmog/${{ matrix.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
