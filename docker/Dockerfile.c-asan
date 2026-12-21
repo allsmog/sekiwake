@@ -1,0 +1,41 @@
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        autoconf \
+        automake \
+        binutils \
+        bison \
+        ca-certificates \
+        clang \
+        cmake \
+        flex \
+        libc6-dev \
+        libclang-rt-18-dev \
+        libstdc++-13-dev \
+        libtool \
+        llvm \
+        make \
+        ninja-build \
+        pkg-config \
+        python3 \
+        rake \
+        ruby \
+        tar \
+        zlib1g-dev \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /work \
+    && chown 65534:65534 /work \
+    && chmod 1777 /work
+
+ENV HOME=/work \
+    TMPDIR=/tmp \
+    ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer \
+    ASAN_OPTIONS=detect_leaks=0:symbolize=1 \
+    UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+
+WORKDIR /work
+USER 65534:65534
+ENTRYPOINT []

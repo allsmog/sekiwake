@@ -1,0 +1,31 @@
+FROM ghcr.io/foundry-rs/foundry:latest
+
+USER root
+
+RUN mkdir -p /opt/foundry-home /opt/solc /work \
+    && chown 65534:65534 /work \
+    && chmod 1777 /work
+
+RUN set -eu; \
+    export HOME=/opt/foundry-home; \
+    TMPP=$(mktemp -d); \
+    mkdir -p "$TMPP/src"; \
+    cd "$TMPP"; \
+    for v in 0.8.19 0.8.20 0.8.24 0.8.28; do \
+      printf '// SPDX-License-Identifier: MIT\npragma solidity %s;\ncontract Seed_%s {}\n' "$v" "$(echo "$v" | tr . _)" > src/Seed.sol; \
+      forge build --use "$v"; \
+      ln -sf "/opt/foundry-home/.svm/$v/solc-$v" "/opt/solc/solc-$v"; \
+    done; \
+    ln -sf "/opt/foundry-home/.svm/0.8.24/solc-0.8.24" /usr/local/bin/solc; \
+    rm -rf "$TMPP" /opt/foundry-home/.foundry; \
+    ln -s /tmp/.foundry /opt/foundry-home/.foundry; \
+    chmod -R a+rX /opt/foundry-home /opt/solc
+
+ENV HOME=/opt/foundry-home \
+    TMPDIR=/tmp \
+    FOUNDRY_OFFLINE=true \
+    FOUNDRY_DISABLE_NIGHTLY_WARNING=1
+
+WORKDIR /work
+USER 65534:65534
+ENTRYPOINT []

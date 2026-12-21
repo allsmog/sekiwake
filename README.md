@@ -2,6 +2,7 @@
   <img src="assets/sekiwake-banner.png" alt="Sekiwake, a single-binary Rust CLI for security review and proof verification" width="100%">
 </p>
 <p align="center">
+  <a href="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml"><img src="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="CHANGELOG.md#v010"><img src="https://img.shields.io/badge/Release-v0.1.0-dc234b?style=flat-square" alt="Release v0.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a085?style=flat-square" alt="License MIT"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.96%2B-e07949?style=flat-square" alt="Rust 1.96+"></a>
@@ -88,6 +89,15 @@ proof still calls the model provider. Replaying a saved offline proof does not.
 | Solidity | Foundry tests against repository contracts | `sekiwake-foundry:local` |
 | C/C++ | ASan/UBSan checks for a source file or project build | `sekiwake-c-asan:local` |
 | Node.js | Isolated module checks | `node:24-alpine` |
+
+Build the local C/C++ and Solidity images once from `docker/`:
+
+```bash
+docker build -f docker/Dockerfile.c-asan -t sekiwake-c-asan:local docker
+docker build -f docker/Dockerfile.foundry -t sekiwake-foundry:local docker
+```
+
+Run or replay offline verification:
 
 ```bash
 sekiwake ../my-app --twin

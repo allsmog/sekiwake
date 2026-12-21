@@ -45,10 +45,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let fname = e.file_name().to_string_lossy();
             // Skip hidden dot-directories (e.g. .git, .cache, .venv) while keeping .github CI workflows.
-            if is_dir && fname.starts_with('.') && fname != ".github" {
-                return false;
-            }
-            true
+            !(is_dir && fname.starts_with('.') && fname != ".github")
         })
         .build();
 
