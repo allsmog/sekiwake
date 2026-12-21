@@ -10,7 +10,9 @@ use strands::hooks::BeforeToolCallEvent;
 use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
-use crate::finding::{FindingRecord, VerificationInput, apply_verification, list_findings};
+use crate::finding::{
+    FindingRecord, VerificationInput, apply_verification, list_findings, update_finding_status,
+};
 use crate::governance::{
     AdmittedSandbox, TwinOutput, TwinSpec, admit_sandbox, build_tar_archive, confine_path,
     frame_untrusted, has_local_image, run_twin,
@@ -103,11 +105,12 @@ pub struct TwinVerifySummary {
     pub usage: TokenUsage,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TwinReplayOutcome {
     pub finding_id: i64,
     pub recipe: String,
     pub reproduced: bool,
+    pub verified_fixed: bool,
     pub reason: String,
 }
 
@@ -1605,6 +1608,105 @@ fn resolve_candidate_paths(base_dir: &Path, rel_ref: &str) -> Vec<String> {
     out
 }
 
+fn has_sanitizer_diagnostic(out: &TwinOutput) -> bool {
+    let log = format!("{}\n{}", out.stdout, out.stderr);
+    log.contains("AddressSanitizer:")
+        || log.contains("UndefinedBehaviorSanitizer:")
+        || log.contains("runtime error:")
+}
+
+/// Replay judgment for C/C++ ASan/UBSan twins (`c_harness` and `c_project`):
+/// returns `(reproduced, verified_fixed, reason)`.
+fn judge_c_sanitizer_replay(
+    finding_file: &str,
+    probe: &TwinOutput,
+    control: &TwinOutput,
+) -> (bool, bool, String) {
+    let (reproduced, reason) = judge_c_sanitizer_twin(finding_file, probe, control);
+    if reproduced {
+        return (true, false, reason);
+    }
+    let ctrl_clean =
+        !control.timed_out && control.exit_code == 0 && !has_sanitizer_diagnostic(control);
+    let probe_clean = !probe.timed_out && probe.exit_code == 0 && !has_sanitizer_diagnostic(probe);
+    if ctrl_clean && probe_clean {
+        (
+            false,
+            true,
+            "verified_fixed: control and probe both exited 0 cleanly with no sanitizer error"
+                .to_owned(),
+        )
+    } else {
+        (false, false, reason)
+    }
+}
+
+/// Replay judgment for offline Foundry twins:
+/// `test_benign` `[PASS]` and `test_probe` failed/reverted -> `verified_fixed = true`.
+fn judge_foundry_replay(probe: &TwinOutput, control: &TwinOutput) -> (bool, bool, String) {
+    let (reproduced, reason) = judge_foundry_twin(probe, None, control);
+    if reproduced {
+        return (true, false, reason);
+    }
+    let ctrl_ok = !control.timed_out
+        && control.exit_code == 0
+        && control.stdout.contains("[PASS]")
+        && control.stdout.contains("test_benign");
+    let compile_failed = probe.stdout.contains("Compiler run failed")
+        || probe.stderr.contains("Compiler run failed");
+    let probe_failed_or_reverted = !probe.timed_out
+        && !compile_failed
+        && (probe.exit_code != 0 || probe.stdout.contains("[FAIL"));
+    if ctrl_ok && probe_failed_or_reverted {
+        (
+            false,
+            true,
+            "verified_fixed: Foundry test_benign [PASS] and test_probe failed/reverted".to_owned(),
+        )
+    } else {
+        (false, false, reason)
+    }
+}
+
+/// Replay judgment for offline Node.js module twins:
+/// `control` exited 0 clean and `probe` exited 0 clean without expected product -> `verified_fixed = true`.
+fn judge_node_module_replay(
+    probe: &TwinOutput,
+    control: &TwinOutput,
+    expected_token: &str,
+) -> (bool, bool, String) {
+    let p_hit = !probe.timed_out && probe.stdout.contains(expected_token);
+    let c_hit = !control.timed_out && control.stdout.contains(expected_token);
+    if p_hit && !c_hit {
+        return (
+            true,
+            false,
+            format!(
+                "offline module twin reproduced computed oracle '{expected_token}' (control clean)"
+            ),
+        );
+    }
+    let ctrl_clean = !control.timed_out && control.exit_code == 0 && !c_hit;
+    let probe_clean = !probe.timed_out && probe.exit_code == 0 && !p_hit;
+    if ctrl_clean && probe_clean {
+        (
+            false,
+            true,
+            "verified_fixed: Node control and probe both exited 0 cleanly without expected product"
+                .to_owned(),
+        )
+    } else {
+        (
+            false,
+            false,
+            format!(
+                "inconclusive: probe_hit={p_hit} (exit {}), ctrl_hit={c_hit} (exit {})",
+                probe.exit_code, control.exit_code
+            ),
+        )
+    }
+}
+
 /// Pure-Rust oracle for offline `c_harness` (ASan/UBSan) Digital Twin runs:
 /// probe must trigger a sanitizer diagnostic referencing `finding_file` while
 /// benign control exits 0 cleanly.
@@ -1952,8 +2054,9 @@ pub async fn replay_saved_twin_proof(
     let spec_bg = spec_val.clone();
     let image_bg = image.clone();
 
-    let (reproduced, reason, probe_out, ctrl_out) =
-        tokio::task::spawn_blocking(move || -> Result<(bool, String, TwinOutput, TwinOutput), String> {
+    let (reproduced, verified_fixed, reason, probe_out, ctrl_out) =
+        tokio::task::spawn_blocking(
+            move || -> Result<(bool, bool, String, TwinOutput, TwinOutput), String> {
             match recipe_bg.as_str() {
                 "foundry" => {
                     let test_sol_source = spec_bg
@@ -2001,8 +2104,9 @@ pub async fn replay_saved_twin_proof(
                     };
                     let ctrl_out = run_twin(&admitted_tok, &ctrl_spec, &tar_bytes)?;
                     let probe_out = run_twin(&admitted_tok, &probe_spec, &tar_bytes)?;
-                    let (reproduced, reason) = judge_foundry_twin(&probe_out, None, &ctrl_out);
-                    Ok((reproduced, reason, probe_out, ctrl_out))
+                    let (reproduced, verified_fixed, reason) =
+                        judge_foundry_replay(&probe_out, &ctrl_out);
+                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
                 }
                 "c_harness" => {
                     let harness_c = spec_bg
@@ -2054,9 +2158,9 @@ pub async fn replay_saved_twin_proof(
                     };
                     let ctrl_out = run_twin(&admitted_tok, &spec, &ctrl_tar)?;
                     let probe_out = run_twin(&admitted_tok, &spec, &probe_tar)?;
-                    let (reproduced, reason) =
-                        judge_c_sanitizer_twin(&file_path_bg, &probe_out, &ctrl_out);
-                    Ok((reproduced, reason, probe_out, ctrl_out))
+                    let (reproduced, verified_fixed, reason) =
+                        judge_c_sanitizer_replay(&file_path_bg, &probe_out, &ctrl_out);
+                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
                 }
                 "c_project" => {
                     let build_preset = spec_bg
@@ -2097,9 +2201,9 @@ pub async fn replay_saved_twin_proof(
                         &ctrl_bytes,
                         &probe_bytes,
                     )?;
-                    let (reproduced, reason) =
-                        judge_c_sanitizer_twin(&file_path_bg, &probe_out, &ctrl_out);
-                    Ok((reproduced, reason, probe_out, ctrl_out))
+                    let (reproduced, verified_fixed, reason) =
+                        judge_c_sanitizer_replay(&file_path_bg, &probe_out, &ctrl_out);
+                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
                 }
                 "module_http" => {
                     let harness_mjs = spec_bg
@@ -2130,7 +2234,7 @@ pub async fn replay_saved_twin_proof(
                     let expected_token = (p_a * p_b).to_string();
                     let probe_input = probe_expr.replace("{{A}}", &a_s).replace("{{B}}", &b_s);
                     let control_input = control_expr.replace("{{A}}", &a_s).replace("{{B}}", &b_s);
-                    run_offline_node_module_twin_with_image(
+                    let (_, _, probe_out, ctrl_out) = run_offline_node_module_twin_with_image(
                         &admitted_tok,
                         &image_bg,
                         &repo_owned,
@@ -2139,7 +2243,10 @@ pub async fn replay_saved_twin_proof(
                         &probe_input,
                         &control_input,
                         &expected_token,
-                    )
+                    )?;
+                    let (reproduced, verified_fixed, reason) =
+                        judge_node_module_replay(&probe_out, &ctrl_out, &expected_token);
+                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
                 }
                 other => Err(format!("unsupported digital_twin recipe '{other}'")),
             }
@@ -2147,22 +2254,56 @@ pub async fn replay_saved_twin_proof(
         .await
         .map_err(|e| format!("twin replay task failed: {e}"))??;
 
-    // Preserve the full saved twin_spec payload on replay so subsequent replays remain possible.
+    // Preserve the full saved twin_spec payload on replay and annotate replay verdict metadata.
+    let replay_verdict = if reproduced {
+        "reproduced"
+    } else if verified_fixed {
+        "verified_fixed"
+    } else {
+        "inconclusive"
+    };
+    let mut replay_spec = spec_val;
+    if let Some(obj) = replay_spec.as_object_mut() {
+        obj.insert("reproduced".to_owned(), serde_json::json!(reproduced));
+        obj.insert(
+            "verified_fixed".to_owned(),
+            serde_json::json!(verified_fixed),
+        );
+        obj.insert(
+            "replay_verdict".to_owned(),
+            serde_json::json!(replay_verdict),
+        );
+        obj.insert("reason".to_owned(), serde_json::json!(reason));
+    }
+    let replay_spec_str = replay_spec.to_string();
+    let notes = if verified_fixed {
+        if reason.contains("verified_fixed") {
+            reason.clone()
+        } else {
+            format!("verified_fixed: replay: {reason}")
+        }
+    } else {
+        format!("replay: {reason}")
+    };
     commit_twin_proof(
         store,
         finding_id,
         &recipe,
-        &raw_spec,
+        &replay_spec_str,
         &probe_out,
         &ctrl_out,
         reproduced,
-        &format!("replay: {reason}"),
+        &notes,
     )?;
+    if verified_fixed {
+        update_finding_status(store, finding_id, "fixed")?;
+    }
 
     Ok(TwinReplayOutcome {
         finding_id,
         recipe,
         reproduced,
+        verified_fixed,
         reason,
     })
 }
@@ -2224,9 +2365,85 @@ pub async fn replay_run_twins(
                 finding_id: fid,
                 recipe: "unknown".to_owned(),
                 reproduced: false,
+                verified_fixed: false,
                 reason: err,
             }),
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+mod replay_judge_tests {
+    use super::*;
+
+    fn out(exit_code: i32, stdout: &str, stderr: &str) -> TwinOutput {
+        TwinOutput {
+            exit_code,
+            timed_out: false,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }
+    }
+
+    #[test]
+    fn foundry_replay_distinguishes_reproduced_fixed_and_inconclusive() {
+        let benign_pass = out(0, "[PASS] test_benign() (gas: 1200)", "");
+        let probe_pass = out(0, "[PASS] test_probe() (gas: 2400)", "");
+        let probe_fail = out(1, "[FAIL: EvmError: Revert] test_probe()", "");
+        let probe_compile_err = out(1, "", "Error: Compiler run failed");
+        let benign_fail = out(1, "[FAIL] test_benign()", "");
+
+        let (rep, fixed, _) = judge_foundry_replay(&probe_pass, &benign_pass);
+        assert!(rep && !fixed);
+
+        let (rep, fixed, reason) = judge_foundry_replay(&probe_fail, &benign_pass);
+        assert!(!rep && fixed && reason.contains("verified_fixed"));
+
+        let (rep, fixed, _) = judge_foundry_replay(&probe_compile_err, &benign_pass);
+        assert!(!rep && !fixed);
+
+        let (rep, fixed, _) = judge_foundry_replay(&probe_fail, &benign_fail);
+        assert!(!rep && !fixed);
+    }
+
+    #[test]
+    fn c_asan_replay_distinguishes_reproduced_fixed_and_inconclusive() {
+        let clean = out(0, "ok", "");
+        let asan = out(
+            1,
+            "",
+            "ERROR: AddressSanitizer: stack-buffer-overflow on parser.c:12",
+        );
+        let crash_no_san = out(139, "", "segfault");
+
+        let (rep, fixed, _) = judge_c_sanitizer_replay("src/parser.c", &asan, &clean);
+        assert!(rep && !fixed);
+
+        let (rep, fixed, reason) = judge_c_sanitizer_replay("src/parser.c", &clean, &clean);
+        assert!(!rep && fixed && reason.contains("verified_fixed"));
+
+        let (rep, fixed, _) = judge_c_sanitizer_replay("src/parser.c", &crash_no_san, &clean);
+        assert!(!rep && !fixed);
+
+        let (rep, fixed, _) = judge_c_sanitizer_replay("src/parser.c", &clean, &asan);
+        assert!(!rep && !fixed);
+    }
+
+    #[test]
+    fn node_module_replay_distinguishes_reproduced_fixed_and_inconclusive() {
+        let ctrl_clean = out(0, "safe=0", "");
+        let probe_hit = out(0, "res=1022117", "");
+        let probe_clean = out(0, "rejected", "");
+        let probe_crash = out(1, "", "SyntaxError");
+
+        let (rep, fixed, _) = judge_node_module_replay(&probe_hit, &ctrl_clean, "1022117");
+        assert!(rep && !fixed);
+
+        let (rep, fixed, reason) = judge_node_module_replay(&probe_clean, &ctrl_clean, "1022117");
+        assert!(!rep && fixed && reason.contains("verified_fixed"));
+
+        let (rep, fixed, _) = judge_node_module_replay(&probe_crash, &ctrl_clean, "1022117");
+        assert!(!rep && !fixed);
+    }
 }

@@ -8,6 +8,7 @@ use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::frame_untrusted;
+use crate::investigation::playbooks::{format_repo_rules_block, get_playbook, load_repo_rules};
 use crate::investigation::prompts::{SETTLEMENT_WRAPUP_PROMPT, WORKER_SYSTEM_PROMPT};
 use crate::investigation::repo::{
     build_worker_projection, insert_fact, log_activity, log_activity_with_usage, set_intent_state,
@@ -211,6 +212,19 @@ impl WorkerTools {
         Ok(frame_untrusted(&self.nonce, "find_callers", &body))
     }
 
+    /// Load an on-demand defensive security review playbook by name
+    /// (api-authz, smart-contract, c-memory, web-injection, or ai-app).
+    #[tool]
+    async fn load_playbook(&self, name: String) -> Result<String, ToolError> {
+        match get_playbook(&name) {
+            Some(body) => Ok(body.to_owned()),
+            None => Err(ToolError::msg(format!(
+                "unknown playbook '{}'; available playbooks: api-authz, smart-contract, c-memory, web-injection, ai-app",
+                name.trim()
+            ))),
+        }
+    }
+
     /// Register a discovered code surface asset (entry_point, guard, sink, or infra_module).
     #[tool]
     async fn record_asset(
@@ -357,6 +371,41 @@ pub(crate) async fn run_worker(
     worker_name: &str,
     max_turns: u64,
 ) -> Result<TokenUsage, String> {
+    let rules = load_repo_rules(repo_root);
+    run_worker_with_rules(
+        store,
+        repo_root,
+        model,
+        files,
+        symbols,
+        rules.as_deref(),
+        nonce,
+        live,
+        run_id,
+        target_id,
+        intent,
+        worker_name,
+        max_turns,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_worker_with_rules(
+    store: &Store,
+    repo_root: &Path,
+    model: Arc<dyn Model>,
+    files: &[String],
+    symbols: Arc<SymbolIndex>,
+    repo_rules: Option<&str>,
+    nonce: &str,
+    live: &Option<LiveHandle>,
+    run_id: i64,
+    target_id: i64,
+    intent: IntentTask,
+    worker_name: &str,
+    max_turns: u64,
+) -> Result<TokenUsage, String> {
     set_intent_state(store, intent.node_id, "running", worker_name)?;
 
     let worker_tools = Arc::new(WorkerTools {
@@ -405,8 +454,9 @@ pub(crate) async fn run_worker(
     } else {
         format!("\n\n{projection}")
     };
+    let rules_block = format_repo_rules_block(nonce, repo_rules);
     let prompt = format!(
-        "Intent #{}: {}\nScope paths: {}\nRationale: {}{proj_block}\n\nInvestigate this intent thoroughly (you have {max_read_calls} read/search calls before write-back), falsify before reporting, record each verified finding (with counterevidence) immediately as you confirm it, and record guard_verified facts (naming any untested_dimensions) for defenses that hold.",
+        "Intent #{}: {}\nScope paths: {}\nRationale: {}{rules_block}{proj_block}\n\nInvestigate this intent thoroughly (you have {max_read_calls} read/search calls before write-back), falsify before reporting, record each verified finding (with counterevidence) immediately as you confirm it, and record guard_verified facts (naming any untested_dimensions) for defenses that hold.",
         intent.node_id, intent.summary, intent.scope_paths, intent.rationale
     );
     let opts = InvokeOptions {

@@ -7,7 +7,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::finding::{VerificationInput, apply_verification};
+use crate::finding::{VerificationInput, apply_verification, update_finding_status};
 use crate::governance::{
     CredentialVault, ProbeRequest, RawExchange, ScopedTarget, confine_path, send_probe,
 };
@@ -202,6 +202,7 @@ pub fn extract_session_credentials(
 #[derive(Debug, Clone, Serialize)]
 pub struct ProofRunResult {
     pub reproduced: bool,
+    pub verified_fixed: bool,
     pub passed_replays: usize,
     pub total_replays: usize,
     pub reason: String,
@@ -274,10 +275,22 @@ pub async fn execute_and_judge_proof(
     vault: &CredentialVault,
     replays: usize,
 ) -> ProofRunResult {
+    execute_and_judge_proof_inner(target, repo_root, spec, vault, replays, false).await
+}
+
+async fn execute_and_judge_proof_inner(
+    target: &ScopedTarget,
+    repo_root: &Path,
+    spec: &ProofSpec,
+    vault: &CredentialVault,
+    replays: usize,
+    is_replay: bool,
+) -> ProofRunResult {
     let total = replays.max(1);
     if requests_identical(&spec.probe, &spec.control) {
         return ProofRunResult {
             reproduced: false,
+            verified_fixed: false,
             passed_replays: 0,
             total_replays: total,
             reason:
@@ -331,6 +344,7 @@ pub async fn execute_and_judge_proof(
     };
 
     let mut passed = 0usize;
+    let mut healthy_trials = 0usize;
     let mut audit_log = Vec::new();
     let mut last_probe = None;
     let mut last_control = None;
@@ -355,12 +369,20 @@ pub async fn execute_and_judge_proof(
             ("{{REDIRECT_URL}}", redir_url.as_str()),
         ];
 
+        let mut setup_healthy = true;
         if let Some(setup_tpl) = &spec.setup {
             let setup_req = substitute_req(setup_tpl, &reps);
-            if let Err(e) = send_probe(target, &setup_req, vault).await {
-                fail_reason = format!("trial {trial} setup failed: {e}");
-                audit_log.push(fail_reason.clone());
-                break;
+            match send_probe(target, &setup_req, vault).await {
+                Ok(ex) => {
+                    if !(200..=499).contains(&ex.status) {
+                        setup_healthy = false;
+                    }
+                }
+                Err(e) => {
+                    fail_reason = format!("trial {trial} setup failed: {e}");
+                    audit_log.push(fail_reason.clone());
+                    break;
+                }
             }
         }
 
@@ -392,6 +414,13 @@ pub async fn execute_and_judge_proof(
                 break;
             }
         };
+
+        if setup_healthy
+            && (200..=499).contains(&ctrl_ex.status)
+            && (200..=499).contains(&probe_ex.status)
+        {
+            healthy_trials += 1;
+        }
 
         let (trial_ok, detail) = match &spec.oracle {
             ProofOracle::Computed => {
@@ -468,8 +497,13 @@ pub async fn execute_and_judge_proof(
     }
 
     let reproduced = passed == total;
+    let verified_fixed = is_replay && !reproduced && passed == 0 && healthy_trials == total;
     let reason = if reproduced {
         format!("executed proof verified ({passed}/{total} fresh-nonce replays passed)")
+    } else if verified_fixed {
+        format!(
+            "verified_fixed: saved proof passed 0/{total} replays across {healthy_trials}/{total} healthy negative-control trials (2xx-4xx)"
+        )
     } else if fail_reason.is_empty() {
         format!("inconclusive ({passed}/{total} replays passed)")
     } else {
@@ -478,6 +512,7 @@ pub async fn execute_and_judge_proof(
 
     ProofRunResult {
         reproduced,
+        verified_fixed,
         passed_replays: passed,
         total_replays: total,
         reason,
@@ -490,6 +525,7 @@ pub async fn execute_and_judge_proof(
 fn fail_result(total: usize, msg: &str) -> ProofRunResult {
     ProofRunResult {
         reproduced: false,
+        verified_fixed: false,
         passed_replays: 0,
         total_replays: total,
         reason: msg.to_owned(),
@@ -514,16 +550,31 @@ pub fn commit_http_proof(
     if let Some(ctrl) = &result.last_control {
         bind_http_exchange(store, finding_id, ctrl, "supporting", "negative control")?;
     }
+    let replay_verdict = if result.reproduced {
+        "reproduced"
+    } else if result.verified_fixed {
+        "verified_fixed"
+    } else {
+        "inconclusive"
+    };
     let twin_spec_json = serde_json::json!({
         "spec": spec,
         "reproduced": result.reproduced,
+        "verified_fixed": result.verified_fixed,
+        "replay_verdict": replay_verdict,
         "passed_replays": result.passed_replays,
         "total_replays": result.total_replays,
         "audit_log": result.audit_log,
     })
     .to_string();
 
-    apply_verification(
+    let notes = if result.verified_fixed && !result.reason.contains("verified_fixed") {
+        format!("verified_fixed: {}", result.reason)
+    } else {
+        result.reason.clone()
+    };
+
+    let vid = apply_verification(
         store,
         VerificationInput {
             finding_id,
@@ -533,11 +584,15 @@ pub fn commit_http_proof(
             } else {
                 "inconclusive"
             },
-            notes: &result.reason,
+            notes: &notes,
             twin_spec_json: &twin_spec_json,
             promote_executed: result.reproduced,
         },
-    )
+    )?;
+    if result.verified_fixed {
+        update_finding_status(store, finding_id, "fixed")?;
+    }
+    Ok(vid)
 }
 
 fn bind_http_exchange(
@@ -642,8 +697,15 @@ pub async fn replay_saved_proof(
     for jstep in &spec.jwt_sessions {
         populate_jwt_session(repo_root, jstep, &mut vault)?;
     }
-    let res =
-        execute_and_judge_proof(target, repo_root, &spec, &vault, DEFAULT_PROOF_REPLAYS).await;
+    let res = execute_and_judge_proof_inner(
+        target,
+        repo_root,
+        &spec,
+        &vault,
+        DEFAULT_PROOF_REPLAYS,
+        true,
+    )
+    .await;
     commit_http_proof(store, finding_id, &spec, &res)?;
     Ok(res)
 }

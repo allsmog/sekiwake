@@ -2,6 +2,52 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
+## v0.2.0
+
+Closed-loop fix verification, native MCP server, interactive proof showcase UI,
+PR-diff scoping, and verifiable GitHub Actions distribution.
+
+### Closed-Loop Verification & MCP Integration
+- **Native MCP stdio server (`sekiwake --mcp`):** Zero-daemon JSON-RPC 2.0
+  server over stdin/stdout reading local SQLite directly. Exposes 7 tools
+  (`list_runs`, `get_findings`, `get_evidence`, `export_sarif`,
+  `export_markdown`, `replay_proof`, `triage_finding`) so coding agents can
+  inspect findings, patch code, and verify fixes at $0.
+- **`verified_fixed` verdict (`--assert-fixed <RUN_ID>`):** Deterministic $0
+  replay now distinguishes a clean fix from an environment failure, marking
+  findings `verified_fixed` when the negative control passes and the trigger no
+  longer fires across HTTP, Foundry, C/C++ ASan/UBSan, and Node twins.
+- **Zero-key first-60-seconds onboarding (`--demo`, `--check`, smart key hints):**
+  Seed an instant local demo run (`sekiwake --demo --ui`) with zero API keys,
+  inspect local readiness via `--check`, and receive actionable hints if an
+  alternate provider key is set (without silent fallback).
+
+### Workbench UI, TUI & Shareable Reports
+- **Executed Proof Showcase Cards in `--ui`:** Side-by-side redacted HTTP
+  Request/Response panes with Copy as `curl`, colorized Digital Twin terminal
+  proof cards (`--network none`), line-numbered highlighted code slices, and
+  split **Replay Proof ($0)** vs **LLM Retest** controls.
+- **Zero-dependency SVG Proof-Chain Graph:** Layered DAG
+  (`Goal -> Intent -> Fact -> Finding`) from `exploration_edges` with pan/zoom,
+  node inspector, and highlighted executed proof paths.
+- **Preflight bar, `Cmd+K` palette & Markdown/HTML reports:** Export shareable
+  reports via `--markdown-run <ID>`, `--report-run <ID>`, or the in-app
+  **Report** tab (with print-to-PDF CSS and automatic `false_positive`
+  exclusion).
+- **Ratatui TUI telemetry upgrade:** Live `$` estimated spend, cache-hit %,
+  `1:Findings` / `2:Activity` tabs, and scrollable finding details.
+
+### Team Workflows & Release Pipeline
+- **PR-diff scoping (`--diff <RANGE>`, `--staged`):** Focus reviews on changed
+  files while preserving full-repo `tree-sitter` symbol and caller resolution.
+- **Repo-local rules & domain playbooks:** Auto-load `.sekiwake/rules.md` and
+  five on-demand security review playbooks (`api-authz`, `smart-contract`,
+  `c-memory`, `web-injection`, `ai-app`).
+- **GitHub Action & verifiable releases:** Added reusable `action.yml`,
+  `.github/workflows/release.yml` (multi-platform binaries, `SHA256SUMS`,
+  Sigstore build provenance, and multi-arch GHCR Digital Twin images),
+  `docker/` build files, `SECURITY.md`, and `CONTRIBUTING.md`.
+
 ## v0.1.0
 
 First tagged release of Sekiwake, a single-binary Rust security review tool with

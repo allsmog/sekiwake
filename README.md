@@ -3,7 +3,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml"><img src="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md#v010"><img src="https://img.shields.io/badge/Release-v0.1.0-dc234b?style=flat-square" alt="Release v0.1.0"></a>
+  <a href="CHANGELOG.md#v020"><img src="https://img.shields.io/badge/Release-v0.2.0-dc234b?style=flat-square" alt="Release v0.2.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a085?style=flat-square" alt="License MIT"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.96%2B-e07949?style=flat-square" alt="Rust 1.96+"></a>
   <a href="#export-sarif-for-github-code-scanning"><img src="https://img.shields.io/badge/SARIF-2.1.0-0891b2?style=flat-square" alt="SARIF 2.1.0"></a>
@@ -30,7 +30,9 @@ Starting a review sends code to the selected provider and incurs model charges.
 
 ```bash
 cargo install --locked --path .
-sekiwake ../my-app
+sekiwake --check          # Verify local keys, Docker twin images, and CodeQL
+sekiwake --demo --ui      # Try the full workbench and proof cards with zero API keys
+sekiwake ../my-app        # Run a security review (requires ANTHROPIC_API_KEY or OPENAI_API_KEY)
 ```
 
 The first run reviews source only. In a terminal, Sekiwake opens an interactive
@@ -76,6 +78,7 @@ requires all three trials to pass, each with a fresh nonce.
 sekiwake ../my-app --url http://127.0.0.1:3000
 sekiwake --verify-run 1 --url http://127.0.0.1:3000
 sekiwake --replay-run 1 --url http://127.0.0.1:3000
+sekiwake --assert-fixed 1 --url http://127.0.0.1:3000
 ```
 
 ### Verify in the offline Digital Twin
@@ -108,23 +111,58 @@ sekiwake --replay-run 1
 Override the C/C++ or Solidity image with `--twin-c-image` or
 `--twin-foundry-image`. Without `--url`, replay selects saved offline checks.
 
-### Export SARIF for GitHub Code Scanning
+### Connect coding agents via MCP (`--mcp`)
 
-Write SARIF 2.1.0 to standard output during a review or export a saved run
-without a model call. The report includes proof level, verification status,
-staleness on disk, and suppressions for findings marked `false_positive`.
+Run Sekiwake as a native stdio MCP server reading local SQLite directly (zero
+background daemons, zero API keys needed to inspect or replay):
+
+```bash
+sekiwake --mcp
+```
+
+Coding agents (Claude Code, Codex, Cursor) can call `list_runs`,
+`get_findings`, `get_evidence`, `export_sarif`, `export_markdown`,
+`triage_finding`, and `replay_proof` to patch a finding and verify the fix
+deterministically at **$0**.
+
+### Export SARIF, Markdown, and HTML reports
+
+Write SARIF 2.1.0 to standard output during a review, or export any saved run
+as SARIF, GitHub-flavored Markdown, or standalone print-to-PDF HTML without a
+model call:
 
 ```bash
 sekiwake ../my-app --sarif > results.sarif
 sekiwake --sarif-run 1 > run-1.sarif
+sekiwake --markdown-run 1 > report.md
+sekiwake --report-run 1 > report.html
+```
+
+### Run in GitHub Actions
+
+Use the included reusable action for PR-diff reviews with SARIF Code Scanning
+upload or `$0` fix-assertion gates:
+
+```yaml
+- uses: allsmog/sekiwake@v0.2.0
+  with:
+    mode: review
+    diff: origin/main..HEAD
+    max-cost: "0.50"
+    sarif-upload: "true"
+  env:
+    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
 ### Triage in the local web workbench
 
-Run `sekiwake --ui` and open [the workbench](http://127.0.0.1:7777) to browse
-saved runs, inspect evidence, mark findings as confirmed or fixed, and download
-SARIF. Use `sekiwake ../my-app --ui` to start a review in the background.
-Set a different port with `--port`.
+Run `sekiwake --ui` and open [the workbench](http://127.0.0.1:7777) to inspect
+side-by-side HTTP request/response cards (with Copy as `curl`), colorized
+Digital Twin proof logs, an interactive SVG proof-chain graph, preflight
+readiness pills, `Cmd+K` quick jump, and in-app Markdown/HTML/SARIF exports.
+Use `sekiwake ../my-app --ui` to start a review in the background, or
+`sekiwake --demo --ui` to explore with zero API keys. Set a different port with
+`--port`.
 
 ## Benchmark Highlights
 
@@ -158,6 +196,11 @@ The offline benchmarks report verification costs only.
 | `--model <MODEL>` | Select an Anthropic `claude-*` or OpenAI `gpt-*`, `o1*`, `o3*`, or `o4*` model. No automatic provider switch. |
 | `--planner-model <MODEL>` | Choose a model for threat modeling and planning. Defaults to `--model`. |
 | `--goal <TEXT>` | Focus the review on a specific question. |
+| `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
+| `--assert-fixed <RUN_ID>` | Replay saved proofs at $0 and exit 0 only if all replayed proofs are `verified_fixed`. |
+| `--mcp` | Start the native stdio MCP JSON-RPC 2.0 server (zero API keys required). |
+| `--check`, `--demo` | Check local environment readiness, or seed a zero-key demo run (combine with `--ui`). |
+| `--markdown-run <ID>`, `--report-run <ID>` | Export a saved run as Markdown or standalone print-to-PDF HTML at $0. |
 | `--limit <TURNS>` | Set the shared turn limit (default `60`). |
 | `--workers <N>` | Run 1 to 8 workers per round (default `4`). |
 | `--max-cost <USD>`, `--max-tokens <N>` | Limit estimated spend or token usage with a 5% wrap-up reserve. |

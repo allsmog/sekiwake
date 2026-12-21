@@ -3719,3 +3719,729 @@ async fn sarif_210_export_and_ui_endpoint_preserve_triage_and_proof_metadata() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_fixed_http_replay_and_assert_fixed_cli_gate() {
+    use sekiwake::finding::{
+        DEFAULT_PROOF_REPLAYS, NewFinding, ProofOracle, ProofSpec, commit_http_proof,
+        execute_and_judge_proof, list_findings_detailed, record_finding, replay_saved_proof,
+    };
+    use sekiwake::governance::{CredentialVault, ProbeRequest, admit_url};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let root = temp_dir("verified-fixed-http");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(
+        repo.join("routes/eval.js"),
+        "app.get('/eval', (req, res) => res.send(String(eval(req.query.expr))));\n",
+    )
+    .unwrap();
+
+    let is_fixed = Arc::new(AtomicBool::new(false));
+    let outage_500 = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixed_bg = is_fixed.clone();
+    let outage_bg = outage_500.clone();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let f_flag = fixed_bg.clone();
+            let o_flag = outage_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if o_flag.load(Ordering::SeqCst) {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 6\r\n\r\noutage"
+                        .to_owned()
+                } else if let Some(expr) = target_path.strip_prefix("/eval?expr=") {
+                    if f_flag.load(Ordering::SeqCst) {
+                        let body = "blocked=safe";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = if let Some((a, b)) = expr.split_once('*') {
+                            match (a.parse::<u64>(), b.parse::<u64>()) {
+                                (Ok(x), Ok(y)) => format!("result={}", x * y),
+                                _ => "result=invalid".to_owned(),
+                            }
+                        } else {
+                            format!("echo={expr}")
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    let (run_id, goal_id): (i64, i64) = store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id, goal, model, provider, limit_turns, status)
+                 VALUES (?1, 'assert-fixed test', 'claude-haiku-5-5', 'anthropic', 10, 'completed')",
+                [indexed.target_id],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                [rid],
+            )
+            .unwrap();
+            Ok((rid, conn.last_insert_rowid()))
+        })
+        .unwrap();
+    let saved = record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id: indexed.target_id,
+            parent_node_id: goal_id,
+            worker: "w1",
+            repo_root: &repo,
+            vuln_class: "code_injection",
+            name: "eval injection in /eval",
+            severity: "critical",
+            summary: "eval executes untrusted expr",
+            counterevidence: "Checked routes/eval.js; no parser.",
+            file_path: "routes/eval.js",
+            line_start: 1,
+            line_end: 1,
+            report_md: "Replace eval with arithmetic parser.",
+            force_register: false,
+        },
+    )
+    .unwrap();
+
+    let url_str = format!("http://127.0.0.1:{port}");
+    let target = admit_url(&url_str, &[]).unwrap();
+    let spec = ProofSpec {
+        oracle: ProofOracle::Computed,
+        auth_sessions: vec![],
+        jwt_sessions: vec![],
+        setup: None,
+        control: ProbeRequest {
+            method: "GET".to_owned(),
+            path: "/eval?expr=hello".to_owned(),
+            headers: vec![],
+            body: String::new(),
+            cred_ref: None,
+        },
+        probe: ProbeRequest {
+            method: "GET".to_owned(),
+            path: "/eval?expr={{A}}*{{B}}".to_owned(),
+            headers: vec![],
+            body: String::new(),
+            cred_ref: None,
+        },
+        rationale: "Computes fresh prime product A*B".to_owned(),
+    };
+
+    // 1. Initial proof while vulnerable -> reproduced=true, verified_fixed=false, proof_level=executed.
+    let init_res = execute_and_judge_proof(
+        &target,
+        &repo,
+        &spec,
+        &CredentialVault::default(),
+        DEFAULT_PROOF_REPLAYS,
+    )
+    .await;
+    assert!(init_res.reproduced);
+    assert!(!init_res.verified_fixed);
+    commit_http_proof(&store, saved.id, &spec, &init_res).unwrap();
+
+    // 2. CLI --assert-fixed while still vulnerable -> exits non-zero and prints STILL_VULNERABLE.
+    let vuln_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            "--assert-fixed",
+            &run_id.to_string(),
+            "--url",
+            &url_str,
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run --assert-fixed while vulnerable");
+    assert!(!vuln_cli.status.success());
+    let vuln_stdout = String::from_utf8_lossy(&vuln_cli.stdout);
+    assert!(
+        vuln_stdout.contains("STILL_VULNERABLE"),
+        "expected STILL_VULNERABLE, got: {vuln_stdout}"
+    );
+
+    // 3. 5xx outage -> NOT verified_fixed, status remains open, proof_level stays executed.
+    outage_500.store(true, Ordering::SeqCst);
+    let outage_res = replay_saved_proof(&store, saved.id, &target, &repo)
+        .await
+        .unwrap();
+    assert!(!outage_res.reproduced);
+    assert!(!outage_res.verified_fixed);
+    let after_outage = list_findings_detailed(&store, run_id).unwrap();
+    assert_eq!(after_outage[0].status, "open");
+    assert_eq!(after_outage[0].proof_level, "executed");
+
+    // 4. Patched server with healthy 200 controls -> verified_fixed=true, status=fixed, proof_level stays executed.
+    outage_500.store(false, Ordering::SeqCst);
+    is_fixed.store(true, Ordering::SeqCst);
+    let fixed_res = replay_saved_proof(&store, saved.id, &target, &repo)
+        .await
+        .unwrap();
+    assert!(!fixed_res.reproduced);
+    assert!(fixed_res.verified_fixed);
+    assert!(fixed_res.reason.contains("verified_fixed"));
+    let after_fix = list_findings_detailed(&store, run_id).unwrap();
+    assert_eq!(after_fix[0].status, "fixed");
+    assert_eq!(after_fix[0].proof_level, "executed");
+    assert!(
+        after_fix[0].verifications[0]
+            .notes
+            .contains("verified_fixed")
+    );
+
+    // 5. CLI --assert-fixed on patched server -> exits 0 and prints VERIFIED_FIXED.
+    let fixed_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            "--assert-fixed",
+            &run_id.to_string(),
+            "--url",
+            &url_str,
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run --assert-fixed while fixed");
+    assert!(
+        fixed_cli.status.success(),
+        "expected --assert-fixed to exit 0, stderr: {}",
+        String::from_utf8_lossy(&fixed_cli.stderr)
+    );
+    let fixed_stdout = String::from_utf8_lossy(&fixed_cli.stdout);
+    assert!(
+        fixed_stdout.contains("VERIFIED_FIXED"),
+        "expected VERIFIED_FIXED, got: {fixed_stdout}"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_stdio_server_handles_protocol_and_all_seven_tools() {
+    use sekiwake::interface::{handle_mcp_request, seed_demo_run};
+    use std::io::Write;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let root = temp_dir("mcp-server");
+    let data = root.join("data");
+    let seeded = seed_demo_run(&data).unwrap();
+    let store = Store::open(&data).unwrap();
+    let run_id = seeded.run_id;
+    let http_finding_id = seeded.finding_ids[0];
+    let twin_finding_id = seeded.finding_ids[1];
+
+    // 1. initialize, notifications/initialized, ping, tools/list.
+    let init = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        init["result"]["serverInfo"]["name"].as_str(),
+        Some("sekiwake")
+    );
+    assert_eq!(
+        init["result"]["protocolVersion"].as_str(),
+        Some("2025-03-26")
+    );
+
+    assert!(
+        handle_mcp_request(
+            &store,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+        )
+        .await
+        .is_none()
+    );
+
+    let ping = handle_mcp_request(
+        &store,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ping["id"].as_i64(), Some(2));
+    assert!(ping["result"].is_object());
+
+    let listed = handle_mcp_request(
+        &store,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    )
+    .await
+    .unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    let mut ro_map = std::collections::BTreeMap::new();
+    for t in tools {
+        ro_map.insert(
+            t["name"].as_str().unwrap().to_owned(),
+            t["annotations"]["readOnlyHint"].as_bool().unwrap(),
+        );
+    }
+    assert_eq!(ro_map.get("list_runs"), Some(&true));
+    assert_eq!(ro_map.get("get_findings"), Some(&true));
+    assert_eq!(ro_map.get("get_evidence"), Some(&true));
+    assert_eq!(ro_map.get("export_sarif"), Some(&true));
+    assert_eq!(ro_map.get("export_markdown"), Some(&true));
+    assert_eq!(ro_map.get("replay_proof"), Some(&false));
+    assert_eq!(ro_map.get("triage_finding"), Some(&false));
+
+    // 2. list_runs & get_findings.
+    let runs_res = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "list_runs", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(runs_res["result"]["isError"].as_bool(), Some(false));
+    assert_eq!(
+        runs_res["result"]["structuredContent"]["runs"][0]["id"].as_i64(),
+        Some(run_id)
+    );
+
+    let f_res = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "get_findings", "arguments": { "run_id": run_id } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f_res["result"]["structuredContent"]["count"].as_i64(),
+        Some(3)
+    );
+
+    // 3. get_evidence returns SHA-256 code_slice + redacted http_exchange & twin_log blobs.
+    let ev_http = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "get_evidence", "arguments": { "finding_id": http_finding_id } }
+        }),
+    )
+    .await
+    .unwrap();
+    let http_items = ev_http["result"]["structuredContent"]["evidence"]
+        .as_array()
+        .unwrap();
+    assert!(
+        http_items
+            .iter()
+            .any(|e| e["kind"].as_str() == Some("code_slice"))
+    );
+    assert!(http_items.iter().any(|e| {
+        e["kind"].as_str() == Some("http_exchange")
+            && e["req_head_redacted"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Authorization: [REDACTED]")
+    }));
+
+    let ev_twin = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "get_evidence", "arguments": { "finding_id": twin_finding_id } }
+        }),
+    )
+    .await
+    .unwrap();
+    let twin_items = ev_twin["result"]["structuredContent"]["evidence"]
+        .as_array()
+        .unwrap();
+    assert!(twin_items.iter().any(|e| {
+        e["kind"].as_str() == Some("twin_log")
+            && e["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("AddressSanitizer:")
+    }));
+
+    // 4. export_sarif & export_markdown.
+    let sarif_res = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "export_sarif", "arguments": { "run_id": run_id } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sarif_res["result"]["structuredContent"]["version"].as_str(),
+        Some("2.1.0")
+    );
+
+    let md_res = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "export_markdown", "arguments": { "run_id": run_id } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        md_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("# Sekiwake Security Review Report")
+    );
+
+    // 5. triage_finding updates status cleanly.
+    let tr_res = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "triage_finding",
+                "arguments": { "finding_id": seeded.finding_ids[2], "status": "confirmed" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tr_res["result"]["structuredContent"]["status"].as_str(),
+        Some("confirmed")
+    );
+
+    // 6. replay_proof against a local patched HTTP server returns verified_fixed=true at $0.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"items":[{"id":1,"title":"widgets"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let rep_res = handle_mcp_request(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "replay_proof",
+                "arguments": {
+                    "finding_id": http_finding_id,
+                    "url": format!("http://127.0.0.1:{port}")
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_res["result"]["isError"].as_bool(), Some(false));
+    assert_eq!(
+        rep_res["result"]["structuredContent"]["reproduced"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        rep_res["result"]["structuredContent"]["verified_fixed"].as_bool(),
+        Some(true)
+    );
+    srv.abort();
+
+    // 7. Real subprocess stdio transport (`sekiwake --mcp`) with zero API keys.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args(["--mcp", "--data-dir", data.to_str().unwrap()])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sekiwake --mcp");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .unwrap();
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "sekiwake --mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected 2 JSON-RPC replies (notification silent)"
+    );
+    let r1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(
+        r1["result"]["serverInfo"]["name"].as_str(),
+        Some("sekiwake")
+    );
+    assert_eq!(r2["id"].as_i64(), Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
+    use sekiwake::finding::{to_html_report, to_markdown_report, update_finding_status};
+
+    let root = temp_dir("zero-key-reports");
+    let data = root.join("data");
+    let dummy_repo = root.join("dummy");
+    fs::create_dir_all(&dummy_repo).unwrap();
+    fs::write(dummy_repo.join("app.js"), "console.log('hi');\n").unwrap();
+
+    // 1. Smart key hint: OPENAI_API_KEY set while default Anthropic model requested -> fails with hint, never prints key.
+    let secret_oai = "test-dummy-openai-12345";
+    let hint_oai = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            dummy_repo.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("OPENAI_API_KEY", secret_oai)
+        .output()
+        .expect("run sekiwake with only OPENAI_API_KEY");
+    assert!(
+        !hint_oai.status.success(),
+        "must not silently fall back to OpenAI"
+    );
+    let err_oai = String::from_utf8_lossy(&hint_oai.stderr);
+    assert!(
+        err_oai.contains("OPENAI_API_KEY is set; pass --model gpt-5.4"),
+        "expected OpenAI hint, got: {err_oai}"
+    );
+    assert!(!err_oai.contains(secret_oai));
+
+    // Vice versa: ANTHROPIC_API_KEY set while --model gpt-5.4 requested -> fails with Anthropic hint.
+    let secret_anth = "test-dummy-anthropic-67890";
+    let hint_anth = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            dummy_repo.to_str().unwrap(),
+            "--model",
+            "gpt-5.4",
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ANTHROPIC_API_KEY", secret_anth)
+        .output()
+        .expect("run sekiwake gpt-5.4 with only ANTHROPIC_API_KEY");
+    assert!(!hint_anth.status.success());
+    let err_anth = String::from_utf8_lossy(&hint_anth.stderr);
+    assert!(
+        err_anth.contains("ANTHROPIC_API_KEY is set; pass --model"),
+        "expected Anthropic hint, got: {err_anth}"
+    );
+    assert!(!err_anth.contains(secret_anth));
+
+    // 2. --check prints version, key set/unset (never value), 3 twin images, and codeql status.
+    let check_out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .arg("--check")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("OPENAI_API_KEY", secret_oai)
+        .output()
+        .expect("run sekiwake --check");
+    assert!(check_out.status.success());
+    let check_txt = String::from_utf8_lossy(&check_out.stdout);
+    assert!(check_txt.contains(env!("CARGO_PKG_VERSION")));
+    assert!(check_txt.contains("ANTHROPIC_API_KEY: unset"));
+    assert!(check_txt.contains("OPENAI_API_KEY:    set"));
+    assert!(!check_txt.contains(secret_oai));
+    assert!(check_txt.contains("sekiwake-c-asan:local"));
+    assert!(check_txt.contains("sekiwake-foundry:local"));
+    assert!(check_txt.contains("node:24-alpine"));
+    assert!(check_txt.contains("codeql:"));
+
+    // 3. --demo seeds a realistic run at $0 with zero API keys.
+    let demo_out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args(["--demo", "--data-dir", data.to_str().unwrap()])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run sekiwake --demo");
+    assert!(
+        demo_out.status.success(),
+        "sekiwake --demo failed: {}",
+        String::from_utf8_lossy(&demo_out.stderr)
+    );
+    let demo_stdout = String::from_utf8_lossy(&demo_out.stdout);
+    assert!(demo_stdout.contains("Sekiwake demo seeded"));
+    assert!(data.join("demo-repo/routes/search.js").is_file());
+
+    // Mark the 3rd demo finding as false_positive and edit routes/search.js to trigger staleness,
+    // plus insert an HTML-injection-like finding title to verify strict HTML escaping.
+    let store = Store::open(&data).unwrap();
+    let (run_id, fp_id, edge_count): (i64, i64, i64) = store
+        .with_conn(|conn| {
+            let rid: i64 = conn
+                .query_row("SELECT MAX(id) FROM runs", [], |r| r.get(0))
+                .unwrap();
+            let fid3: i64 = conn
+                .query_row(
+                    "SELECT id FROM findings WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ec: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM exploration_edges WHERE run_id = ?1",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE findings SET name = 'Unsanitized <script>alert(1)</script> SQL' WHERE run_id = ?1 AND vuln_class = 'sql_injection'",
+                [rid],
+            )
+            .unwrap();
+            Ok((rid, fid3, ec))
+        })
+        .unwrap();
+    assert!(edge_count >= 5, "demo run must seed exploration_edges");
+    update_finding_status(&store, fp_id, "false_positive").unwrap();
+    fs::write(
+        data.join("demo-repo/routes/search.js"),
+        "// patched on disk\nexport function searchCatalog() { return []; }\n",
+    )
+    .unwrap();
+
+    // 4. to_markdown_report & --markdown-run exclude false_positive, include scorecard, coverage, staleness, SHA-256.
+    let md = to_markdown_report(&store, run_id).unwrap();
+    assert!(md.contains("## Scorecard Summary"));
+    assert!(md.contains("### Severity x Proof Level"));
+    assert!(md.contains("Excluded False Positives | 1"));
+    assert!(md.contains("Code Slice SHA-256:"));
+    assert!(md.contains("Staleness Warning:"));
+    assert!(!md.contains("Dynamic Function evaluation on query parameter expr"));
+
+    let md_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            "--markdown-run",
+            &run_id.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run sekiwake --markdown-run");
+    assert!(md_cli.status.success());
+    assert_eq!(String::from_utf8_lossy(&md_cli.stdout), md);
+
+    // 5. to_html_report & --report-run exclude false_positive, escape untrusted HTML, and include print-to-PDF CSS.
+    let html = to_html_report(&store, run_id).unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("@media print"));
+    assert!(html.contains("Code Slice SHA-256:"));
+    assert!(html.contains("Stale on disk:"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(!html.contains("Dynamic Function evaluation on query parameter expr"));
+
+    let html_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            "--report-run",
+            &run_id.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run sekiwake --report-run");
+    assert!(html_cli.status.success());
+    assert_eq!(String::from_utf8_lossy(&html_cli.stdout), html);
+
+    let _ = fs::remove_dir_all(&root);
+}

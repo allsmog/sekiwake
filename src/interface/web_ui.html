@@ -6,8 +6,8 @@
 <title>Sekiwake Workbench</title>
 <style>
 :root {
-  --bg: #0b0e14; --panel: #121722; --panel-2: #171e2d; --border: #253047;
-  --text: #e6edf7; --muted: #8b9bb4; --accent: #5ea1ff;
+  --bg: #0b0e14; --panel: #121722; --panel-2: #171e2d; --panel-3: #1d2639; --border: #253047;
+  --text: #e6edf7; --muted: #8b9bb4; --accent: #5ea1ff; --violet: #a78bfa; --cyan: #38bdf8;
   --crit: #ff5c7a; --high: #ff944d; --med: #f2c94c; --low: #6ec6ff; --ok: #3ddc97;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
@@ -16,24 +16,41 @@
 body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.45; }
 button, select, input, textarea { font: inherit; color: inherit; }
 header.mission {
-  position: sticky; top: 0; z-index: 20; background: rgba(11,14,20,0.95); backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between;
+  position: sticky; top: 0; z-index: 25; background: rgba(11,14,20,0.95); backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border); padding: 10px 20px; display: flex; flex-direction: column; gap: 8px;
 }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.02em; }
+.mission-top { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.03em; }
 .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
-.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.preflight-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pf-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-family: var(--mono); background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+}
+.pf-pill.ready { border-color: rgba(61,220,151,0.45); color: #bfffe3; background: rgba(61,220,151,0.09); }
+.pf-pill.warn { border-color: rgba(242,201,76,0.45); color: #fce49c; background: rgba(242,201,76,0.08); }
+.pf-dot { width: 6px; height: 6px; border-radius: 50%; background: #5a6882; }
+.pf-pill.ready .pf-dot { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.pf-pill.warn .pf-dot { background: var(--med); }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 select, input[type="text"] {
   background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; color: var(--text);
 }
 .btn {
   background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px;
-  cursor: pointer; transition: 0.12s; font-size: 13px;
+  cursor: pointer; transition: 0.12s; font-size: 13px; display: inline-flex; align-items: center; gap: 6px;
 }
-.btn:hover { border-color: var(--accent); color: #fff; }
+.btn:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn.primary { background: #1e3a6e; border-color: var(--accent); color: #fff; }
 .btn.ok { background: #123b2c; border-color: var(--ok); color: #b7ffe0; }
+.btn.cyan { background: #103247; border-color: var(--cyan); color: #bae6fd; }
 .btn.danger { background: #3f1722; border-color: var(--crit); color: #ffc2ce; }
-.btn.small { padding: 3px 8px; font-size: 12px; }
+.btn.small { padding: 3px 9px; font-size: 12px; }
+.kbd {
+  font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px;
+  background: rgba(255,255,255,0.07); border: 1px solid var(--border); color: var(--muted);
+}
 .metrics {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px;
   padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0e131d;
@@ -43,22 +60,37 @@ select, input[type="text"] {
 .metric .v { font-size: 19px; font-weight: 700; margin-top: 2px; }
 .metric .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid transparent; }
-.b-critical { background: rgba(255,92,122,0.16); color: var(--crit); border-color: rgba(255,92,122,0.4); }
-.b-high { background: rgba(255,148,77,0.16); color: var(--high); border-color: rgba(255,148,77,0.4); }
-.b-medium { background: rgba(242,201,76,0.15); color: var(--med); border-color: rgba(242,201,76,0.4); }
+.b-critical { background: rgba(255,92,122,0.16); color: var(--crit); border-color: rgba(255,92,122,0.45); }
+.b-high { background: rgba(255,148,77,0.16); color: var(--high); border-color: rgba(255,148,77,0.45); }
+.b-medium { background: rgba(242,201,76,0.15); color: var(--med); border-color: rgba(242,201,76,0.45); }
 .b-low, .b-info { background: rgba(110,198,255,0.14); color: var(--low); border-color: rgba(110,198,255,0.35); }
-.b-pass, .b-confirmed, .b-verified, .b-guard_verified, .b-fixed { background: rgba(61,220,151,0.15); color: var(--ok); border-color: rgba(61,220,151,0.4); }
+.b-pass, .b-confirmed, .b-verified, .b-guard_verified, .b-fixed, .b-executed {
+  background: rgba(61,220,151,0.16); color: var(--ok); border-color: rgba(61,220,151,0.5);
+}
 .b-fail { background: rgba(255,92,122,0.18); color: var(--crit); border-color: rgba(255,92,122,0.5); }
-.b-muted, .b-false_positive, .b-open, .b-unverified, .b-source_trace { background: rgba(139,155,180,0.12); color: var(--muted); border-color: var(--border); }
-.tabs { display: flex; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: #0e131d; }
-.tab { padding: 8px 14px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; color: var(--muted); }
+.b-muted, .b-false_positive, .b-open, .b-unverified, .b-source_trace {
+  background: rgba(139,155,180,0.12); color: var(--muted); border-color: var(--border);
+}
+.b-cyan { background: rgba(56,189,248,0.15); color: var(--cyan); border-color: rgba(56,189,248,0.45); }
+.b-violet { background: rgba(167,139,250,0.15); color: var(--violet); border-color: rgba(167,139,250,0.45); }
+.b-status-2xx { background: rgba(61,220,151,0.18); color: var(--ok); border-color: rgba(61,220,151,0.5); font-family: var(--mono); }
+.b-status-3xx { background: rgba(56,189,248,0.18); color: var(--cyan); border-color: rgba(56,189,248,0.5); font-family: var(--mono); }
+.b-status-4xx { background: rgba(242,201,76,0.18); color: var(--med); border-color: rgba(242,201,76,0.5); font-family: var(--mono); }
+.b-status-5xx { background: rgba(255,92,122,0.2); color: var(--crit); border-color: rgba(255,92,122,0.55); font-family: var(--mono); }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: #0e131d; }
+.tab { padding: 8px 14px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; color: var(--muted); user-select: none; }
+.tab:hover { color: var(--text); }
 .tab.active { background: var(--bg); border-color: var(--border); color: #fff; font-weight: 600; margin-bottom: -1px; }
-main { padding: 18px 20px 80px; max-width: 1400px; margin: 0 auto; }
+main { padding: 18px 20px 80px; max-width: 1440px; margin: 0 auto; }
 .lane-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .lane-pill { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12px; color: var(--muted); }
 .lane-pill strong { color: var(--text); }
 .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
-.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; overflow: hidden; }
+
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; transition: box-shadow 0.25s, border-color 0.25s; }
+.card.executed-card { border-color: rgba(61,220,151,0.45); box-shadow: 0 0 0 1px rgba(61,220,151,0.12), 0 8px 24px rgba(0,0,0,0.32); }
+.card.flash-focus { border-color: var(--accent) !important; box-shadow: 0 0 0 2px rgba(94,161,255,0.55), 0 0 28px rgba(94,161,255,0.28) !important; }
 .card-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; background: var(--panel-2); }
 .card-body { padding: 14px 16px; display: grid; gap: 12px; }
 .loc { font-family: var(--mono); font-size: 12px; color: var(--accent); }
@@ -66,12 +98,129 @@ pre.code {
   margin: 0; padding: 12px; background: #090c12; border: 1px solid var(--border); border-radius: 6px;
   font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
 }
+
+/* Line-numbered code slice with crimson/rose vulnerable range highlight */
+.code-viewer {
+  background: #080b10; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; font-family: var(--mono); font-size: 12px;
+}
+.code-viewer-head {
+  padding: 6px 12px; background: #101622; border-bottom: 1px solid var(--border);
+  display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted);
+}
+.code-lines { overflow-x: auto; padding: 6px 0; }
+.code-line { display: grid; grid-template-columns: 52px 1fr; padding: 1px 12px 1px 0; line-height: 1.5; }
+.code-line.ctx { color: #71829f; }
+.code-line.hl {
+  background: rgba(255,92,122,0.14); border-left: 3px solid var(--crit); color: #ffe7ec;
+}
+.code-line.hl .ln { color: #ff859d; font-weight: 700; }
+.code-line .ln {
+  text-align: right; padding-right: 12px; color: #4e5f7c; user-select: none; border-right: 1px solid #1a2335; margin-right: 12px;
+}
+.code-line .src { white-space: pre-wrap; word-break: break-word; }
+
+/* Executed Proof Showcase: HTTP Exchange Side-by-Side */
+.proof-section { display: grid; gap: 10px; }
+.proof-title-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.http-card { background: #0b1019; border: 1px solid #263652; border-radius: 8px; overflow: hidden; }
+.http-head {
+  padding: 8px 12px; background: #121a2a; border-bottom: 1px solid #263652;
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+}
+.http-panes { display: grid; grid-template-columns: 1fr 1fr; border-top: none; }
+@media (max-width: 860px) { .http-panes { grid-template-columns: 1fr; } }
+.http-pane { display: flex; flex-direction: column; min-width: 0; }
+.http-pane:first-child { border-right: 1px solid #222f46; }
+@media (max-width: 860px) { .http-pane:first-child { border-right: none; border-bottom: 1px solid #222f46; } }
+.http-pane-label {
+  padding: 5px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+  color: var(--muted); background: #0e1420; border-bottom: 1px solid #1b2538; display: flex; justify-content: space-between;
+}
+.http-pane pre {
+  margin: 0; padding: 10px 12px; font-family: var(--mono); font-size: 11.5px; line-height: 1.45;
+  white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; color: #dbe7fa;
+}
+.http-hdr-line { color: #7db4ff; }
+.http-body-sep { display: block; border-top: 1px dashed #25344f; margin: 6px 0; }
+
+/* Digital Twin Terminal Proof Card */
+.twin-card { background: #070a0f; border: 1px solid #27374f; border-radius: 8px; overflow: hidden; box-shadow: inset 0 1px 0 rgba(255,255,255,0.03); }
+.twin-chrome {
+  padding: 8px 12px; background: linear-gradient(180deg, #161d2c 0%, #101622 100%);
+  border-bottom: 1px solid #253147; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+}
+.term-dots { display: inline-flex; gap: 5px; margin-right: 4px; }
+.term-dots span { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.twin-log {
+  margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  max-height: 340px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #c7d4e8;
+}
+.tl-err { color: #ff6b86; font-weight: 700; }
+.tl-pass { color: #3ddc97; font-weight: 700; }
+.tl-warn { color: #f2c94c; }
+.tl-trace { color: #67d4ff; }
+.tl-frame { color: #a78bfa; }
+.tl-dim { color: #63738f; }
+
+/* Markdown Report Block */
+.md-box {
+  background: #0e131e; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; font-size: 13px;
+}
+.md-box h1, .md-box h2, .md-box h3 { margin: 10px 0 6px; color: #fff; }
+.md-box h1 { font-size: 18px; }
+.md-box h2 { font-size: 15px; border-bottom: 1px solid #1e2940; padding-bottom: 4px; }
+.md-box h3 { font-size: 13.5px; color: var(--accent); }
+.md-box p { margin: 6px 0; }
+.md-box ul { margin: 6px 0; padding-left: 20px; }
+.md-box li { margin: 3px 0; }
+.md-box code { font-family: var(--mono); font-size: 12px; background: #192235; padding: 1px 5px; border-radius: 4px; color: #a7d1ff; }
+.md-box pre { margin: 8px 0; padding: 10px 12px; background: #080b10; border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+.md-box pre code { background: transparent; padding: 0; color: #dce7f7; }
+.md-box table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 12.5px; }
+.md-box th, .md-box td { border: 1px solid var(--border); padding: 6px 9px; text-align: left; }
+.md-box th { background: var(--panel-2); }
+
 .guard-box { background: rgba(94,161,255,0.08); border-left: 3px solid var(--accent); padding: 8px 12px; border-radius: 0 6px 6px 0; font-size: 13px; }
-.triage-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); }
+.spec-strip {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 7px 10px;
+  background: #101725; border: 1px solid #243350; border-radius: 6px; font-size: 12px; color: var(--muted);
+}
+.triage-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-top: 10px; border-top: 1px solid var(--border); }
+.replay-banner {
+  padding: 7px 10px; border-radius: 6px; font-size: 12px; border: 1px solid var(--border); background: #111a29;
+}
+.replay-banner.ok { border-color: rgba(61,220,151,0.5); color: #bfffe3; background: rgba(61,220,151,0.1); }
+.replay-banner.err { border-color: rgba(255,92,122,0.5); color: #ffc2ce; background: rgba(255,92,122,0.1); }
+
+/* SVG Proof-Chain Graph */
+.graph-toolbar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+  padding: 10px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px;
+}
+.graph-legend { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; color: var(--muted); }
+.leg-item { display: inline-flex; align-items: center; gap: 5px; }
+.leg-swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.graph-stage { display: grid; grid-template-columns: 1fr 330px; gap: 12px; margin-bottom: 14px; }
+@media (max-width: 1020px) { .graph-stage { grid-template-columns: 1fr; } }
+.svg-wrap {
+  background: radial-gradient(circle at 25% 20%, #111827 0%, #080b11 100%);
+  border: 1px solid var(--border); border-radius: 10px; height: 560px; overflow: hidden; position: relative; cursor: grab;
+}
+.svg-wrap.dragging { cursor: grabbing; }
+.svg-wrap svg { width: 100%; height: 100%; display: block; user-select: none; }
+.svg-hint {
+  position: absolute; bottom: 8px; left: 10px; font-size: 11px; color: var(--muted);
+  background: rgba(11,14,20,0.8); padding: 3px 8px; border-radius: 5px; border: 1px solid var(--border); pointer-events: none;
+}
+.inspector-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; display: flex; flex-direction: column; max-height: 560px; overflow: hidden;
+}
+.inspector-body { padding: 12px 14px; overflow-y: auto; display: grid; gap: 10px; font-size: 13px; }
+
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
 .list-item { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; gap: 8px; align-items: center; }
 .list-item:last-child { border-bottom: none; }
-.activity-box { max-height: 460px; overflow-y: auto; position: relative; font-family: var(--mono); font-size: 12px; background: #090c12; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.activity-box { max-height: 480px; overflow-y: auto; position: relative; font-family: var(--mono); font-size: 12px; background: #090c12; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
 .jump-btn { position: sticky; bottom: 8px; float: right; display: none; }
 .jump-btn.show { display: inline-block; }
 
@@ -94,24 +243,52 @@ pre.code {
 .mention-opt { padding: 6px 10px; cursor: pointer; font-family: var(--mono); font-size: 12px; border-bottom: 1px solid var(--border); }
 .mention-opt:hover { background: #22324f; }
 .inline-err { color: var(--crit); font-size: 12px; }
+
+/* Cmd+K Quick-Jump Palette Modal */
+.cmdk-backdrop {
+  position: fixed; inset: 0; z-index: 80; background: rgba(5,8,13,0.72); backdrop-filter: blur(5px);
+  display: none; align-items: flex-start; justify-content: center; padding-top: 10vh;
+}
+.cmdk-backdrop.open { display: flex; }
+.cmdk-modal {
+  width: 620px; max-width: 94vw; background: var(--panel); border: 1px solid #354769;
+  border-radius: 12px; box-shadow: 0 24px 64px rgba(0,0,0,0.65); overflow: hidden; display: flex; flex-direction: column;
+}
+.cmdk-input-row { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+.cmdk-input-row input {
+  flex: 1; background: transparent; border: none; outline: none; font-size: 15px; color: #fff; padding: 0;
+}
+.cmdk-list { max-height: 380px; overflow-y: auto; padding: 6px; }
+.cmdk-item {
+  padding: 8px 10px; border-radius: 7px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+}
+.cmdk-item.active, .cmdk-item:hover { background: #1e2d48; }
+.cmdk-cat { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-family: var(--mono); }
+.cmdk-foot { padding: 7px 14px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; background: #0e131e; }
 </style>
 </head>
 <body>
 <header class="mission">
-  <div class="brand"><span class="dot" id="liveDot"></span><span>SEKIWAKE WORKBENCH</span></div>
-  <div class="controls">
-    <select id="runSelect" title="Select run"></select>
-    <label style="font-size:12px;color:var(--muted)">Policy Gate:
-      <select id="gateSelect">
-        <option value="critical">fail on critical</option>
-        <option value="high" selected>fail on high+</option>
-        <option value="medium">fail on medium+</option>
-        <option value="off">advisory only</option>
-      </select>
-    </label>
-    <button class="btn" id="refreshBtn">Refresh</button>
-    <button class="btn" id="sarifBtn" title="Download SARIF 2.1.0 report">Export SARIF</button>
-    <button class="btn primary" id="btwBtn">/btw Side Question (?)</button>
+  <div class="mission-top">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px">
+      <div class="brand"><span class="dot" id="liveDot"></span><span>SEKIWAKE WORKBENCH</span></div>
+      <div class="preflight-bar" id="preflightBar" title="Environment readiness"></div>
+    </div>
+    <div class="controls">
+      <select id="runSelect" title="Select run"></select>
+      <label style="font-size:12px;color:var(--muted)">Policy Gate:
+        <select id="gateSelect">
+          <option value="critical">fail on critical</option>
+          <option value="high" selected>fail on high+</option>
+          <option value="medium">fail on medium+</option>
+          <option value="off">advisory only</option>
+        </select>
+      </label>
+      <button class="btn" id="cmdkBtn" title="Quick jump palette (Cmd+K / Ctrl+K)">Jump <span class="kbd">Cmd+K</span></button>
+      <button class="btn" id="refreshBtn">Refresh</button>
+      <button class="btn" id="sarifBtn" title="Download SARIF 2.1.0 report">Export SARIF</button>
+      <button class="btn primary" id="btwBtn">/btw Side Question (?)</button>
+    </div>
   </div>
 </header>
 
@@ -119,9 +296,10 @@ pre.code {
 
 <nav class="tabs">
   <div class="tab active" data-tab="findings">Findings Workbench</div>
-  <div class="tab" data-tab="graph">Dual Graph & Guards</div>
+  <div class="tab" data-tab="graph">Dual Graph &amp; Guards</div>
   <div class="tab" data-tab="coverage">Blindspot Coverage Explorer</div>
   <div class="tab" data-tab="activity">Live Activity Stream</div>
+  <div class="tab" data-tab="report">Report</div>
 </nav>
 
 <main>
@@ -129,7 +307,7 @@ pre.code {
 
   <section id="tab-findings">
     <div class="filters">
-      <input type="text" id="findingSearch" placeholder="Filter findings (file, class, title)..." style="min-width:260px" />
+      <input type="text" id="findingSearch" placeholder="Filter findings (file, class, title, proof)..." style="min-width:280px" />
       <select id="sevFilter">
         <option value="all">All severities</option>
         <option value="critical">Critical</option>
@@ -144,21 +322,61 @@ pre.code {
         <option value="false_positive">False Positive</option>
         <option value="fixed">Fixed</option>
       </select>
+      <select id="proofFilter">
+        <option value="all">All proofs</option>
+        <option value="executed">Executed only</option>
+        <option value="source_trace">Source trace</option>
+      </select>
     </div>
     <div id="findingsList"></div>
   </section>
 
   <section id="tab-graph" style="display:none">
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head"><strong>Exploration Intents</strong><span id="intentCount" class="badge b-muted">0</span></div>
-        <div id="intentsList"></div>
+    <div class="graph-toolbar">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        <button class="btn small primary" id="graphSvgBtn">SVG Proof-Chain</button>
+        <button class="btn small" id="graphListBtn">List View</button>
+        <span style="width:1px;height:18px;background:var(--border);margin:0 4px"></span>
+        <button class="btn small" id="graphZoomIn" title="Zoom in">+</button>
+        <button class="btn small" id="graphZoomOut" title="Zoom out">-</button>
+        <button class="btn small" id="graphFit" title="Fit DAG to canvas">Fit</button>
+        <button class="btn small" id="graphReset" title="Reset view">100%</button>
       </div>
-      <div class="card">
-        <div class="card-head"><strong>Verified Guards & Blindspots</strong><span id="factCount" class="badge b-muted">0</span></div>
-        <div id="factsList"></div>
+      <div class="graph-legend">
+        <span class="leg-item"><span class="leg-swatch" style="background:#5ea1ff"></span>Goal</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#a78bfa"></span>Intent</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#f2c94c"></span>Fact</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#ff5c7a"></span>Finding</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#3ddc97;box-shadow:0 0 8px #3ddc97"></span>Executed Path</span>
       </div>
     </div>
+
+    <div id="graphSvgPane" class="graph-stage">
+      <div class="svg-wrap" id="svgWrap">
+        <svg id="proofGraphSvg" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div class="svg-hint" id="svgStatsHint">Drag to pan | Scroll to zoom | Click any node to inspect</div>
+      </div>
+      <aside class="inspector-card">
+        <div class="card-head"><strong>Node Inspector</strong><span class="badge b-muted" id="inspectorKind">none</span></div>
+        <div class="inspector-body" id="inspectorBody">
+          <div style="color:var(--muted)">Click a Goal, Intent, Fact, or Finding card in the proof-chain graph to inspect its metadata, connected edges, and jump to finding evidence.</div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="graphListPane" style="display:none">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><strong>Exploration Intents</strong><span id="intentCount" class="badge b-muted">0</span></div>
+          <div id="intentsList"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><strong>Verified Guards &amp; Blindspots</strong><span id="factCount" class="badge b-muted">0</span></div>
+          <div id="factsList"></div>
+        </div>
+      </div>
+    </div>
+
     <div class="card" id="threatCard" style="display:none">
       <div class="card-head"><strong>Active Threat Model Digest</strong></div>
       <div class="card-body"><pre class="code" id="threatBody"></pre></div>
@@ -176,14 +394,35 @@ pre.code {
   <section id="tab-activity" style="display:none">
     <div class="activity-box" id="activityBox">
       <div id="activityRows"></div>
-      <button class="btn primary small jump-btn" id="jumpLatestBtn">Jump to latest ↓</button>
+      <button class="btn primary small jump-btn" id="jumpLatestBtn">Jump to latest v</button>
+    </div>
+  </section>
+
+  <section id="tab-report" style="display:none">
+    <div class="graph-toolbar">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <strong>Security Review Report</strong>
+        <span style="font-size:12px;color:var(--muted)">Excludes false_positive findings</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <button class="btn small primary" id="reportRenderToggle">Raw Markdown</button>
+        <button class="btn small ok" id="copyReportMdBtn">Copy Markdown</button>
+        <button class="btn small" id="downloadReportMdBtn">Download .md</button>
+        <button class="btn small cyan" id="downloadReportHtmlBtn">Download HTML</button>
+        <button class="btn small" id="openPrintReportBtn">Print / PDF</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-body" id="reportPreviewHost">
+        <div style="color:var(--muted)">Select a run to generate its Markdown &amp; HTML report.</div>
+      </div>
     </div>
   </section>
 </main>
 
 <aside class="drawer" id="btwDrawer" aria-label="/btw Side Questions">
   <div class="drawer-head">
-    <div><strong>/btw Side Questions</strong><div style="font-size:11px;color:var(--muted)">Immutable snapshot · never interrupts workers</div></div>
+    <div><strong>/btw Side Questions</strong><div style="font-size:11px;color:var(--muted)">Immutable snapshot | never interrupts workers</div></div>
     <div style="display:flex;gap:6px">
       <button class="btn small" id="btwClear">Clear</button>
       <button class="btn small" id="btwClose">Close</button>
@@ -195,11 +434,26 @@ pre.code {
     <div class="inline-err" id="btwErr"></div>
     <textarea id="btwInput" placeholder="Ask about this run, or type @ to mention a finding (#id) or file..."></textarea>
     <div style="display:flex;justify-content:space-between;align-items:center">
-      <span style="font-size:11px;color:var(--muted)">Read-only · Ctrl/Cmd+Enter to send</span>
+      <span style="font-size:11px;color:var(--muted)">Read-only | Ctrl/Cmd+Enter to send</span>
       <button class="btn primary small" id="btwSend">Ask /btw</button>
     </div>
   </div>
 </aside>
+
+<div class="cmdk-backdrop" id="cmdkBackdrop" role="dialog" aria-modal="true" aria-label="Quick Jump Palette">
+  <div class="cmdk-modal">
+    <div class="cmdk-input-row">
+      <span style="color:var(--accent);font-family:var(--mono);font-weight:700">&gt;</span>
+      <input type="text" id="cmdkInput" placeholder="Jump to finding, run, tab, or export..." autocomplete="off" />
+      <span class="kbd">ESC</span>
+    </div>
+    <div class="cmdk-list" id="cmdkList"></div>
+    <div class="cmdk-foot">
+      <span>Up/Down to navigate | Enter to jump</span>
+      <span>Sekiwake Quick Jump</span>
+    </div>
+  </div>
+</div>
 
 <script>
 const state = {
@@ -207,9 +461,20 @@ const state = {
   runId: null,
   overview: null,
   graph: null,
+  preflight: null,
+  activeTab: 'findings',
   rawMode: new Set(),
+  replayStatus: new Map(),
   btwHistory: [],
   pinnedBottom: true,
+  reportMd: '',
+  reportRaw: false,
+  graphMode: 'svg',
+  graphView: { tx: 24, ty: 24, scale: 1, bounds: { w: 1000, h: 520 } },
+  selectedNodeId: null,
+  cmdkOpen: false,
+  cmdkItems: [],
+  cmdkIdx: 0,
 };
 
 const sevRank = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
@@ -218,11 +483,79 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }
 
+async function copyText(text, btn, doneLabel = 'Copied') {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = doneLabel;
+      setTimeout(() => { btn.textContent = orig; }, 1400);
+    }
+  } catch (e) {
+    alert(`Copy failed: ${e.message}`);
+  }
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
   const data = await res.json().catch(() => ({ error: 'Invalid response' }));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
+}
+
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x.dataset.tab === tabName));
+  ['findings','graph','coverage','activity','report'].forEach(k => {
+    const sec = document.getElementById(`tab-${k}`);
+    if (sec) sec.style.display = (k === tabName) ? 'block' : 'none';
+  });
+  if (tabName === 'graph' && state.graph) {
+    renderGraphSvg();
+  }
+  if (tabName === 'report') {
+    loadReportTab();
+  }
+}
+
+async function loadPreflight() {
+  try {
+    state.preflight = await api('/api/preflight');
+    renderPreflight();
+  } catch (_) {}
+}
+
+function renderPreflight() {
+  const p = state.preflight;
+  const el = document.getElementById('preflightBar');
+  if (!p) { el.innerHTML = ''; return; }
+  const llmReady = p.anthropic_key_set || p.openai_key_set;
+  const llmLabel = p.anthropic_key_set && p.openai_key_set
+    ? 'LLM: Anthropic+OpenAI'
+    : p.anthropic_key_set ? 'LLM: Anthropic'
+    : p.openai_key_set ? 'LLM: OpenAI'
+    : 'LLM: Offline ($0)';
+  const pill = (label, ok, tip, warnIfOff = false) =>
+    `<span class="pf-pill ${ok ? 'ready' : (warnIfOff ? 'warn' : '')}" title="${esc(tip)}"><span class="pf-dot"></span>${esc(label)}</span>`;
+  el.innerHTML = [
+    `<span class="pf-pill" title="Sekiwake version">v${esc(p.version)}</span>`,
+    pill(llmLabel, llmReady, 'API key presence detected from environment (key values are never exposed)', true),
+    pill('Twin C', p.twin_c_image, 'Local Docker image for offline C/C++ ASan/UBSan Digital Twin proofs'),
+    pill('Twin Foundry', p.twin_foundry_image, 'Local Docker image for offline Solidity Foundry Digital Twin proofs'),
+    pill('Twin Node', p.twin_node_image, 'Local Docker image for offline Node module_http Digital Twin proofs'),
+    pill('CodeQL', p.codeql_available, 'Local CodeQL CLI detected on PATH for interprocedural taint variant sweeps'),
+  ].join('');
 }
 
 async function loadRuns(keepSelection = true) {
@@ -238,7 +571,7 @@ async function loadRuns(keepSelection = true) {
   for (const r of state.runs) {
     const opt = document.createElement('option');
     opt.value = r.id;
-    opt.textContent = `Run #${r.id} · ${r.target_name} (${r.findings_total} bugs · $${r.est_cost_usd.toFixed(2)} · ${r.status})`;
+    opt.textContent = `Run #${r.id} | ${r.target_name} (${r.findings_total} bugs | $${r.est_cost_usd.toFixed(2)} | ${r.status})`;
     sel.appendChild(opt);
   }
   if (!keepSelection || !state.runId || !state.runs.some(r => r.id === state.runId)) {
@@ -256,7 +589,11 @@ async function loadRunData() {
   ]);
   state.overview = ov;
   state.graph = gr;
+  state.reportMd = '';
   renderAll();
+  if (state.activeTab === 'report') {
+    loadReportTab();
+  }
 }
 
 function computeGate() {
@@ -278,20 +615,21 @@ function renderAll() {
   const gate = computeGate();
   const activeCount = fnds.filter(f => f.status === 'open' || f.status === 'confirmed').length;
   const fpCount = fnds.filter(f => f.status === 'false_positive').length;
+  const execCount = fnds.filter(f => f.proof_level === 'executed').length;
   const cacheTxt = r.cache_read_tokens === null ? 'unknown (legacy)' : `${r.cache_read_ratio.toFixed(1)}% hit`;
 
   document.getElementById('liveDot').style.background = r.status === 'running' ? '#f2c94c' : '#3ddc97';
   document.getElementById('metricsBar').innerHTML = `
     <div class="metric"><div class="k">Scan Status</div><div class="v"><span class="badge ${r.status==='failed'?'b-fail':'b-pass'}">${esc(r.status)}</span></div><div class="sub">${esc(r.stop_reason || r.model)}</div></div>
     <div class="metric"><div class="k">Policy Gate (Decoupled)</div><div class="v"><span class="badge ${gate.cls}">${esc(gate.label)}</span></div><div class="sub">Recomputes live on triage</div></div>
-    <div class="metric"><div class="k">Findings</div><div class="v">${activeCount} active <span style="font-size:13px;color:var(--muted)">/ ${fnds.length} total</span></div><div class="sub">${fpCount} dismissed as FP</div></div>
+    <div class="metric"><div class="k">Findings &amp; Proofs</div><div class="v">${activeCount} active <span style="font-size:13px;color:var(--muted)">/ ${fnds.length} total</span></div><div class="sub">${execCount} executed | ${fpCount} FP</div></div>
     <div class="metric"><div class="k">Module Coverage</div><div class="v">${cov.modules_audited} / ${cov.modules_total}</div><div class="sub">Surfaces: ${cov.entry_points_audited}/${cov.entry_points_total}</div></div>
-    <div class="metric"><div class="k">Estimated Spend</div><div class="v">$${r.est_cost_usd.toFixed(2)}</div><div class="sub">${(r.input_tokens/1000).toFixed(1)}k in · ${(r.output_tokens/1000).toFixed(1)}k out</div></div>
+    <div class="metric"><div class="k">Estimated Spend</div><div class="v">$${r.est_cost_usd.toFixed(2)}</div><div class="sub">${(r.input_tokens/1000).toFixed(1)}k in | ${(r.output_tokens/1000).toFixed(1)}k out</div></div>
     <div class="metric"><div class="k">Prompt Cache Read</div><div class="v">${esc(cacheTxt)}</div><div class="sub">${r.cache_read_tokens === null ? 'pre-migration run' : `${((r.cache_read_tokens||0)/1000).toFixed(0)}k cached`}</div></div>
   `;
 
   document.getElementById('laneRow').innerHTML = (state.overview.lanes || []).map(l => `
-    <div class="lane-pill"><strong>${esc(l.lane)}</strong> · ${l.tool_calls} calls · ${l.errors} err · $${l.est_cost_usd.toFixed(3)}</div>
+    <div class="lane-pill"><strong>${esc(l.lane)}</strong> | ${l.tool_calls} calls | ${l.errors} err | $${l.est_cost_usd.toFixed(3)}</div>
   `).join('');
 
   renderFindings();
@@ -300,14 +638,307 @@ function renderAll() {
   renderActivity();
 }
 
+/* Safe zero-dep Markdown renderer (escapes HTML first) */
+function renderMarkdown(raw) {
+  const text = String(raw || '').replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  let html = '';
+  let inCode = false;
+  let codeBuf = [];
+  let inUl = false;
+  let inTable = false;
+  let tableRows = [];
+
+  const flushUl = () => { if (inUl) { html += '</ul>'; inUl = false; } };
+  const flushTable = () => {
+    if (!inTable) return;
+    let t = '<table>';
+    tableRows.forEach((row, idx) => {
+      if (idx === 1 && row.every(c => /^[-:\s]+$/.test(c))) return;
+      const tag = idx === 0 ? 'th' : 'td';
+      t += '<tr>' + row.map(c => `<${tag}>${inlineMd(c)}</${tag}>`).join('') + '</tr>';
+    });
+    t += '</table>';
+    html += t;
+    inTable = false;
+    tableRows = [];
+  };
+  const inlineMd = (s) => {
+    let out = esc(s);
+    out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/_([^_]+)_/g, '<em>$1</em>');
+    return out;
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      flushUl(); flushTable();
+      if (inCode) {
+        html += `<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`;
+        codeBuf = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    const trimmed = line.trim();
+    if (!trimmed) { flushUl(); flushTable(); continue; }
+    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+      flushUl();
+      inTable = true;
+      tableRows.push(trimmed.slice(1, -1).split('|').map(c => c.trim()));
+      continue;
+    } else {
+      flushTable();
+    }
+    if (trimmed === '---') { flushUl(); html += '<hr style="border:none;border-top:1px solid var(--border);margin:12px 0" />'; continue; }
+    if (trimmed.startsWith('### ')) { flushUl(); html += `<h3>${inlineMd(trimmed.slice(4))}</h3>`; continue; }
+    if (trimmed.startsWith('## ')) { flushUl(); html += `<h2>${inlineMd(trimmed.slice(3))}</h2>`; continue; }
+    if (trimmed.startsWith('# ')) { flushUl(); html += `<h1>${inlineMd(trimmed.slice(2))}</h1>`; continue; }
+    if (/^[-*]\s+/.test(trimmed)) {
+      if (!inUl) { html += '<ul>'; inUl = true; }
+      html += `<li>${inlineMd(trimmed.replace(/^[-*]\s+/, ''))}</li>`;
+      continue;
+    }
+    flushUl();
+    html += `<p>${inlineMd(trimmed)}</p>`;
+  }
+  if (inCode) html += `<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`;
+  flushUl(); flushTable();
+  return html;
+}
+
+function renderCodeSlice(f) {
+  if (!f.code_slice) return '';
+  const before = Array.isArray(f.context_before) ? f.context_before : [];
+  const after = Array.isArray(f.context_after) ? f.context_after : [];
+  const sliceLines = f.code_slice.split('\n');
+  const startLine = Number(f.line_start) || 1;
+  const endLine = Number(f.line_end) || (startLine + sliceLines.length - 1);
+  const beforeStart = before.length ? (Number(f.context_start_line) || (startLine - before.length)) : startLine;
+
+  let rows = '';
+  before.forEach((src, i) => {
+    const ln = beforeStart + i;
+    rows += `<div class="code-line ctx"><span class="ln">${ln}</span><span class="src">${esc(src)}</span></div>`;
+  });
+  sliceLines.forEach((src, i) => {
+    const ln = startLine + i;
+    const isHl = ln >= startLine && ln <= endLine;
+    rows += `<div class="code-line ${isHl ? 'hl' : 'ctx'}"><span class="ln">${ln}</span><span class="src">${esc(src)}</span></div>`;
+  });
+  after.forEach((src, i) => {
+    const ln = endLine + 1 + i;
+    rows += `<div class="code-line ctx"><span class="ln">${ln}</span><span class="src">${esc(src)}</span></div>`;
+  });
+
+  return `
+    <div class="code-viewer">
+      <div class="code-viewer-head">
+        <span><strong style="color:var(--text)">${esc(f.file_path)}</strong> : lines ${startLine}-${endLine}</span>
+        ${f.blob_sha256 ? `<span>sha256:${esc(f.blob_sha256.slice(0, 12))}</span>` : ''}
+      </div>
+      <div class="code-lines">${rows}</div>
+    </div>`;
+}
+
+function statusPillClass(code) {
+  if (code >= 500) return 'b-status-5xx';
+  if (code >= 400) return 'b-status-4xx';
+  if (code >= 300) return 'b-status-3xx';
+  if (code >= 200) return 'b-status-2xx';
+  return 'b-muted';
+}
+
+function formatHttpPane(head, body) {
+  const hLines = String(head || '').split(/\r?\n/).map((ln, idx) =>
+    idx === 0 ? `<strong style="color:#fff">${esc(ln)}</strong>` : `<span class="http-hdr-line">${esc(ln)}</span>`
+  ).join('\n');
+  const b = String(body || '');
+  return b ? `${hLines}<span class="http-body-sep"></span>${esc(b)}` : hLines;
+}
+
+function shellEscapeSingle(s) {
+  return `'${String(s || '').replace(/'/g, `'\\''`)}'`;
+}
+
+function buildCurlCommand(ex) {
+  const parts = ['curl', '-i', '-X', ex.method || 'GET', shellEscapeSingle(ex.url || '')];
+  const hdrLines = String(ex.req_head || '').split(/\r?\n/).slice(1);
+  for (const raw of hdrLines) {
+    const idx = raw.indexOf(':');
+    if (idx <= 0) continue;
+    const k = raw.slice(0, idx).trim();
+    const v = raw.slice(idx + 1).trim();
+    if (!k || /^(host|content-length)$/i.test(k)) continue;
+    parts.push('-H', shellEscapeSingle(`${k}: ${v}`));
+  }
+  if (ex.req_body_preview && ex.req_body_preview.length > 0) {
+    parts.push('--data-raw', shellEscapeSingle(ex.req_body_preview));
+  }
+  return parts.join(' ');
+}
+
+function colorizeTwinLog(raw) {
+  return String(raw || '').split('\n').map(line => {
+    const e = esc(line);
+    if (/ERROR:\s*(AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)|SUMMARY:\s*AddressSanitizer|runtime error:|stack-buffer-overflow|heap-buffer-overflow|use-after-free|SEGV|\[FAIL|Revert/i.test(line)) {
+      return `<span class="tl-err">${e}</span>`;
+    }
+    if (/\[PASS\]|Suite result:\s*ok|control ok/i.test(line)) {
+      return `<span class="tl-pass">${e}</span>`;
+    }
+    if (/^--- (stdout|stderr) ---|^recipe=|^exit_code=|^timed_out=/.test(line)) {
+      return `<span class="tl-dim">${e}</span>`;
+    }
+    if (/^\s*#\d+\s+0x|at\s+[\w./-]+:\d+/.test(line)) {
+      return `<span class="tl-frame">${e}</span>`;
+    }
+    if (/Traces:|├─|└─|emit\s+|\[gas:/.test(line)) {
+      return `<span class="tl-trace">${e}</span>`;
+    }
+    if (/warning:|timed_out=true/i.test(line)) {
+      return `<span class="tl-warn">${e}</span>`;
+    }
+    return e;
+  }).join('\n');
+}
+
+function recipeBadgeClass(recipe) {
+  switch (recipe) {
+    case 'foundry': return 'b-violet';
+    case 'c_project':
+    case 'c_harness': return 'b-critical';
+    case 'module_http': return 'b-cyan';
+    default: return 'b-muted';
+  }
+}
+
+function renderHttpExchanges(f) {
+  const list = f.http_exchanges || [];
+  if (!list.length) return '';
+  return `<div class="proof-section">
+    ${list.map((ex, idx) => {
+      const roleLabel = ex.role === 'reproducer' ? 'REPRODUCER PROBE' : 'NEGATIVE CONTROL';
+      const roleCls = ex.role === 'reproducer' ? 'b-executed' : 'b-muted';
+      return `
+      <div class="http-card">
+        <div class="http-head">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <span class="badge ${roleCls}">${esc(roleLabel)}</span>
+            <span class="badge b-cyan" style="font-family:var(--mono)">${esc(ex.method)}</span>
+            <span class="loc">${esc(ex.url)}</span>
+            <span class="badge ${statusPillClass(ex.http_status)}">HTTP ${esc(ex.http_status)}</span>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span style="font-size:11px;font-family:var(--mono);color:var(--muted)">sha256:${esc((ex.resp_sha256 || ex.blob_sha256 || '').slice(0, 10))}</span>
+            <button class="btn small" onclick="copyCurl(${f.id}, ${idx}, this)">Copy as curl</button>
+          </div>
+        </div>
+        <div class="http-panes">
+          <div class="http-pane">
+            <div class="http-pane-label"><span>Request</span><span>${esc(ex.blob_len || 0)} B</span></div>
+            <pre>${formatHttpPane(ex.req_head, ex.req_body_preview)}</pre>
+          </div>
+          <div class="http-pane">
+            <div class="http-pane-label"><span>Response</span><span>${esc(ex.resp_len || 0)} B</span></div>
+            <pre>${formatHttpPane(ex.resp_head, ex.resp_body_preview)}</pre>
+          </div>
+        </div>
+      </div>`;
+    }).join('')}
+  </div>`;
+}
+
+function renderTwinLogs(f) {
+  const list = f.twin_logs || [];
+  if (!list.length) return '';
+  return `<div class="proof-section">
+    ${list.map(tw => {
+      const roleLabel = tw.role === 'reproducer' ? 'PROBE' : 'CONTROL';
+      const roleCls = tw.role === 'reproducer' ? 'b-executed' : 'b-muted';
+      const exitStr = tw.timed_out ? 'TIMEOUT' : (tw.exit_code === null || tw.exit_code === undefined ? 'exit n/a' : `exit ${tw.exit_code}`);
+      const exitCls = tw.timed_out ? 'b-medium' : (tw.exit_code === 0 ? 'b-pass' : 'b-fail');
+      return `
+      <div class="twin-card">
+        <div class="twin-chrome">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <span class="term-dots"><span style="background:#ff5f56"></span><span style="background:#ffbd2e"></span><span style="background:#27c93f"></span></span>
+            <strong style="font-size:12px">Digital Twin Proof</strong>
+            <span class="badge b-cyan" style="font-family:var(--mono)">--network none</span>
+            <span class="badge ${recipeBadgeClass(tw.recipe)}" style="font-family:var(--mono)">${esc(tw.recipe)}</span>
+            <span class="badge ${roleCls}">${esc(roleLabel)}</span>
+            <span class="badge ${exitCls}" style="font-family:var(--mono)">${esc(exitStr)}</span>
+          </div>
+          <span style="font-size:11px;font-family:var(--mono);color:var(--muted)">sha256:${esc((tw.blob_sha256 || '').slice(0, 12))}</span>
+        </div>
+        <pre class="twin-log">${colorizeTwinLog(tw.log_preview)}</pre>
+      </div>`;
+    }).join('')}
+  </div>`;
+}
+
+function renderTwinSpecMeta(f) {
+  const s = f.twin_spec;
+  if (!s || !s.has_replay_spec) return '';
+  const bits = [];
+  if (s.recipe) bits.push(`recipe: <strong>${esc(s.recipe)}</strong>`);
+  if (s.image) bits.push(`image: <code>${esc(s.image)}</code>`);
+  if (s.network) bits.push(`isolation: <code>--network ${esc(s.network)}</code>`);
+  if (s.oracle) bits.push(`oracle: <code>${esc(s.oracle)}</code>`);
+  if (s.test_sol_name) bits.push(`test: <code>${esc(s.test_sol_name)}</code>`);
+  if (s.build_preset) bits.push(`preset: <code>${esc(s.build_preset)}</code>`);
+  if (s.passed_replays !== null && s.passed_replays !== undefined && s.total_replays) {
+    bits.push(`replays: <strong>${s.passed_replays}/${s.total_replays}</strong>`);
+  }
+  return `<div class="spec-strip"><span class="badge b-pass">Saved $0 Replay Recipe</span> ${bits.join(' | ')}</div>`;
+}
+
+function buildFindingMarkdown(f) {
+  const lines = [
+    `## [${(f.severity || 'info').toUpperCase()}] #${f.id} ${f.name}`,
+    '',
+    `- **Class:** \`${f.vuln_class}\``,
+    `- **Status:** \`${f.status}\` | **Proof Level:** \`${(f.proof_level || 'source_trace').toUpperCase()}\``,
+    `- **Location:** \`${f.file_path}:${f.line_start}-${f.line_end}\``,
+  ];
+  if (f.blob_sha256) lines.push(`- **Evidence SHA-256:** \`${f.blob_sha256}\``);
+  lines.push('', '### Summary', f.summary || '');
+  if (f.counterevidence) lines.push('', '### Counterevidence / Guard Check', f.counterevidence);
+  if (f.code_slice) {
+    lines.push('', '### Code Evidence', '```');
+    f.code_slice.split('\n').forEach((ln, idx) => lines.push(`${(Number(f.line_start) || 1) + idx} | ${ln}`));
+    lines.push('```');
+  }
+  if ((f.http_exchanges || []).length) {
+    lines.push('', '### Executed HTTP Proofs');
+    for (const ex of f.http_exchanges) {
+      lines.push(`- \`${ex.role}\`: \`${ex.method} ${ex.url}\` -> HTTP ${ex.http_status}`);
+    }
+  }
+  if ((f.twin_logs || []).length) {
+    lines.push('', '### Digital Twin Proofs (--network none)');
+    for (const tw of f.twin_logs) {
+      lines.push(`- \`${tw.role}\` recipe \`${tw.recipe}\` (exit ${tw.exit_code ?? 'n/a'})`);
+    }
+  }
+  if (f.report_md) lines.push('', '### Analysis & Trace', f.report_md);
+  return lines.join('\n');
+}
+
 function renderFindings() {
   const q = document.getElementById('findingSearch').value.trim().toLowerCase();
   const sev = document.getElementById('sevFilter').value;
   const st = document.getElementById('statusFilter').value;
+  const prf = document.getElementById('proofFilter').value;
   const list = (state.overview?.findings || []).filter(f => {
     if (sev !== 'all' && f.severity !== sev) return false;
     if (st !== 'all' && f.status !== st) return false;
-    if (q && !`${f.name} ${f.file_path} ${f.vuln_class} ${f.summary}`.toLowerCase().includes(q)) return false;
+    if (prf !== 'all' && f.proof_level !== prf) return false;
+    if (q && !`${f.id} ${f.name} ${f.file_path} ${f.vuln_class} ${f.summary} ${f.proof_level}`.toLowerCase().includes(q)) return false;
     return true;
   });
   const el = document.getElementById('findingsList');
@@ -317,23 +948,27 @@ function renderFindings() {
   }
   el.innerHTML = list.map(f => {
     const isRaw = state.rawMode.has(f.id);
-    const verHtml = (f.verifications || []).slice(0, 2).map(v =>
-      `<div style="font-size:12px;color:var(--muted)">Retest (${esc(v.mode)}): <span class="badge ${v.verdict==='reproduced'?'b-fail':v.verdict==='disproved'?'b-pass':'b-muted'}">${esc(v.verdict)}</span> ${esc(v.notes)}</div>`
+    const isExec = f.proof_level === 'executed';
+    const hasReplay = Boolean(f.twin_spec && f.twin_spec.has_replay_spec);
+    const replayBanner = state.replayStatus.get(f.id);
+    const verHtml = (f.verifications || []).slice(0, 3).map(v =>
+      `<div style="font-size:12px;color:var(--muted)">Verification (${esc(v.mode)}): <span class="badge ${v.verdict==='reproduced'?'b-fail':v.verdict==='disproved'?'b-pass':'b-muted'}">${esc(v.verdict)}</span> ${esc(v.notes)}</div>`
     ).join('');
     return `
-    <article class="card">
+    <article class="card ${isExec ? 'executed-card' : ''}" id="finding-card-${f.id}">
       <div class="card-head">
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <div style="display:flex;flex-wrap:wrap;gap:7px;align-items:center">
           <span class="badge b-${esc(f.severity)}">${esc(f.severity.toUpperCase())}</span>
           <strong>#${f.id} ${esc(f.name)}</strong>
           <span class="badge b-muted">${esc(f.vuln_class)}</span>
           <span class="badge b-${esc(f.status)}">${esc(f.status)}</span>
-          <span class="badge b-${esc(f.proof_level)}">${esc(f.proof_level)}</span>
+          <span class="badge b-${esc(f.proof_level)}">${isExec ? 'EXECUTED PROOF' : esc(f.proof_level.toUpperCase())}</span>
           ${f.quality ? `<span class="badge ${f.quality.verification_state==='verified'?'b-pass':f.quality.verification_state==='stale'||f.quality.verification_state==='missing_evidence'?'b-fail':'b-muted'}">${esc(f.quality.verification_state)}</span>` : ''}
           ${f.worker ? `<span class="badge b-muted">by ${esc(f.worker)}</span>` : ''}
         </div>
-        <div style="display:flex;gap:6px;align-items:center">
+        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
           <span class="loc">${esc(f.file_path)}:${f.line_start}-${f.line_end}</span>
+          <button class="btn small" onclick="copyFindingMd(${f.id}, this)">Copy Finding (MD)</button>
           <button class="btn small" onclick="toggleRaw(${f.id})">${isRaw ? 'Formatted' : 'Raw JSON'}</button>
           <button class="btn small" onclick="askAboutFinding(${f.id})">/btw</button>
         </div>
@@ -343,9 +978,13 @@ function renderFindings() {
           ${f.quality && f.quality.stale_on_disk ? `<div style="background:#3a1d24;border:1px solid #6b2634;color:#ff9aa9;padding:6px 10px;border-radius:6px;font-size:12px"><strong>Evidence stale on disk:</strong> ${esc(f.quality.staleness_reason)}</div>` : ''}
           <div>${esc(f.summary)}</div>
           <div class="guard-box"><strong>Counterevidence / Guard Check:</strong> ${esc(f.counterevidence || '(none)')}</div>
-          ${f.code_slice ? `<pre class="code">${esc(f.code_slice)}</pre>` : ''}
-          ${f.blob_sha256 ? `<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">Immutable evidence blob SHA-256: ${esc(f.blob_sha256)}</div>` : ''}
+          ${renderCodeSlice(f)}
+          ${renderTwinSpecMeta(f)}
+          ${renderHttpExchanges(f)}
+          ${renderTwinLogs(f)}
+          ${f.report_md ? `<div class="md-box"><div style="font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);margin-bottom:6px">Analysis &amp; Proof Report</div>${renderMarkdown(f.report_md)}</div>` : ''}
           ${verHtml}
+          ${replayBanner ? `<div class="replay-banner ${replayBanner.ok ? 'ok' : 'err'}">${esc(replayBanner.text)}</div>` : ''}
         `}
         <div class="triage-bar">
           <span style="font-size:12px;color:var(--muted)">Triage:</span>
@@ -354,13 +993,15 @@ function renderFindings() {
           <button class="btn small ${f.status==='fixed'?'ok':''}" onclick="triage(${f.id},'fixed')">Fixed</button>
           <button class="btn small" onclick="triage(${f.id},'open')">Reopen</button>
           <span style="flex:1"></span>
-          <button class="btn small primary" onclick="retest(${f.id}, this)">Retest on Disk</button>
+          <button class="btn small ${hasReplay ? 'ok' : ''}" onclick="replayProof(${f.id}, this)" title="Deterministic zero-LLM replay using saved ProofSpec or Digital Twin recipe">Replay Proof ($0)</button>
+          <button class="btn small primary" onclick="retestLlm(${f.id}, this)" title="Run adversarial LLM static falsifier against current file on disk">LLM Retest</button>
         </div>
       </div>
     </article>`;
   }).join('');
 }
 
+/* Interactive Zero-Dep SVG Proof-Chain Graph */
 function renderGraph() {
   const intents = state.graph?.intents || [];
   const facts = state.graph?.facts || [];
@@ -381,7 +1022,7 @@ function renderGraph() {
         <div><span class="badge ${ft.state==='guard_verified'?'b-guard_verified':'b-muted'}">${esc(ft.state)}</span> ${esc(ft.summary)}</div>
         <div style="font-size:12px;color:var(--muted);margin-top:2px">
           <span class="loc">${esc(ft.file_path)}</span>
-          ${ft.untested_dimensions ? ` · <span style="color:var(--med)">blindspots: ${esc(ft.untested_dimensions)}</span>` : ''}
+          ${ft.untested_dimensions ? ` | <span style="color:var(--med)">blindspots: ${esc(ft.untested_dimensions)}</span>` : ''}
         </div>
       </div>
     </div>`).join('') : '<div class="list-item" style="color:var(--muted)">No facts recorded.</div>';
@@ -389,6 +1030,275 @@ function renderGraph() {
   const tm = state.overview?.threat_model || '';
   document.getElementById('threatCard').style.display = tm ? 'block' : 'none';
   document.getElementById('threatBody').textContent = tm;
+
+  renderGraphSvg();
+}
+
+function buildGraphModel() {
+  const g = state.graph || {};
+  const nodes = new Map();
+  const cols = [[], [], [], []];
+
+  const goals = (g.goals || []).length ? g.goals : [{
+    id: -1000,
+    state: state.overview?.run?.status || 'open',
+    owner: 'planner',
+    summary: state.overview?.run?.goal || 'Security Review Goal',
+  }];
+  for (const x of goals) {
+    const n = { id: x.id, kind: 'goal', col: 0, title: x.summary || 'Root Goal', sub: x.owner || 'planner', state: x.state, raw: x };
+    nodes.set(n.id, n); cols[0].push(n);
+  }
+  for (const x of (g.intents || [])) {
+    const n = { id: x.id, kind: 'intent', col: 1, title: x.summary || `Intent #${x.id}`, sub: x.scope_paths || x.owner, state: x.state, raw: x };
+    nodes.set(n.id, n); cols[1].push(n);
+  }
+  for (const x of (g.facts || [])) {
+    const n = { id: x.id, kind: 'fact', col: 2, title: x.summary || `Fact #${x.id}`, sub: x.file_path || x.owner, state: x.state, raw: x };
+    nodes.set(n.id, n); cols[2].push(n);
+  }
+  for (const x of (g.finding_nodes || [])) {
+    const n = {
+      id: x.id, kind: 'finding', col: 3, findingId: x.finding_id,
+      title: `#${x.finding_id} ${x.name}`, sub: `${x.file_path}:${x.line_start}`,
+      state: x.proof_level, severity: x.severity, status: x.status, executed: x.proof_level === 'executed', raw: x,
+    };
+    nodes.set(n.id, n); cols[3].push(n);
+  }
+
+  const edges = (g.edges || []).filter(e => nodes.has(e.from_node_id) && nodes.has(e.to_node_id));
+
+  // Reverse BFS from executed findings to glow full proof chains.
+  const revAdj = new Map();
+  for (const e of edges) {
+    if (!revAdj.has(e.to_node_id)) revAdj.set(e.to_node_id, []);
+    revAdj.get(e.to_node_id).push(e);
+  }
+  const execNodes = new Set();
+  const execEdges = new Set();
+  const queue = [];
+  for (const n of cols[3]) {
+    if (n.executed) { execNodes.add(n.id); queue.push(n.id); }
+  }
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const e of (revAdj.get(cur) || [])) {
+      execEdges.add(e.id);
+      if (!execNodes.has(e.from_node_id)) {
+        execNodes.add(e.from_node_id);
+        queue.push(e.from_node_id);
+      }
+    }
+  }
+
+  // Compute clean layered coordinates.
+  const cardW = 224, cardH = 74, colGap = 110, rowGap = 24, padX = 36, padY = 48;
+  const maxRows = Math.max(1, ...cols.map(c => c.length));
+  const totalH = Math.max(360, padY * 2 + maxRows * (cardH + rowGap));
+  const totalW = padX * 2 + 4 * cardW + 3 * colGap;
+
+  cols.forEach((col, cIdx) => {
+    const colH = col.length ? col.length * cardH + (col.length - 1) * rowGap : cardH;
+    const startY = Math.max(padY, (totalH - colH) / 2);
+    const x = padX + cIdx * (cardW + colGap);
+    col.forEach((n, rIdx) => {
+      n.x = x;
+      n.y = startY + rIdx * (cardH + rowGap);
+      n.w = cardW;
+      n.h = cardH;
+    });
+  });
+
+  return { nodes, cols, edges, execNodes, execEdges, totalW, totalH };
+}
+
+function truncStr(s, max) {
+  const t = String(s || '');
+  return t.length > max ? t.slice(0, max - 3) + '...' : t;
+}
+
+function edgeColor(rel, isExec) {
+  if (isExec) return '#3ddc97';
+  switch (rel) {
+    case 'spawns': return '#5ea1ff';
+    case 'derived_from': return '#a78bfa';
+    case 'yields': return '#f2c94c';
+    case 'proves': return '#ff5c7a';
+    case 'covers': return '#38bdf8';
+    default: return '#64748b';
+  }
+}
+
+function nodeAccent(n) {
+  if (n.kind === 'goal') return '#5ea1ff';
+  if (n.kind === 'intent') return '#a78bfa';
+  if (n.kind === 'fact') return n.state === 'guard_verified' ? '#3ddc97' : '#f2c94c';
+  if (n.executed) return '#3ddc97';
+  if (n.severity === 'critical') return '#ff5c7a';
+  if (n.severity === 'high') return '#ff944d';
+  if (n.severity === 'medium') return '#f2c94c';
+  return '#6ec6ff';
+}
+
+function renderGraphSvg() {
+  const svg = document.getElementById('proofGraphSvg');
+  if (!svg || !state.graph) return;
+  const m = buildGraphModel();
+  state.graphView.bounds = { w: m.totalW, h: m.totalH };
+  const colNames = ['GOAL', 'INTENTS', 'FACTS & GUARDS', 'FINDINGS'];
+  const colXs = [36, 36 + 334, 36 + 668, 36 + 1002];
+
+  const defs = `
+    <defs>
+      <filter id="execGlow" x="-25%" y="-25%" width="150%" height="150%">
+        <feGaussianBlur stdDeviation="4" result="blur" />
+        <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+      </filter>
+      <marker id="arr-def" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#5b6e8f" />
+      </marker>
+      <marker id="arr-exec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#3ddc97" />
+      </marker>
+    </defs>`;
+
+  let headers = colNames.map((name, i) =>
+    `<text x="${colXs[i] + 4}" y="26" fill="#647799" font-size="11" font-weight="700" letter-spacing="1.2" font-family="ui-monospace,monospace">${name} (${m.cols[i].length})</text>`
+  ).join('');
+
+  let edgeSvg = m.edges.map(e => {
+    const src = m.nodes.get(e.from_node_id);
+    const dst = m.nodes.get(e.to_node_id);
+    const isExec = m.execEdges.has(e.id);
+    const isSel = state.selectedNodeId !== null && (e.from_node_id === state.selectedNodeId || e.to_node_id === state.selectedNodeId);
+    const x1 = src.x + src.w;
+    const y1 = src.y + src.h / 2;
+    const x2 = dst.x;
+    const y2 = dst.y + dst.h / 2;
+    const dx = Math.max(48, Math.abs(x2 - x1) * 0.48);
+    const pathD = src.col === dst.col
+      ? `M ${x1} ${y1} C ${x1 + 52} ${y1}, ${x1 + 52} ${y2}, ${x1} ${y2}`
+      : `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    const stroke = edgeColor(e.relation, isExec);
+    const sw = isExec ? 2.8 : (isSel ? 2.4 : 1.5);
+    const op = isExec || isSel ? 0.96 : 0.58;
+    const midX = (x1 + x2) / 2;
+    const midY = (y1 + y2) / 2 - 5;
+    return `
+      <g>
+        <path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${sw}" stroke-opacity="${op}"
+              ${isExec ? 'filter="url(#execGlow)"' : ''} marker-end="${isExec ? 'url(#arr-exec)' : 'url(#arr-def)'}" />
+        ${(isExec || isSel) ? `<text x="${midX}" y="${midY}" text-anchor="middle" fill="${stroke}" font-size="10" font-family="ui-monospace,monospace">${esc(e.relation)}</text>` : ''}
+      </g>`;
+  }).join('');
+
+  let nodeSvg = Array.from(m.nodes.values()).map(n => {
+    const accent = nodeAccent(n);
+    const isExecPath = m.execNodes.has(n.id);
+    const isSel = state.selectedNodeId === n.id;
+    const stroke = isSel ? '#ffffff' : (isExecPath ? '#3ddc97' : '#26344f');
+    const sw = isSel ? 2.2 : (isExecPath ? 1.8 : 1.1);
+    const tag = n.kind === 'finding'
+      ? `${(n.severity || 'info').toUpperCase()}${n.executed ? ' | EXECUTED' : ''}`
+      : `${n.kind.toUpperCase()} | ${n.state || ''}`;
+    return `
+      <g class="dag-node" data-nid="${n.id}" style="cursor:pointer" ${n.executed ? 'filter="url(#execGlow)"' : ''}>
+        <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="9" fill="#131926" stroke="${stroke}" stroke-width="${sw}" />
+        <rect x="${n.x}" y="${n.y}" width="5" height="${n.h}" rx="3" fill="${accent}" />
+        <text x="${n.x + 14}" y="${n.y + 18}" fill="${accent}" font-size="10" font-weight="700" font-family="ui-monospace,monospace">${esc(truncStr(tag, 30))}</text>
+        <text x="${n.x + 14}" y="${n.y + 39}" fill="#eef4ff" font-size="12.5" font-weight="600">${esc(truncStr(n.title, 28))}</text>
+        <text x="${n.x + 14}" y="${n.y + 58}" fill="#7f93b2" font-size="10.5" font-family="ui-monospace,monospace">${esc(truncStr(n.sub, 31))}</text>
+      </g>`;
+  }).join('');
+
+  const { tx, ty, scale } = state.graphView;
+  svg.innerHTML = `${defs}<g id="dagViewport" transform="translate(${tx},${ty}) scale(${scale})">${headers}${edgeSvg}${nodeSvg}</g>`;
+  document.getElementById('svgStatsHint').textContent =
+    `${m.nodes.size} nodes | ${m.edges.length} edges | ${m.execNodes.size} on executed proof paths | Drag to pan, scroll to zoom`;
+
+  svg.querySelectorAll('.dag-node').forEach(el => {
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      state.selectedNodeId = Number(el.dataset.nid);
+      renderGraphSvg();
+      renderInspector(m);
+    });
+  });
+  if (state.selectedNodeId !== null && m.nodes.has(state.selectedNodeId)) {
+    renderInspector(m);
+  }
+}
+
+function renderInspector(m) {
+  const n = m.nodes.get(state.selectedNodeId);
+  const kindEl = document.getElementById('inspectorKind');
+  const bodyEl = document.getElementById('inspectorBody');
+  if (!n) {
+    kindEl.textContent = 'none';
+    return;
+  }
+  kindEl.textContent = n.kind;
+  const incoming = m.edges.filter(e => e.to_node_id === n.id);
+  const outgoing = m.edges.filter(e => e.from_node_id === n.id);
+  const r = n.raw || {};
+  let extra = '';
+  if (n.kind === 'finding') {
+    extra = `
+      <div style="display:flex;flex-wrap:wrap;gap:6px">
+        <span class="badge b-${esc(r.severity)}">${esc((r.severity||'').toUpperCase())}</span>
+        <span class="badge b-${esc(r.proof_level)}">${esc((r.proof_level||'').toUpperCase())}</span>
+        <span class="badge b-${esc(r.status)}">${esc(r.status)}</span>
+      </div>
+      <div>${esc(r.summary)}</div>
+      <div class="loc">${esc(r.file_path)}:${r.line_start}-${r.line_end}</div>
+      <div style="display:flex;gap:6px">
+        <button class="btn small primary" onclick="jumpToFinding(${r.finding_id})">Jump to Finding #${r.finding_id}</button>
+        <button class="btn small" onclick="askAboutFinding(${r.finding_id})">/btw</button>
+      </div>`;
+  } else if (n.kind === 'intent') {
+    extra = `
+      <div><span class="badge ${r.state==='done'?'b-pass':'b-muted'}">${esc(r.state)}</span> <span style="font-size:12px;color:var(--muted)">owner: ${esc(r.owner)}</span></div>
+      <div><strong>Scope:</strong> <span class="loc">${esc(r.scope_paths || '(none)')}</span></div>
+      ${r.rationale ? `<div style="color:var(--muted)">${esc(r.rationale)}</div>` : ''}`;
+  } else if (n.kind === 'fact') {
+    extra = `
+      <div><span class="badge ${r.state==='guard_verified'?'b-guard_verified':'b-muted'}">${esc(r.state)}</span> <span style="font-size:12px;color:var(--muted)">owner: ${esc(r.owner)}</span></div>
+      <div class="loc">${esc(r.file_path || '')}</div>
+      ${r.untested_dimensions ? `<div style="color:var(--med)"><strong>Blindspots:</strong> ${esc(r.untested_dimensions)}</div>` : ''}`;
+  } else {
+    extra = `<div><span class="badge b-pass">${esc(r.state || 'open')}</span></div>`;
+  }
+
+  const edgeList = (arr, dir) => arr.length
+    ? arr.map(e => {
+        const other = m.nodes.get(dir === 'in' ? e.from_node_id : e.to_node_id);
+        return `<div style="font-size:12px;padding:3px 0;border-bottom:1px solid #1b2436">
+          <span class="badge b-muted" style="font-family:var(--mono)">${esc(e.relation)}</span>
+          <span>${esc(other ? truncStr(other.title, 30) : `#${dir==='in'?e.from_node_id:e.to_node_id}`)}</span>
+        </div>`;
+      }).join('')
+    : '<div style="font-size:12px;color:var(--muted)">(none)</div>';
+
+  bodyEl.innerHTML = `
+    <div><strong style="font-size:14px">${esc(n.title)}</strong><div style="font-size:11px;color:var(--muted);font-family:var(--mono)">node #${n.id}</div></div>
+    ${extra}
+    <div><div style="font-size:11px;text-transform:uppercase;color:var(--muted);margin-bottom:4px">Incoming (${incoming.length})</div>${edgeList(incoming, 'in')}</div>
+    <div><div style="font-size:11px;text-transform:uppercase;color:var(--muted);margin-bottom:4px">Outgoing (${outgoing.length})</div>${edgeList(outgoing, 'out')}</div>
+  `;
+}
+
+function fitGraphView() {
+  const wrap = document.getElementById('svgWrap');
+  if (!wrap) return;
+  const cw = wrap.clientWidth || 920;
+  const ch = wrap.clientHeight || 560;
+  const bw = state.graphView.bounds.w || 1000;
+  const bh = state.graphView.bounds.h || 520;
+  const s = Math.max(0.35, Math.min(1.25, Math.min((cw - 24) / bw, (ch - 24) / bh)));
+  state.graphView.scale = s;
+  state.graphView.tx = Math.max(12, (cw - bw * s) / 2);
+  state.graphView.ty = Math.max(12, (ch - bh * s) / 2);
+  renderGraphSvg();
 }
 
 function renderCoverage() {
@@ -428,9 +1338,65 @@ function renderActivity() {
   if (state.pinnedBottom) box.scrollTop = box.scrollHeight;
 }
 
+/* Report Tab */
+async function loadReportTab() {
+  if (!state.runId) return;
+  const host = document.getElementById('reportPreviewHost');
+  host.innerHTML = '<div style="color:var(--muted)">Loading report...</div>';
+  try {
+    const res = await fetch(`/api/runs/${state.runId}/report.md`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.reportMd = await res.text();
+    renderReportPreview();
+  } catch (e) {
+    host.innerHTML = `<div class="inline-err">Failed to load report: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderReportPreview() {
+  const host = document.getElementById('reportPreviewHost');
+  const toggleBtn = document.getElementById('reportRenderToggle');
+  toggleBtn.textContent = state.reportRaw ? 'Rendered Preview' : 'Raw Markdown';
+  if (state.reportRaw) {
+    host.innerHTML = `<pre class="code">${esc(state.reportMd)}</pre>`;
+  } else {
+    host.innerHTML = `<div class="md-box">${renderMarkdown(state.reportMd)}</div>`;
+  }
+}
+
+async function downloadReportFile(ext, mime) {
+  if (!state.runId) return;
+  const res = await fetch(`/api/runs/${state.runId}/report.${ext}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `sekiwake-run-${state.runId}-report.${ext}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/* Finding interactions */
 window.toggleRaw = (id) => {
   if (state.rawMode.has(id)) state.rawMode.delete(id); else state.rawMode.add(id);
   renderFindings();
+};
+
+window.copyCurl = (findingId, idx, btn) => {
+  const f = (state.overview?.findings || []).find(x => x.id === findingId);
+  const ex = f?.http_exchanges?.[idx];
+  if (!ex) return;
+  copyText(buildCurlCommand(ex), btn, 'Copied curl');
+};
+
+window.copyFindingMd = (findingId, btn) => {
+  const f = (state.overview?.findings || []).find(x => x.id === findingId);
+  if (!f) return;
+  copyText(buildFindingMarkdown(f), btn, 'Copied MD');
 };
 
 window.triage = async (id, status) => {
@@ -440,15 +1406,40 @@ window.triage = async (id, status) => {
   } catch (e) { alert(e.message); }
 };
 
-window.retest = async (id, btn) => {
-  btn.disabled = true; btn.textContent = 'Retesting...';
+window.replayProof = async (id, btn) => {
+  btn.disabled = true; btn.textContent = 'Replaying ($0)...';
   try {
-    await api(`/api/findings/${id}/retest`, { method: 'POST', body: '{}' });
+    const res = await api(`/api/findings/${id}/replay`, { method: 'POST', body: '{}' });
+    state.replayStatus.set(id, {
+      ok: Boolean(res.reproduced),
+      text: `Zero-cost replay (${res.mode}): ${res.verdict} - ${res.notes}`,
+    });
     await loadRunData();
   } catch (e) {
-    alert(`Retest: ${e.message}`);
+    state.replayStatus.set(id, { ok: false, text: `Replay ($0): ${e.message}` });
+    renderFindings();
   } finally {
-    btn.disabled = false; btn.textContent = 'Retest on Disk';
+    btn.disabled = false; btn.textContent = 'Replay Proof ($0)';
+  }
+};
+
+window.retestLlm = async (id, btn) => {
+  btn.disabled = true; btn.textContent = 'Retesting...';
+  try {
+    const res = await api(`/api/findings/${id}/retest`, {
+      method: 'POST',
+      body: JSON.stringify({ force_llm: true }),
+    });
+    state.replayStatus.set(id, {
+      ok: res.verdict === 'disproved',
+      text: `LLM Retest: ${res.verdict} - ${res.notes}`,
+    });
+    await loadRunData();
+  } catch (e) {
+    state.replayStatus.set(id, { ok: false, text: `LLM Retest: ${e.message}` });
+    renderFindings();
+  } finally {
+    btn.disabled = false; btn.textContent = 'LLM Retest';
   }
 };
 
@@ -456,11 +1447,28 @@ window.auditFile = async (fp, btn) => {
   btn.disabled = true; btn.textContent = 'Dispatching...';
   try {
     await api(`/api/runs/${state.runId}/audit-file`, { method: 'POST', body: JSON.stringify({ file_path: fp }) });
-    btn.textContent = 'Dispatched ✓';
+    btn.textContent = 'Dispatched';
   } catch (e) {
     alert(e.message);
     btn.disabled = false; btn.textContent = 'Audit this file';
   }
+};
+
+window.jumpToFinding = (findingId) => {
+  document.getElementById('findingSearch').value = '';
+  document.getElementById('sevFilter').value = 'all';
+  document.getElementById('statusFilter').value = 'all';
+  document.getElementById('proofFilter').value = 'all';
+  switchTab('findings');
+  renderFindings();
+  requestAnimationFrame(() => {
+    const card = document.getElementById(`finding-card-${findingId}`);
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      card.classList.add('flash-focus');
+      setTimeout(() => card.classList.remove('flash-focus'), 1800);
+    }
+  });
 };
 
 window.askAboutFinding = (id) => {
@@ -493,7 +1501,6 @@ async function sendBtw() {
       method: 'POST',
       body: JSON.stringify({ question: q, history: state.btwHistory }),
     });
-    // Preserve draft on error; only clear after successful delivery.
     state.btwHistory.push({ role: 'user', text: q });
     state.btwHistory.push({ role: 'assistant', text: res.answer });
     inp.value = '';
@@ -505,7 +1512,98 @@ async function sendBtw() {
   }
 }
 
-// @mention autocomplete for findings & files in /btw
+/* Cmd+K Quick-Jump Palette */
+function buildCmdkItems(query) {
+  const q = query.trim().toLowerCase();
+  const items = [];
+  const tabs = [
+    ['findings', 'Findings Workbench'],
+    ['graph', 'Dual Graph & Guards (SVG DAG)'],
+    ['coverage', 'Blindspot Coverage Explorer'],
+    ['activity', 'Live Activity Stream'],
+    ['report', 'Report (Markdown & HTML)'],
+  ];
+  for (const [key, label] of tabs) {
+    items.push({ cat: 'Tab', label, sub: `Switch to ${label}`, run: () => switchTab(key) });
+  }
+  items.push({ cat: 'Export', label: 'Export SARIF 2.1.0', sub: 'Download SARIF JSON', run: () => document.getElementById('sarifBtn').click() });
+  items.push({ cat: 'Export', label: 'Download HTML Report', sub: 'Printable executive report', run: () => downloadReportFile('html', 'text/html;charset=utf-8').catch(e => alert(e.message)) });
+  items.push({ cat: 'Export', label: 'Copy Markdown Report', sub: 'Copy report.md to clipboard', run: async () => {
+    if (!state.runId) return;
+    const res = await fetch(`/api/runs/${state.runId}/report.md`);
+    if (res.ok) copyText(await res.text());
+  }});
+  items.push({ cat: 'Action', label: 'Open /btw Side Questions', sub: 'Read-only run assistant', run: () => { document.getElementById('btwDrawer').classList.add('open'); renderBtw(); } });
+  items.push({ cat: 'Action', label: 'Refresh Run & Preflight', sub: 'Reload latest SQLite state', run: () => { loadPreflight(); loadRuns(true); } });
+
+  for (const f of (state.overview?.findings || [])) {
+    items.push({
+      cat: 'Finding',
+      label: `#${f.id} [${f.severity.toUpperCase()}] ${f.name}`,
+      sub: `${f.file_path}:${f.line_start} | ${f.proof_level}`,
+      run: () => jumpToFinding(f.id),
+    });
+  }
+  for (const r of state.runs) {
+    items.push({
+      cat: 'Run',
+      label: `Run #${r.id} - ${r.target_name}`,
+      sub: `${r.findings_total} findings | $${r.est_cost_usd.toFixed(2)} | ${r.status}`,
+      run: () => {
+        state.runId = r.id;
+        document.getElementById('runSelect').value = r.id;
+        state.btwHistory = [];
+        renderBtw();
+        loadRunData();
+      },
+    });
+  }
+  if (!q) return items.slice(0, 24);
+  return items.filter(it => `${it.cat} ${it.label} ${it.sub}`.toLowerCase().includes(q)).slice(0, 24);
+}
+
+function openCmdk() {
+  state.cmdkOpen = true;
+  state.cmdkIdx = 0;
+  const bd = document.getElementById('cmdkBackdrop');
+  const inp = document.getElementById('cmdkInput');
+  bd.classList.add('open');
+  inp.value = '';
+  renderCmdk();
+  requestAnimationFrame(() => inp.focus());
+}
+
+function closeCmdk() {
+  state.cmdkOpen = false;
+  document.getElementById('cmdkBackdrop').classList.remove('open');
+}
+
+function renderCmdk() {
+  const q = document.getElementById('cmdkInput').value;
+  state.cmdkItems = buildCmdkItems(q);
+  if (state.cmdkIdx >= state.cmdkItems.length) state.cmdkIdx = 0;
+  const list = document.getElementById('cmdkList');
+  if (!state.cmdkItems.length) {
+    list.innerHTML = '<div style="padding:14px;color:var(--muted);text-align:center">No matching runs, findings, tabs, or exports.</div>';
+    return;
+  }
+  list.innerHTML = state.cmdkItems.map((it, idx) => `
+    <div class="cmdk-item ${idx === state.cmdkIdx ? 'active' : ''}" data-idx="${idx}">
+      <div style="min-width:0">
+        <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.label)}</div>
+        <div style="font-size:11.5px;color:var(--muted);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.sub)}</div>
+      </div>
+      <span class="cmdk-cat">${esc(it.cat)}</span>
+    </div>`).join('');
+}
+
+function runCmdkSelected() {
+  const item = state.cmdkItems[state.cmdkIdx];
+  closeCmdk();
+  if (item) item.run();
+}
+
+// @mention autocomplete for /btw
 document.getElementById('btwInput').addEventListener('input', (ev) => {
   const pop = document.getElementById('mentionPop');
   const val = ev.target.value;
@@ -533,17 +1631,12 @@ document.getElementById('mentionPop').addEventListener('click', (ev) => {
   inp.focus();
 });
 
-// Tabs & controls
-document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
-  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
-  t.classList.add('active');
-  ['findings','graph','coverage','activity'].forEach(k => {
-    document.getElementById(`tab-${k}`).style.display = (k === t.dataset.tab) ? 'block' : 'none';
-  });
-}));
+// Tabs & header controls
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
 document.getElementById('runSelect').addEventListener('change', (e) => {
   state.runId = Number(e.target.value);
   state.btwHistory = [];
+  state.replayStatus.clear();
   renderBtw();
   loadRunData();
 });
@@ -551,8 +1644,10 @@ document.getElementById('gateSelect').addEventListener('change', renderAll);
 document.getElementById('findingSearch').addEventListener('input', renderFindings);
 document.getElementById('sevFilter').addEventListener('change', renderFindings);
 document.getElementById('statusFilter').addEventListener('change', renderFindings);
+document.getElementById('proofFilter').addEventListener('change', renderFindings);
 document.getElementById('dslInput').addEventListener('input', renderCoverage);
-document.getElementById('refreshBtn').addEventListener('click', () => loadRuns(true));
+document.getElementById('refreshBtn').addEventListener('click', () => { loadPreflight(); loadRuns(true); });
+document.getElementById('cmdkBtn').addEventListener('click', openCmdk);
 document.getElementById('sarifBtn').addEventListener('click', async () => {
   if (!state.runId) return;
   const btn = document.getElementById('sarifBtn');
@@ -579,12 +1674,115 @@ document.getElementById('sarifBtn').addEventListener('click', async () => {
     btn.disabled = false; btn.textContent = 'Export SARIF';
   }
 });
+
+// Graph controls + pan/zoom
+document.getElementById('graphSvgBtn').addEventListener('click', () => {
+  state.graphMode = 'svg';
+  document.getElementById('graphSvgBtn').classList.add('primary');
+  document.getElementById('graphListBtn').classList.remove('primary');
+  document.getElementById('graphSvgPane').style.display = 'grid';
+  document.getElementById('graphListPane').style.display = 'none';
+  renderGraphSvg();
+});
+document.getElementById('graphListBtn').addEventListener('click', () => {
+  state.graphMode = 'list';
+  document.getElementById('graphListBtn').classList.add('primary');
+  document.getElementById('graphSvgBtn').classList.remove('primary');
+  document.getElementById('graphSvgPane').style.display = 'none';
+  document.getElementById('graphListPane').style.display = 'block';
+});
+document.getElementById('graphZoomIn').addEventListener('click', () => {
+  state.graphView.scale = Math.min(2.2, state.graphView.scale * 1.18);
+  renderGraphSvg();
+});
+document.getElementById('graphZoomOut').addEventListener('click', () => {
+  state.graphView.scale = Math.max(0.3, state.graphView.scale / 1.18);
+  renderGraphSvg();
+});
+document.getElementById('graphFit').addEventListener('click', fitGraphView);
+document.getElementById('graphReset').addEventListener('click', () => {
+  state.graphView.tx = 24; state.graphView.ty = 24; state.graphView.scale = 1;
+  renderGraphSvg();
+});
+const svgWrap = document.getElementById('svgWrap');
+let dragState = null;
+svgWrap.addEventListener('mousedown', (e) => {
+  if (e.target.closest('.dag-node')) return;
+  dragState = { x: e.clientX, y: e.clientY, tx: state.graphView.tx, ty: state.graphView.ty };
+  svgWrap.classList.add('dragging');
+});
+window.addEventListener('mousemove', (e) => {
+  if (!dragState) return;
+  state.graphView.tx = dragState.tx + (e.clientX - dragState.x);
+  state.graphView.ty = dragState.ty + (e.clientY - dragState.y);
+  const vp = document.getElementById('dagViewport');
+  if (vp) vp.setAttribute('transform', `translate(${state.graphView.tx},${state.graphView.ty}) scale(${state.graphView.scale})`);
+});
+window.addEventListener('mouseup', () => { dragState = null; svgWrap.classList.remove('dragging'); });
+svgWrap.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.1 : 0.91;
+  state.graphView.scale = Math.max(0.3, Math.min(2.4, state.graphView.scale * factor));
+  renderGraphSvg();
+}, { passive: false });
+
+// Report controls
+document.getElementById('reportRenderToggle').addEventListener('click', () => {
+  state.reportRaw = !state.reportRaw;
+  renderReportPreview();
+});
+document.getElementById('copyReportMdBtn').addEventListener('click', (e) => {
+  if (!state.reportMd) return;
+  copyText(state.reportMd, e.currentTarget, 'Copied MD');
+});
+document.getElementById('downloadReportMdBtn').addEventListener('click', () => {
+  downloadReportFile('md', 'text/markdown;charset=utf-8').catch(e => alert(`Download failed: ${e.message}`));
+});
+document.getElementById('downloadReportHtmlBtn').addEventListener('click', () => {
+  downloadReportFile('html', 'text/html;charset=utf-8').catch(e => alert(`Download failed: ${e.message}`));
+});
+document.getElementById('openPrintReportBtn').addEventListener('click', () => {
+  if (!state.runId) return;
+  window.open(`/api/runs/${state.runId}/report.html`, '_blank', 'noopener');
+});
+
+// /btw drawer controls
 document.getElementById('btwBtn').addEventListener('click', () => { document.getElementById('btwDrawer').classList.toggle('open'); renderBtw(); });
 document.getElementById('btwClose').addEventListener('click', () => document.getElementById('btwDrawer').classList.remove('open'));
 document.getElementById('btwClear').addEventListener('click', () => { state.btwHistory = []; renderBtw(); });
 document.getElementById('btwSend').addEventListener('click', sendBtw);
 document.getElementById('btwInput').addEventListener('keydown', (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') sendBtw(); });
+
+// Cmd+K modal controls
+document.getElementById('cmdkBackdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeCmdk(); });
+document.getElementById('cmdkInput').addEventListener('input', () => { state.cmdkIdx = 0; renderCmdk(); });
+document.getElementById('cmdkList').addEventListener('click', (e) => {
+  const row = e.target.closest('.cmdk-item');
+  if (!row) return;
+  state.cmdkIdx = Number(row.dataset.idx);
+  runCmdkSelected();
+});
 document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (state.cmdkOpen) closeCmdk(); else openCmdk();
+    return;
+  }
+  if (state.cmdkOpen) {
+    if (e.key === 'Escape') { e.preventDefault(); closeCmdk(); return; }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (state.cmdkItems.length) { state.cmdkIdx = (state.cmdkIdx + 1) % state.cmdkItems.length; renderCmdk(); }
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (state.cmdkItems.length) { state.cmdkIdx = (state.cmdkIdx - 1 + state.cmdkItems.length) % state.cmdkItems.length; renderCmdk(); }
+      return;
+    }
+    if (e.key === 'Enter') { e.preventDefault(); runCmdkSelected(); return; }
+    return;
+  }
   if (e.key === '?' && !['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) {
     document.getElementById('btwDrawer').classList.toggle('open');
     renderBtw();
@@ -605,6 +1803,7 @@ jumpBtn.addEventListener('click', () => {
   jumpBtn.classList.remove('show');
 });
 
+loadPreflight();
 loadRuns(false);
 setInterval(() => {
   if (state.overview?.run?.status === 'running') loadRunData();

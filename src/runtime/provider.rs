@@ -46,20 +46,45 @@ pub fn provider_for_model(model: &str) -> Result<ProviderKind, String> {
     }
 }
 
+/// Formats an actionable missing-key error, appending a model flag hint if the
+/// other provider's API key is already set (without ever falling back silently).
+fn missing_key_error(kind: ProviderKind, model_id: &str, other_key_set: bool) -> String {
+    let env_name = kind.key_env();
+    let mut msg = format!(
+        "missing {env_name} for model '{model_id}': export {env_name}=<your-key> and retry"
+    );
+    if other_key_set {
+        match kind {
+            ProviderKind::Anthropic => {
+                msg.push_str(" (OPENAI_API_KEY is set; pass --model gpt-5.4)");
+            }
+            ProviderKind::OpenAI => {
+                msg.push_str(&format!(
+                    " (ANTHROPIC_API_KEY is set; pass --model {DEFAULT_MODEL})"
+                ));
+            }
+        }
+    }
+    msg
+}
+
 /// Validates the required API key upfront and constructs the configured model.
 /// Never falls back to a different provider or model.
 pub fn build_live_model(model_id: &str) -> Result<(ProviderKind, Arc<dyn Model>), String> {
     let kind = provider_for_model(model_id)?;
     let env_name = kind.key_env();
+    let other_kind = match kind {
+        ProviderKind::Anthropic => ProviderKind::OpenAI,
+        ProviderKind::OpenAI => ProviderKind::Anthropic,
+    };
+    let other_key_set = std::env::var(other_kind.key_env())
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
     let api_key = std::env::var(env_name)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "missing {env_name} for model '{model_id}': export {env_name}=<your-key> and retry"
-            )
-        })?;
+        .ok_or_else(|| missing_key_error(kind, model_id, other_key_set))?;
 
     let model: Arc<dyn Model> = match kind {
         ProviderKind::Anthropic => Arc::new(

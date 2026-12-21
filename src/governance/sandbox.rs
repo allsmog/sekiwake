@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -10,6 +11,7 @@ use crate::governance::confine_path;
 const MAX_TAR_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAR_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TWIN_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_GIT_RANGE_BYTES: usize = 256;
 const DEFAULT_CANARY_IMAGES: &[&str] = &["node:24-alpine", "alpine:latest", "debian:bookworm-slim"];
 
 /// Unforgeable sandbox capability token returned ONLY after `admit_sandbox`
@@ -400,4 +402,255 @@ fn run_docker_with_stdin(
         stdout: trunc(&output.stdout),
         stderr: trunc(&output.stderr),
     })
+}
+
+fn validate_git_range(range: &str) -> Result<&str, String> {
+    if range.is_empty() {
+        return Err("invalid git diff range: must not be empty".to_owned());
+    }
+    if range.starts_with('-') {
+        return Err("invalid git diff range: leading '-' is not allowed".to_owned());
+    }
+    if range.len() > MAX_GIT_RANGE_BYTES {
+        return Err(format!(
+            "invalid git diff range: exceeds {MAX_GIT_RANGE_BYTES} bytes"
+        ));
+    }
+    if !range.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b':' | b'@' | b'-')
+    }) {
+        return Err(format!(
+            "invalid git diff range '{range}': only [A-Za-z0-9._/~^:@-] characters are allowed"
+        ));
+    }
+    Ok(range)
+}
+
+/// Lists changed repository-relative files from `git diff` (staged, commit range, or
+/// working tree), enforcing strict range validation, clean environment execution, and
+/// `confine_path` confinement. Returns sorted, deduplicated repo-relative paths.
+pub fn git_diff_changed_files(
+    repo_root: &Path,
+    range: Option<&str>,
+    staged: bool,
+) -> Result<Vec<String>, String> {
+    let validated_range = match range {
+        Some(r) => Some(validate_git_range(r)?),
+        None => None,
+    };
+    let canonical_root = repo_root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve repo root {}: {e}", repo_root.display()))?;
+
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    for key in ["PATH", "HOME"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.arg("-C").arg(&canonical_root).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--name-only",
+        "--relative",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--diff-filter=ACMRT",
+    ]);
+    if staged {
+        cmd.arg("--cached");
+    }
+    if let Some(r) = validated_range {
+        cmd.arg(r);
+    }
+    cmd.arg("--");
+
+    let output = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run git diff: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git diff failed (exit={}): {}",
+            output.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut files = BTreeSet::new();
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim_end_matches('\r').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(abs) = confine_path(&canonical_root, trimmed) else {
+            continue;
+        };
+        if !abs.is_file() {
+            continue;
+        }
+        let Ok(rel) = abs.strip_prefix(&canonical_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            files.insert(rel_str);
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sekiwake-sandbox-{prefix}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let mut cmd = Command::new("git");
+        cmd.env_clear();
+        for key in ["PATH", "HOME"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let status = cmd
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn git_diff_range_validation_rejects_injection_and_accepts_valid_specs() {
+        let root = temp_dir("range-val");
+        for bad in [
+            "",
+            "-p",
+            "--output=/tmp/x",
+            "--ext-diff",
+            "HEAD~1 HEAD",
+            " HEAD",
+            "HEAD\n",
+            "HEAD\r",
+            "HEAD\0",
+            "HEAD;id",
+            "$(whoami)",
+            "`id`",
+            "HEAD|cat",
+            "HEAD&echo",
+            "HEAD>out",
+            "HEAD'quote",
+            "HEAD\"quote",
+            "HEAD\\slash",
+            "HEAD@{1}",
+        ] {
+            let err = git_diff_changed_files(&root, Some(bad), false)
+                .expect_err(&format!("expected range '{bad}' to be rejected"));
+            assert!(
+                err.contains("invalid git diff range"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+
+        for good in [
+            "HEAD",
+            "HEAD~1..HEAD",
+            "main...HEAD",
+            "origin/main..feat/diff-rules_1",
+            "v0.1.0^..v0.2.0",
+            "HEAD:src",
+            "main@HEAD",
+        ] {
+            assert!(
+                validate_git_range(good).is_ok(),
+                "expected valid range '{good}' to pass"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_diff_changed_files_handles_commit_range_staged_working_tree_and_symlink_confinement() {
+        let root = temp_dir("git-diff");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["config", "user.name", "Sekiwake Test"]);
+        run_git(&repo, &["config", "user.email", "test@sekiwake.local"]);
+
+        fs::write(repo.join("src/keep.rs"), "pub fn keep() {}\n").unwrap();
+        fs::write(repo.join("src/remove.rs"), "pub fn remove() {}\n").unwrap();
+        fs::write(repo.join("src/unchanged.rs"), "pub fn stay() {}\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // Second commit: modify keep.rs, add nested/new.rs, delete remove.rs.
+        fs::write(repo.join("src/keep.rs"), "pub fn keep() { let _ = 1; }\n").unwrap();
+        fs::create_dir_all(repo.join("src/nested")).unwrap();
+        fs::write(repo.join("src/nested/new.rs"), "pub fn added() {}\n").unwrap();
+        fs::remove_file(repo.join("src/remove.rs")).unwrap();
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-m", "second"]);
+
+        // Commit-range diff excludes deleted file and returns sorted repo-relative paths.
+        let range_files = git_diff_changed_files(&repo, Some("HEAD~1..HEAD"), false).unwrap();
+        assert_eq!(
+            range_files,
+            vec!["src/keep.rs".to_owned(), "src/nested/new.rs".to_owned()]
+        );
+
+        // Staged diff returns staged additions and excludes escaping symlinks.
+        fs::write(repo.join("src/staged.rs"), "pub fn staged() {}\n").unwrap();
+        run_git(&repo, &["add", "src/staged.rs"]);
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.txt");
+            fs::write(&outside, "outside repo").unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join("src/escape_link.txt")).unwrap();
+            run_git(&repo, &["add", "src/escape_link.txt"]);
+        }
+        let staged_files = git_diff_changed_files(&repo, None, true).unwrap();
+        assert_eq!(staged_files, vec!["src/staged.rs".to_owned()]);
+
+        // Unstaged working tree diff returns modified tracked files.
+        fs::write(
+            repo.join("src/unchanged.rs"),
+            "pub fn stay() { let _ = 2; }\n",
+        )
+        .unwrap();
+        let unstaged_files = git_diff_changed_files(&repo, None, false).unwrap();
+        assert_eq!(unstaged_files, vec!["src/unchanged.rs".to_owned()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

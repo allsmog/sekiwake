@@ -6,6 +6,7 @@ use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::governance::frame_untrusted;
+use crate::investigation::playbooks::format_repo_rules_block;
 use crate::investigation::prompts::PLANNER_SYSTEM_PROMPT;
 use crate::investigation::repo::{
     build_graph_overview, insert_intent, insert_planner_intent, log_activity,
@@ -227,6 +228,35 @@ impl PlannerTools {
     }
 }
 
+fn format_diff_scope_block(nonce: &str, diff_scope: &[String]) -> String {
+    if diff_scope.is_empty() {
+        return String::new();
+    }
+    const MAX_SHOWN: usize = 80;
+    let shown: Vec<String> = diff_scope
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|p| format!("- {p}"))
+        .collect();
+    let overflow = if diff_scope.len() > MAX_SHOWN {
+        format!(
+            "\n- ... and {} more changed file(s)",
+            diff_scope.len() - MAX_SHOWN
+        )
+    } else {
+        String::new()
+    };
+    let list_body = format!("{}{overflow}", shown.join("\n"));
+    let framed = frame_untrusted(nonce, "pr_diff_scope", &list_body);
+    format!(
+        "\n\n## PR-Diff Focus Scope ({} changed file(s))\n\
+         Concentrate this review on the changed files listed below and their immediate callers, callees, and trust boundaries.\n\
+         Full-repository symbol lookup (`find_definition` and `find_callers`) remains enabled so workers can verify upstream guards and downstream sinks across unchanged files.\n\
+         {framed}",
+        diff_scope.len()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_planner_round(
     store: &Store,
@@ -235,6 +265,8 @@ pub(crate) async fn run_planner_round(
     files: &[String],
     symbols: &SymbolIndex,
     submodules: &[String],
+    diff_scope: &[String],
+    repo_rules: Option<&str>,
     nonce: &str,
     live: &Option<LiveHandle>,
     run_id: i64,
@@ -271,13 +303,15 @@ pub(crate) async fn run_planner_round(
     attach_fail_loop_guard(&mut planner);
 
     let overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
+    let diff_block = format_diff_scope_block(nonce, diff_scope);
+    let rules_block = format_repo_rules_block(nonce, repo_rules);
     let round_hint = if round < max_rounds {
         "After dispatching intents, stop WITHOUT calling `finish_review` so workers can run first."
     } else {
         "This is the final planning round; dispatch up to 4 intents or call `finish_review` if done."
     };
     let prompt = format!(
-        "Planning round {round} of {max_rounds}.\nGoal: {goal}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers, or call `finish_review` if no high-value surfaces remain. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
+        "Planning round {round} of {max_rounds}.\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers, or call `finish_review` if no high-value surfaces remain. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
     );
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {
@@ -335,7 +369,7 @@ pub(crate) async fn run_planner_round(
         );
         attach_fail_loop_guard(&mut retry_agent);
         let retry_prompt = format!(
-            "Planning round {round} of {max_rounds} (RETRY: previous attempt dispatched 0 tool calls).\nGoal: {goal}\n\n{overview}\n\nEmit 2 to {MAX_INTENTS_PER_ROUND} `add_intent(scope_paths, summary, rationale)` tool calls immediately (or call `finish_review` if finished). Do NOT write a prose plan without calling `add_intent`."
+            "Planning round {round} of {max_rounds} (RETRY: previous attempt dispatched 0 tool calls).\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nEmit 2 to {MAX_INTENTS_PER_ROUND} `add_intent(scope_paths, summary, rationale)` tool calls immediately (or call `finish_review` if finished). Do NOT write a prose plan without calling `add_intent`."
         );
         match retry_agent.invoke_with(retry_prompt, opts).await {
             Ok(r2) => {
@@ -381,7 +415,20 @@ pub(crate) async fn run_planner_round(
     // (for example, an empty completion), deterministically seed disjoint intents from
     // the top symbol-ranked primary code files so workers always run.
     if round == 1 && intents.is_empty() && !finished.load(Ordering::SeqCst) {
-        let top = symbols.top_ranked_files(files, submodules, 12);
+        let top = if !diff_scope.is_empty() {
+            let mut prioritized: Vec<String> = diff_scope
+                .iter()
+                .filter(|p| files.iter().any(|f| f == *p))
+                .take(12)
+                .cloned()
+                .collect();
+            if prioritized.is_empty() {
+                prioritized = diff_scope.iter().take(12).cloned().collect();
+            }
+            prioritized
+        } else {
+            symbols.top_ranked_files(files, submodules, 12)
+        };
         for (idx, chunk) in top.chunks(3).take(MAX_INTENTS_PER_ROUND).enumerate() {
             let scope_clean = chunk.join(", ");
             let summary_clean = format!(

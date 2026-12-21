@@ -12,13 +12,19 @@ use tokio::net::TcpListener;
 use crate::finding::{
     list_findings_detailed, record_verification, to_sarif_json, update_finding_status,
 };
-use crate::governance::confine_path;
+use crate::governance::{confine_path, has_local_image};
+use crate::investigation::{
+    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
+};
 use crate::platform::Store;
 use crate::runtime::{DEFAULT_MODEL, build_live_model};
 use crate::surface::coverage_counts;
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_HTTP_REQ_PREVIEW_CHARS: usize = 4096;
+const MAX_HTTP_RESP_PREVIEW_CHARS: usize = 6144;
+const MAX_TWIN_LOG_PREVIEW_CHARS: usize = 12_000;
 
 #[derive(Debug, Serialize)]
 pub struct HttpResponse {
@@ -68,6 +74,12 @@ struct SideQuestionRequest {
 #[derive(Debug, Deserialize)]
 struct AuditFileRequest {
     file_path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RetestRequest {
+    #[serde(default)]
+    force_llm: bool,
 }
 
 /// Starts the localhost-only (`127.0.0.1`) embedded HTTP server serving the Sekiwake
@@ -263,6 +275,9 @@ pub async fn handle_api_request(
             Err(e) => HttpResponse::err_json(500, e),
         };
     }
+    if method == "GET" && path == "/api/preflight" {
+        return HttpResponse::ok_json(query_preflight().await);
+    }
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
@@ -297,6 +312,32 @@ pub async fn handle_api_request(
                 Err(e) => HttpResponse::err_json(404, e),
             }
         }
+        ("GET", ["api", "runs", id_s, "report.md"]) => {
+            let Ok(run_id) = id_s.parse::<i64>() else {
+                return HttpResponse::err_json(400, "invalid run_id");
+            };
+            match render_run_report_markdown(store, run_id) {
+                Ok(md) => HttpResponse {
+                    status: 200,
+                    content_type: "text/markdown; charset=utf-8",
+                    body: md,
+                },
+                Err(e) => HttpResponse::err_json(404, e),
+            }
+        }
+        ("GET", ["api", "runs", id_s, "report.html"]) => {
+            let Ok(run_id) = id_s.parse::<i64>() else {
+                return HttpResponse::err_json(400, "invalid run_id");
+            };
+            match render_run_report_html(store, run_id) {
+                Ok(html) => HttpResponse {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8",
+                    body: html,
+                },
+                Err(e) => HttpResponse::err_json(404, e),
+            }
+        }
         ("POST", ["api", "findings", id_s, "triage"]) => {
             let Ok(finding_id) = id_s.parse::<i64>() else {
                 return HttpResponse::err_json(400, "invalid finding_id");
@@ -315,11 +356,21 @@ pub async fn handle_api_request(
                 Err(e) => HttpResponse::err_json(400, e),
             }
         }
+        ("POST", ["api", "findings", id_s, "replay"]) => {
+            let Ok(finding_id) = id_s.parse::<i64>() else {
+                return HttpResponse::err_json(400, "invalid finding_id");
+            };
+            match replay_finding_zero_cost(store, finding_id).await {
+                Ok(v) => HttpResponse::ok_json(v),
+                Err((status, msg)) => HttpResponse::err_json(status, msg),
+            }
+        }
         ("POST", ["api", "findings", id_s, "retest"]) => {
             let Ok(finding_id) = id_s.parse::<i64>() else {
                 return HttpResponse::err_json(400, "invalid finding_id");
             };
-            match retest_finding(store, finding_id).await {
+            let req = serde_json::from_str::<RetestRequest>(body).unwrap_or_default();
+            match retest_finding(store, finding_id, req.force_llm).await {
                 Ok(v) => HttpResponse::ok_json(v),
                 Err(e) => HttpResponse::err_json(409, e),
             }
@@ -363,6 +414,355 @@ pub async fn handle_api_request(
 
 fn estimate_cost_usd(model: &str, in_tok: i64, out_tok: i64, cr_tok: i64, cw_tok: i64) -> f64 {
     crate::investigation::estimate_cost_usd_parts(model, in_tok, out_tok, cr_tok, cw_tok)
+}
+
+fn detect_codeql() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("codeql");
+        if cand.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&cand)
+                    && (meta.permissions().mode() & 0o111) != 0
+                {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn query_preflight() -> Value {
+    let anthropic_key_set = std::env::var("ANTHROPIC_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let openai_key_set = std::env::var("OPENAI_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let (twin_c_image, twin_foundry_image, twin_node_image, codeql_available) =
+        tokio::task::spawn_blocking(|| {
+            (
+                has_local_image(DEFAULT_TWIN_C_IMAGE),
+                has_local_image(DEFAULT_TWIN_FOUNDRY_IMAGE),
+                has_local_image(DEFAULT_TWIN_NODE_IMAGE),
+                detect_codeql(),
+            )
+        })
+        .await
+        .unwrap_or((false, false, false, false));
+
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "anthropic_key_set": anthropic_key_set,
+        "openai_key_set": openai_key_set,
+        "twin_c_image": twin_c_image,
+        "twin_foundry_image": twin_foundry_image,
+        "twin_node_image": twin_node_image,
+        "codeql_available": codeql_available,
+    })
+}
+
+fn read_blob_preview(store: &Store, sha256: &str, max_chars: usize) -> String {
+    let trimmed = sha256.trim();
+    if trimmed.len() < 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    let Ok(raw) = std::fs::read(store.blob_path(trimmed)) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("\n... [truncated]");
+    }
+    out
+}
+
+fn parse_twin_log_header(preview: &str) -> (Option<i32>, bool) {
+    let mut exit_code = None;
+    let mut timed_out = false;
+    for line in preview.lines().take(6) {
+        if let Some(rest) = line.strip_prefix("exit_code=") {
+            exit_code = rest.trim().parse::<i32>().ok();
+        } else if let Some(rest) = line.strip_prefix("timed_out=") {
+            timed_out = rest.trim().eq_ignore_ascii_case("true");
+        }
+    }
+    (exit_code, timed_out)
+}
+
+fn parse_twin_spec_meta(mode: &str, verdict: &str, raw_spec: &str, created_at: &str) -> Value {
+    let Ok(val) = serde_json::from_str::<Value>(raw_spec) else {
+        return Value::Null;
+    };
+    if let Some(recipe) = val.get("recipe").and_then(Value::as_str) {
+        let default_img = match recipe {
+            "foundry" => DEFAULT_TWIN_FOUNDRY_IMAGE,
+            "c_harness" | "c_project" => DEFAULT_TWIN_C_IMAGE,
+            "module_http" => DEFAULT_TWIN_NODE_IMAGE,
+            _ => "",
+        };
+        let image = val
+            .get("image")
+            .and_then(Value::as_str)
+            .unwrap_or(default_img);
+        return json!({
+            "has_replay_spec": true,
+            "replay_kind": "digital_twin",
+            "mode": mode,
+            "verdict": verdict,
+            "recipe": recipe,
+            "image": image,
+            "network": "none",
+            "test_sol_name": val.get("test_sol_name").and_then(Value::as_str),
+            "build_preset": val.get("build_preset").and_then(Value::as_str),
+            "binary_path": val.get("binary_path").and_then(Value::as_str),
+            "rationale": val.get("rationale").and_then(Value::as_str),
+            "created_at": created_at,
+        });
+    }
+    if let Some(spec) = val.get("spec") {
+        let oracle_kind = spec
+            .get("oracle")
+            .and_then(|o| o.get("kind").or_else(|| o.get("type")))
+            .and_then(Value::as_str)
+            .unwrap_or("declarative");
+        let probe_method = spec
+            .get("probe")
+            .and_then(|p| p.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let probe_path = spec
+            .get("probe")
+            .and_then(|p| p.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return json!({
+            "has_replay_spec": true,
+            "replay_kind": "live_url",
+            "mode": mode,
+            "verdict": verdict,
+            "recipe": "http_proof",
+            "oracle": oracle_kind,
+            "probe_method": probe_method,
+            "probe_path": probe_path,
+            "passed_replays": val.get("passed_replays").and_then(Value::as_u64),
+            "total_replays": val.get("total_replays").and_then(Value::as_u64),
+            "created_at": created_at,
+        });
+    }
+    Value::Null
+}
+
+fn load_code_context_lines(
+    repo_path: &str,
+    file_path: &str,
+    line_start: i64,
+    line_end: i64,
+    stale_on_disk: bool,
+) -> (Vec<String>, Vec<String>, i64) {
+    if stale_on_disk || repo_path.is_empty() || file_path.is_empty() || line_start < 1 {
+        return (Vec::new(), Vec::new(), line_start.max(1));
+    }
+    let repo = PathBuf::from(repo_path);
+    let Ok(abs) = confine_path(&repo, file_path) else {
+        return (Vec::new(), Vec::new(), line_start.max(1));
+    };
+    let Ok(src) = std::fs::read_to_string(&abs) else {
+        return (Vec::new(), Vec::new(), line_start.max(1));
+    };
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() {
+        return (Vec::new(), Vec::new(), line_start.max(1));
+    }
+    let s = (line_start as usize).min(lines.len());
+    let e = (line_end.max(line_start) as usize).min(lines.len());
+    let before_start = s.saturating_sub(3).max(1);
+    let after_end = (e + 3).min(lines.len());
+    let before = if before_start < s {
+        lines[before_start - 1..s - 1]
+            .iter()
+            .map(|l| (*l).to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let after = if e < after_end {
+        lines[e..after_end]
+            .iter()
+            .map(|l| (*l).to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (before, after, before_start as i64)
+}
+
+fn enrich_findings_with_proofs(
+    store: &Store,
+    findings: &[crate::finding::DetailedFinding],
+    repo_path: &str,
+) -> Result<Vec<Value>, String> {
+    store.with_conn(|conn| {
+        let mut http_stmt = conn
+            .prepare(
+                "SELECT b.role, b.note, b.position,
+                        e.id, e.method, e.url, COALESCE(e.http_status, 0),
+                        e.req_head, e.resp_head,
+                        e.blob_sha256, e.blob_len, e.resp_sha256, e.resp_len,
+                        e.captured_at
+                 FROM finding_evidence_bindings b
+                 JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                 WHERE b.finding_id = ?1 AND e.kind = 'http_exchange'
+                 ORDER BY b.position ASC, b.id ASC",
+            )
+            .map_err(|e| format!("prepare http_exchange query failed: {e}"))?;
+        let mut twin_stmt = conn
+            .prepare(
+                "SELECT b.role, b.note, b.position,
+                        e.id, e.file_path, e.blob_sha256, e.blob_len, e.captured_at
+                 FROM finding_evidence_bindings b
+                 JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                 WHERE b.finding_id = ?1 AND e.kind = 'twin_log'
+                 ORDER BY b.position ASC, b.id ASC",
+            )
+            .map_err(|e| format!("prepare twin_log query failed: {e}"))?;
+        let mut spec_stmt = conn
+            .prepare(
+                "SELECT mode, verdict, twin_spec, created_at
+                 FROM finding_verifications
+                 WHERE finding_id = ?1 AND twin_spec IS NOT NULL
+                   AND twin_spec != '' AND twin_spec != '{}'
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .map_err(|e| format!("prepare twin_spec query failed: {e}"))?;
+        let mut node_stmt = conn
+            .prepare("SELECT node_id FROM findings WHERE id = ?1")
+            .map_err(|e| format!("prepare finding node_id query failed: {e}"))?;
+
+        let mut enriched = Vec::with_capacity(findings.len());
+        for f in findings {
+            let mut obj = serde_json::to_value(f)
+                .map_err(|e| format!("serialize finding #{} failed: {e}", f.id))?;
+            let node_id: Option<i64> = node_stmt
+                .query_row(params![f.id], |r| r.get(0))
+                .ok()
+                .flatten();
+
+            let http_exchanges: Vec<Value> = http_stmt
+                .query_map(params![f.id], |r| {
+                    let role: String = r.get(0)?;
+                    let note: String = r.get(1)?;
+                    let position: i64 = r.get(2)?;
+                    let snapshot_id: String = r.get(3)?;
+                    let method: String = r.get(4)?;
+                    let url: String = r.get(5)?;
+                    let http_status: i64 = r.get(6)?;
+                    let req_head: String = r.get(7)?;
+                    let resp_head: String = r.get(8)?;
+                    let blob_sha256: String = r.get(9)?;
+                    let blob_len: i64 = r.get(10)?;
+                    let resp_sha256: String = r.get(11)?;
+                    let resp_len: i64 = r.get(12)?;
+                    let captured_at: String = r.get(13)?;
+                    let req_body_preview =
+                        read_blob_preview(store, &blob_sha256, MAX_HTTP_REQ_PREVIEW_CHARS);
+                    let resp_body_preview =
+                        read_blob_preview(store, &resp_sha256, MAX_HTTP_RESP_PREVIEW_CHARS);
+                    Ok(json!({
+                        "snapshot_id": snapshot_id,
+                        "role": role,
+                        "note": note,
+                        "position": position,
+                        "method": method,
+                        "url": url,
+                        "http_status": http_status,
+                        "req_head": req_head,
+                        "resp_head": resp_head,
+                        "blob_sha256": blob_sha256,
+                        "blob_len": blob_len,
+                        "resp_sha256": resp_sha256,
+                        "resp_len": resp_len,
+                        "req_body_preview": req_body_preview,
+                        "resp_body_preview": resp_body_preview,
+                        "captured_at": captured_at,
+                    }))
+                })
+                .map_err(|e| format!("query http_exchanges for #{} failed: {e}", f.id))?
+                .flatten()
+                .collect();
+
+            let twin_logs: Vec<Value> = twin_stmt
+                .query_map(params![f.id], |r| {
+                    let role: String = r.get(0)?;
+                    let note: String = r.get(1)?;
+                    let position: i64 = r.get(2)?;
+                    let snapshot_id: String = r.get(3)?;
+                    let recipe: String = r.get(4)?;
+                    let blob_sha256: String = r.get(5)?;
+                    let blob_len: i64 = r.get(6)?;
+                    let captured_at: String = r.get(7)?;
+                    let log_preview =
+                        read_blob_preview(store, &blob_sha256, MAX_TWIN_LOG_PREVIEW_CHARS);
+                    let (exit_code, timed_out) = parse_twin_log_header(&log_preview);
+                    Ok(json!({
+                        "snapshot_id": snapshot_id,
+                        "role": role,
+                        "note": note,
+                        "position": position,
+                        "recipe": recipe,
+                        "exit_code": exit_code,
+                        "timed_out": timed_out,
+                        "blob_sha256": blob_sha256,
+                        "blob_len": blob_len,
+                        "log_preview": log_preview,
+                        "captured_at": captured_at,
+                    }))
+                })
+                .map_err(|e| format!("query twin_logs for #{} failed: {e}", f.id))?
+                .flatten()
+                .collect();
+
+            let twin_spec: Value = spec_stmt
+                .query_row(params![f.id], |r| {
+                    let mode: String = r.get(0)?;
+                    let verdict: String = r.get(1)?;
+                    let raw: String = r.get(2)?;
+                    let created_at: String = r.get(3)?;
+                    Ok(parse_twin_spec_meta(&mode, &verdict, &raw, &created_at))
+                })
+                .unwrap_or(Value::Null);
+
+            let (context_before, context_after, context_start_line) = load_code_context_lines(
+                repo_path,
+                &f.file_path,
+                f.line_start,
+                f.line_end,
+                f.quality.stale_on_disk,
+            );
+
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("node_id".to_owned(), json!(node_id));
+                map.insert("http_exchanges".to_owned(), json!(http_exchanges));
+                map.insert("twin_logs".to_owned(), json!(twin_logs));
+                map.insert("twin_spec".to_owned(), twin_spec);
+                map.insert("context_before".to_owned(), json!(context_before));
+                map.insert("context_after".to_owned(), json!(context_after));
+                map.insert("context_start_line".to_owned(), json!(context_start_line));
+            }
+            enriched.push(obj);
+        }
+        Ok(enriched)
+    })
 }
 
 fn query_runs(store: &Store) -> Result<Value, String> {
@@ -463,7 +863,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
         finished_at: String,
     }
 
-    let (target_id, run_meta, model_name, lanes, threat_model) = store.with_conn(|conn| {
+    let (target_id, repo_path, run_meta, model_name, lanes, threat_model) = store.with_conn(|conn| {
         let row = conn
             .query_row(
                 "SELECT r.target_id, t.name, t.repo_path, r.goal, r.model, r.status, r.stop_reason,
@@ -497,6 +897,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
         let denom = (row.in_tok + cr + cw).max(0);
         let cache_ratio = if denom > 0 { cr as f64 / denom as f64 } else { 0.0 };
         let est_cost = estimate_cost_usd(&row.model, row.in_tok, row.out_tok, cr, cw);
+        let repo_path = row.repo_path.clone();
         let run_meta = json!({
             "id": run_id,
             "target_id": row.target_id,
@@ -596,11 +997,12 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
             )
             .unwrap_or_default();
 
-        Ok((target_id, run_meta, model, lanes, threat_model))
+        Ok((target_id, repo_path, run_meta, model, lanes, threat_model))
     })?;
 
     let coverage = coverage_counts(store, target_id, run_id)?;
-    let findings = list_findings_detailed(store, run_id)?;
+    let detailed = list_findings_detailed(store, run_id)?;
+    let findings = enrich_findings_with_proofs(store, &detailed, &repo_path)?;
     let _ = model_name;
     Ok(json!({
         "run": run_meta,
@@ -629,6 +1031,34 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                 r.get(0)
             })
             .map_err(|_| format!("run #{run_id} not found"))?;
+
+        let mut goals = Vec::new();
+        {
+            let mut st = conn
+                .prepare(
+                    "SELECT id, state, owner,
+                            COALESCE(json_extract(payload, '$.goal'), json_extract(payload, '$.summary'), ''),
+                            created_at
+                     FROM exploration_nodes
+                     WHERE run_id = ?1 AND kind = 'goal'
+                     ORDER BY id ASC",
+                )
+                .map_err(|e| format!("query goals failed: {e}"))?;
+            let rows = st
+                .query_map(params![run_id], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "state": r.get::<_, String>(1)?,
+                        "owner": r.get::<_, String>(2)?,
+                        "summary": r.get::<_, String>(3)?,
+                        "created_at": r.get::<_, String>(4)?,
+                    }))
+                })
+                .map_err(|e| format!("map goals failed: {e}"))?;
+            for r in rows.flatten() {
+                goals.push(r);
+            }
+        }
 
         let mut intents = Vec::new();
         {
@@ -724,6 +1154,71 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
             }
         }
 
+        let mut finding_nodes = Vec::new();
+        {
+            let mut st = conn
+                .prepare(
+                    "SELECT COALESCE(f.node_id, -f.id), f.id, f.name, f.severity, f.status,
+                            f.proof_level, f.vuln_class,
+                            COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0),
+                            COALESCE(n.state, 'confirmed'), COALESCE(n.owner, ''), f.summary
+                     FROM findings f
+                     LEFT JOIN exploration_nodes n ON n.id = f.node_id
+                     LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
+                     LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                     WHERE f.run_id = ?1
+                     ORDER BY f.id ASC",
+                )
+                .map_err(|e| format!("query finding nodes failed: {e}"))?;
+            let rows = st
+                .query_map(params![run_id], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "finding_id": r.get::<_, i64>(1)?,
+                        "name": r.get::<_, String>(2)?,
+                        "severity": r.get::<_, String>(3)?,
+                        "status": r.get::<_, String>(4)?,
+                        "proof_level": r.get::<_, String>(5)?,
+                        "vuln_class": r.get::<_, String>(6)?,
+                        "file_path": r.get::<_, String>(7)?,
+                        "line_start": r.get::<_, i64>(8)?,
+                        "line_end": r.get::<_, i64>(9)?,
+                        "state": r.get::<_, String>(10)?,
+                        "owner": r.get::<_, String>(11)?,
+                        "summary": r.get::<_, String>(12)?,
+                    }))
+                })
+                .map_err(|e| format!("map finding nodes failed: {e}"))?;
+            for r in rows.flatten() {
+                finding_nodes.push(r);
+            }
+        }
+
+        let mut edges = Vec::new();
+        {
+            let mut st = conn
+                .prepare(
+                    "SELECT rowid, src_id, dst_id, rel
+                     FROM exploration_edges
+                     WHERE run_id = ?1
+                     ORDER BY rowid ASC",
+                )
+                .map_err(|e| format!("query exploration_edges failed: {e}"))?;
+            let rows = st
+                .query_map(params![run_id], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "from_node_id": r.get::<_, i64>(1)?,
+                        "to_node_id": r.get::<_, i64>(2)?,
+                        "relation": r.get::<_, String>(3)?,
+                    }))
+                })
+                .map_err(|e| format!("map exploration_edges failed: {e}"))?;
+            for r in rows.flatten() {
+                edges.push(r);
+            }
+        }
+
         let mut activity = Vec::new();
         {
             let mut st = conn
@@ -759,8 +1254,11 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
         activity.reverse();
 
         Ok(json!({
+            "goals": goals,
             "intents": intents,
             "facts": facts,
+            "finding_nodes": finding_nodes,
+            "edges": edges,
             "modules": modules,
             "activity": activity,
         }))
@@ -910,21 +1408,592 @@ async fn answer_side_question(
     }))
 }
 
-async fn retest_finding(store: &Store, finding_id: i64) -> Result<Value, String> {
-    // Fast-path: if a declarative ProofSpec and a loopback target live_url exist,
-    // replay deterministically in pure Rust at $0 LLM cost before invoking any model.
-    if let Ok((repo_p, live_u)) = store.with_conn(|conn| {
-        conn.query_row(
-            "SELECT t.repo_path, COALESCE(t.live_url, '')
-             FROM findings f
-             JOIN runs r ON r.id = f.run_id
-             JOIN targets t ON t.id = r.target_id
-             WHERE f.id = ?1",
-            params![finding_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_run_report_markdown(store: &Store, run_id: i64) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    let overview = query_run_overview(store, run_id)?;
+    let run = &overview["run"];
+    let cov = &overview["coverage"];
+    let all_findings = overview["findings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let included: Vec<&Value> = all_findings
+        .iter()
+        .filter(|f| f["status"].as_str() != Some("false_positive"))
+        .collect();
+    let fp_count = all_findings.len().saturating_sub(included.len());
+
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    let mut info = 0usize;
+    let mut executed = 0usize;
+    for f in &included {
+        match f["severity"].as_str().unwrap_or("") {
+            "critical" => crit += 1,
+            "high" => high += 1,
+            "medium" => med += 1,
+            "low" => low += 1,
+            _ => info += 1,
+        }
+        if f["proof_level"].as_str() == Some("executed") {
+            executed += 1;
+        }
+    }
+
+    let mut md = String::new();
+    let target_name = run["target_name"].as_str().unwrap_or("target");
+    let _ = writeln!(
+        &mut md,
+        "# Sekiwake Security Review Report: {target_name} (Run #{run_id})\n"
+    );
+    let _ = writeln!(&mut md, "## Run Metadata\n");
+    let _ = writeln!(&mut md, "| Field | Value |");
+    let _ = writeln!(&mut md, "| --- | --- |");
+    let _ = writeln!(&mut md, "| Target | `{target_name}` |");
+    let _ = writeln!(
+        &mut md,
+        "| Repository | `{}` |",
+        run["repo_path"].as_str().unwrap_or("")
+    );
+    let _ = writeln!(
+        &mut md,
+        "| Goal | {} |",
+        run["goal"].as_str().unwrap_or("").replace('|', "\\|")
+    );
+    let _ = writeln!(
+        &mut md,
+        "| Model | `{}` |",
+        run["model"].as_str().unwrap_or("")
+    );
+    let _ = writeln!(
+        &mut md,
+        "| Status | `{}` ({}) |",
+        run["status"].as_str().unwrap_or(""),
+        run["stop_reason"].as_str().unwrap_or("none")
+    );
+    let _ = writeln!(
+        &mut md,
+        "| Created | `{}` |",
+        run["created_at"].as_str().unwrap_or("")
+    );
+    let finished = run["finished_at"].as_str().unwrap_or("");
+    if !finished.is_empty() {
+        let _ = writeln!(&mut md, "| Finished | `{finished}` |");
+    }
+    let est_cost = run["est_cost_usd"].as_f64().unwrap_or(0.0);
+    let in_tok = run["input_tokens"].as_i64().unwrap_or(0);
+    let out_tok = run["output_tokens"].as_i64().unwrap_or(0);
+    let cache_ratio = run["cache_read_ratio"].as_f64().unwrap_or(0.0);
+    let _ = writeln!(
+        &mut md,
+        "| Usage & Spend | ${est_cost:.4} ({in_tok} in / {out_tok} out, {cache_ratio:.1}% cache hit) |"
+    );
+    let _ = writeln!(
+        &mut md,
+        "| Coverage | Modules {}/{} | Entry Points {}/{} |",
+        cov["modules_audited"].as_u64().unwrap_or(0),
+        cov["modules_total"].as_u64().unwrap_or(0),
+        cov["entry_points_audited"].as_u64().unwrap_or(0),
+        cov["entry_points_total"].as_u64().unwrap_or(0),
+    );
+    let _ = writeln!(&mut md);
+
+    let _ = writeln!(&mut md, "## Executive Summary\n");
+    let _ = writeln!(
+        &mut md,
+        "- **Included Findings:** {} ({} executed proof, {} source trace; {} false positive excluded)",
+        included.len(),
+        executed,
+        included.len().saturating_sub(executed),
+        fp_count
+    );
+    let _ = writeln!(
+        &mut md,
+        "- **Severity Breakdown:** Critical: {crit} | High: {high} | Medium: {med} | Low: {low} | Info: {info}\n"
+    );
+
+    let threat_model = overview["threat_model"].as_str().unwrap_or("").trim();
+    if !threat_model.is_empty() {
+        let _ = writeln!(&mut md, "## Active Threat Model Digest\n");
+        let _ = writeln!(&mut md, "{threat_model}\n");
+    }
+
+    let _ = writeln!(&mut md, "## Findings\n");
+    if included.is_empty() {
+        let _ = writeln!(
+            &mut md,
+            "_No active or confirmed findings remain after excluding false positives._\n"
+        );
+    } else {
+        for f in included {
+            let fid = f["id"].as_i64().unwrap_or(0);
+            let sev = f["severity"].as_str().unwrap_or("info").to_uppercase();
+            let name = f["name"].as_str().unwrap_or("Untitled finding");
+            let vclass = f["vuln_class"].as_str().unwrap_or("");
+            let status = f["status"].as_str().unwrap_or("open");
+            let proof = f["proof_level"].as_str().unwrap_or("source_trace");
+            let fp = f["file_path"].as_str().unwrap_or("");
+            let ls = f["line_start"].as_i64().unwrap_or(0);
+            let le = f["line_end"].as_i64().unwrap_or(0);
+            let summary = f["summary"].as_str().unwrap_or("");
+            let counter = f["counterevidence"].as_str().unwrap_or("");
+            let code_slice = f["code_slice"].as_str().unwrap_or("");
+            let report_md = f["report_md"].as_str().unwrap_or("");
+            let sha = f["blob_sha256"].as_str().unwrap_or("");
+
+            let _ = writeln!(&mut md, "### [{sev}] #{fid}: {name}\n");
+            let _ = writeln!(
+                &mut md,
+                "- **Class:** `{vclass}` | **Status:** `{status}` | **Proof:** `{}` | **Location:** `{fp}:{ls}-{le}`",
+                proof.to_uppercase()
+            );
+            if !sha.is_empty() {
+                let _ = writeln!(&mut md, "- **Evidence SHA-256:** `{sha}`");
+            }
+            let _ = writeln!(&mut md, "\n**Summary**\n\n{summary}\n");
+            if !counter.is_empty() {
+                let _ = writeln!(&mut md, "**Counterevidence / Guard Check**\n\n{counter}\n");
+            }
+            if !code_slice.is_empty() {
+                let _ = writeln!(&mut md, "**Code Evidence (`{fp}:{ls}-{le}`)**\n\n```");
+                for (idx, line) in code_slice.lines().enumerate() {
+                    let _ = writeln!(&mut md, "{:>4} | {line}", ls + idx as i64);
+                }
+                let _ = writeln!(&mut md, "```\n");
+            }
+            if let Some(exchanges) = f["http_exchanges"].as_array()
+                && !exchanges.is_empty()
+            {
+                let _ = writeln!(&mut md, "**Executed HTTP Proofs**\n");
+                for ex in exchanges {
+                    let role = ex["role"].as_str().unwrap_or("reproducer");
+                    let method = ex["method"].as_str().unwrap_or("");
+                    let url = ex["url"].as_str().unwrap_or("");
+                    let code = ex["http_status"].as_i64().unwrap_or(0);
+                    let req_head = ex["req_head"].as_str().unwrap_or("");
+                    let resp_head = ex["resp_head"].as_str().unwrap_or("");
+                    let resp_prev = ex["resp_body_preview"].as_str().unwrap_or("");
+                    let _ = writeln!(&mut md, "- `{role}`: `{method} {url}` -> HTTP `{code}`");
+                    if !req_head.is_empty() || !resp_head.is_empty() {
+                        let _ = writeln!(
+                            &mut md,
+                            "```http\n{req_head}\n---\n{resp_head}\n{resp_prev}\n```"
+                        );
+                    }
+                }
+                let _ = writeln!(&mut md);
+            }
+            if let Some(twins) = f["twin_logs"].as_array()
+                && !twins.is_empty()
+            {
+                let _ = writeln!(&mut md, "**Digital Twin Proofs (`--network none`)**\n");
+                for tw in twins {
+                    let role = tw["role"].as_str().unwrap_or("reproducer");
+                    let recipe = tw["recipe"].as_str().unwrap_or("twin");
+                    let exit = tw["exit_code"]
+                        .as_i64()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let prev = tw["log_preview"].as_str().unwrap_or("");
+                    let _ = writeln!(
+                        &mut md,
+                        "- `{role}` recipe `{recipe}` (exit `{exit}`)\n```text\n{prev}\n```"
+                    );
+                }
+                let _ = writeln!(&mut md);
+            }
+            if !report_md.trim().is_empty() {
+                let _ = writeln!(&mut md, "**Detailed Analysis**\n\n{report_md}\n");
+            }
+            let _ = writeln!(&mut md, "---\n");
+        }
+    }
+
+    Ok(md)
+}
+
+fn render_run_report_html(store: &Store, run_id: i64) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    let overview = query_run_overview(store, run_id)?;
+    let run = &overview["run"];
+    let cov = &overview["coverage"];
+    let all_findings = overview["findings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let included: Vec<&Value> = all_findings
+        .iter()
+        .filter(|f| f["status"].as_str() != Some("false_positive"))
+        .collect();
+    let fp_count = all_findings.len().saturating_sub(included.len());
+
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    let mut executed = 0usize;
+    for f in &included {
+        match f["severity"].as_str().unwrap_or("") {
+            "critical" => crit += 1,
+            "high" => high += 1,
+            "medium" => med += 1,
+            _ => low += 1,
+        }
+        if f["proof_level"].as_str() == Some("executed") {
+            executed += 1;
+        }
+    }
+
+    let target_name = html_escape(run["target_name"].as_str().unwrap_or("target"));
+    let repo_path = html_escape(run["repo_path"].as_str().unwrap_or(""));
+    let goal = html_escape(run["goal"].as_str().unwrap_or(""));
+    let model = html_escape(run["model"].as_str().unwrap_or(""));
+    let status = html_escape(run["status"].as_str().unwrap_or(""));
+    let est_cost = run["est_cost_usd"].as_f64().unwrap_or(0.0);
+    let cache_ratio = run["cache_read_ratio"].as_f64().unwrap_or(0.0);
+
+    let mut html = String::with_capacity(8192);
+    let _ = write!(
+        &mut html,
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sekiwake Report - {target_name} (Run #{run_id})</title>
+<style>
+:root {{
+  --bg: #0b0e14; --panel: #121722; --border: #253047; --text: #e6edf7; --muted: #8b9bb4;
+  --accent: #5ea1ff; --crit: #ff5c7a; --high: #ff944d; --med: #f2c94c; --ok: #3ddc97;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; padding: 28px; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.5; }}
+.wrap {{ max-width: 1020px; margin: 0 auto; }}
+.toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }}
+.print-btn {{ background: #1e3a6e; color: #fff; border: 1px solid var(--accent); border-radius: 6px; padding: 7px 14px; cursor: pointer; font-weight: 600; }}
+h1 {{ margin: 0 0 6px; font-size: 24px; }}
+h2 {{ margin: 24px 0 10px; font-size: 17px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
+.meta-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 14px 0 20px; }}
+.meta-box {{ background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }}
+.meta-box .k {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }}
+.meta-box .v {{ font-size: 16px; font-weight: 700; margin-top: 2px; }}
+.finding {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; break-inside: avoid; }}
+.f-head {{ padding: 12px 16px; background: #171e2d; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }}
+.f-body {{ padding: 14px 16px; display: grid; gap: 10px; }}
+.badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border); }}
+.b-critical {{ background: rgba(255,92,122,0.16); color: var(--crit); border-color: rgba(255,92,122,0.5); }}
+.b-high {{ background: rgba(255,148,77,0.16); color: var(--high); border-color: rgba(255,148,77,0.5); }}
+.b-medium {{ background: rgba(242,201,76,0.15); color: var(--med); border-color: rgba(242,201,76,0.5); }}
+.b-low, .b-info {{ background: rgba(110,198,255,0.15); color: var(--accent); border-color: rgba(110,198,255,0.4); }}
+.b-executed {{ background: rgba(61,220,151,0.18); color: var(--ok); border-color: rgba(61,220,151,0.5); }}
+.b-muted {{ color: var(--muted); }}
+pre {{ margin: 0; padding: 10px 12px; background: #090c12; border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; overflow-x: auto; }}
+.guard {{ border-left: 3px solid var(--accent); padding: 8px 12px; background: rgba(94,161,255,0.08); border-radius: 0 6px 6px 0; }}
+.loc {{ font-family: var(--mono); font-size: 12px; color: var(--accent); }}
+.proof-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
+@media (max-width: 760px) {{ .proof-grid {{ grid-template-columns: 1fr; }} }}
+@page {{ margin: 15mm; }}
+@media print {{
+  body {{ background: #ffffff; color: #111827; padding: 0; font-size: 11.5px; }}
+  .toolbar .print-btn {{ display: none !important; }}
+  .meta-box, .finding {{ background: #ffffff; border-color: #d1d5db; }}
+  .f-head {{ background: #f3f4f6; border-color: #d1d5db; }}
+  pre {{ background: #f9fafb; border-color: #d1d5db; color: #111827; }}
+  .guard {{ background: #eff6ff; border-left-color: #2563eb; }}
+  .loc {{ color: #1d4ed8; }}
+  .badge {{ border-color: #9ca3af; color: #111827; background: #f3f4f6; }}
+  .b-critical {{ color: #b91c1c; border-color: #ef4444; background: #fee2e2; }}
+  .b-high {{ color: #c2410c; border-color: #f97316; background: #ffedd5; }}
+  .b-executed {{ color: #047857; border-color: #10b981; background: #d1fae5; }}
+}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="toolbar">
+    <div>
+      <h1>Sekiwake Security Review Report: {target_name}</h1>
+      <div style="color:var(--muted);font-size:12px">Run #{run_id} | Repo: <code>{repo_path}</code> | Model: <code>{model}</code> | Status: <code>{status}</code></div>
+    </div>
+    <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+  </div>
+  <div style="margin-bottom:14px;color:var(--muted)"><strong>Goal:</strong> {goal}</div>
+  <div class="meta-grid">
+    <div class="meta-box"><div class="k">Included Findings</div><div class="v">{} ({executed} executed)</div><div style="font-size:12px;color:var(--muted)">{fp_count} false positive excluded</div></div>
+    <div class="meta-box"><div class="k">Severity Mix</div><div class="v">{crit}C / {high}H / {med}M / {low}L</div><div style="font-size:12px;color:var(--muted)">Active + fixed findings</div></div>
+    <div class="meta-box"><div class="k">Coverage</div><div class="v">{} / {} modules</div><div style="font-size:12px;color:var(--muted)">Surfaces: {}/{}</div></div>
+    <div class="meta-box"><div class="k">Usage & Spend</div><div class="v">${est_cost:.2}</div><div style="font-size:12px;color:var(--muted)">{cache_ratio:.1}% cache hit</div></div>
+  </div>
+"#,
+        included.len(),
+        cov["modules_audited"].as_u64().unwrap_or(0),
+        cov["modules_total"].as_u64().unwrap_or(0),
+        cov["entry_points_audited"].as_u64().unwrap_or(0),
+        cov["entry_points_total"].as_u64().unwrap_or(0),
+    );
+
+    let threat_model = overview["threat_model"].as_str().unwrap_or("").trim();
+    if !threat_model.is_empty() {
+        let _ = write!(
+            &mut html,
+            "<h2>Active Threat Model Digest</h2><pre>{}</pre>",
+            html_escape(threat_model)
+        );
+    }
+
+    let _ = writeln!(&mut html, "<h2>Findings ({})</h2>", included.len());
+    if included.is_empty() {
+        let _ = writeln!(
+            &mut html,
+            "<p style=\"color:var(--muted)\">No findings remain after excluding false positives.</p>"
+        );
+    } else {
+        for f in included {
+            let fid = f["id"].as_i64().unwrap_or(0);
+            let sev_raw = f["severity"].as_str().unwrap_or("info");
+            let sev_cls = match sev_raw {
+                "critical" => "b-critical",
+                "high" => "b-high",
+                "medium" => "b-medium",
+                _ => "b-low",
+            };
+            let name = html_escape(f["name"].as_str().unwrap_or("Untitled"));
+            let vclass = html_escape(f["vuln_class"].as_str().unwrap_or(""));
+            let st = html_escape(f["status"].as_str().unwrap_or("open"));
+            let proof = f["proof_level"].as_str().unwrap_or("source_trace");
+            let proof_cls = if proof == "executed" {
+                "b-executed"
+            } else {
+                "b-muted"
+            };
+            let fp = html_escape(f["file_path"].as_str().unwrap_or(""));
+            let ls = f["line_start"].as_i64().unwrap_or(0);
+            let le = f["line_end"].as_i64().unwrap_or(0);
+            let summary = html_escape(f["summary"].as_str().unwrap_or(""));
+            let counter = html_escape(f["counterevidence"].as_str().unwrap_or(""));
+            let code_slice = f["code_slice"].as_str().unwrap_or("");
+            let report_md = f["report_md"].as_str().unwrap_or("");
+
+            let _ = write!(
+                &mut html,
+                r#"<article class="finding">
+  <div class="f-head">
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+      <span class="badge {sev_cls}">{}</span>
+      <strong>#{fid} {name}</strong>
+      <span class="badge b-muted">{vclass}</span>
+      <span class="badge b-muted">{st}</span>
+      <span class="badge {proof_cls}">{}</span>
+    </div>
+    <span class="loc">{fp}:{ls}-{le}</span>
+  </div>
+  <div class="f-body">
+    <div>{summary}</div>
+"#,
+                html_escape(&sev_raw.to_uppercase()),
+                html_escape(&proof.to_uppercase()),
+            );
+            if !counter.is_empty() {
+                let _ = writeln!(
+                    &mut html,
+                    "    <div class=\"guard\"><strong>Counterevidence / Guard Check:</strong> {counter}</div>"
+                );
+            }
+            if !code_slice.is_empty() {
+                let mut numbered = String::new();
+                for (idx, line) in code_slice.lines().enumerate() {
+                    let _ = writeln!(&mut numbered, "{:>4} | {line}", ls + idx as i64);
+                }
+                let _ = writeln!(&mut html, "    <pre>{}</pre>", html_escape(&numbered));
+            }
+            if let Some(exchanges) = f["http_exchanges"].as_array()
+                && !exchanges.is_empty()
+            {
+                for ex in exchanges {
+                    let role = html_escape(ex["role"].as_str().unwrap_or("reproducer"));
+                    let method = html_escape(ex["method"].as_str().unwrap_or(""));
+                    let url = html_escape(ex["url"].as_str().unwrap_or(""));
+                    let code = ex["http_status"].as_i64().unwrap_or(0);
+                    let req = html_escape(&format!(
+                        "{}\n{}",
+                        ex["req_head"].as_str().unwrap_or(""),
+                        ex["req_body_preview"].as_str().unwrap_or("")
+                    ));
+                    let resp = html_escape(&format!(
+                        "{}\n{}",
+                        ex["resp_head"].as_str().unwrap_or(""),
+                        ex["resp_body_preview"].as_str().unwrap_or("")
+                    ));
+                    let _ = write!(
+                        &mut html,
+                        r#"    <div>
+      <div style="font-size:12px;margin-bottom:6px"><strong>HTTP Proof ({role}):</strong> <code>{method} {url}</code> -> HTTP <strong>{code}</strong></div>
+      <div class="proof-grid"><pre>{req}</pre><pre>{resp}</pre></div>
+    </div>
+"#
+                    );
+                }
+            }
+            if let Some(twins) = f["twin_logs"].as_array()
+                && !twins.is_empty()
+            {
+                for tw in twins {
+                    let role = html_escape(tw["role"].as_str().unwrap_or("reproducer"));
+                    let recipe = html_escape(tw["recipe"].as_str().unwrap_or("twin"));
+                    let exit = tw["exit_code"]
+                        .as_i64()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let prev = html_escape(tw["log_preview"].as_str().unwrap_or(""));
+                    let _ = writeln!(
+                        &mut html,
+                        "    <div><div style=\"font-size:12px;margin-bottom:6px\"><strong>Digital Twin Proof (--network none | {recipe} | {role} | exit {exit})</strong></div><pre>{prev}</pre></div>"
+                    );
+                }
+            }
+            if !report_md.trim().is_empty() {
+                let _ = writeln!(
+                    &mut html,
+                    "    <div><strong>Analysis &amp; Trace</strong><pre>{}</pre></div>",
+                    html_escape(report_md)
+                );
+            }
+            let _ = writeln!(&mut html, "  </div>\n</article>");
+        }
+    }
+
+    let _ = writeln!(&mut html, "</div>\n</body>\n</html>");
+    Ok(html)
+}
+
+async fn replay_finding_zero_cost(store: &Store, finding_id: i64) -> Result<Value, (u16, String)> {
+    let (repo_p, live_u, has_http_spec, has_twin_spec) = store
+        .with_conn(|conn| {
+            let (rp, lu): (String, String) = conn
+                .query_row(
+                    "SELECT t.repo_path, COALESCE(t.live_url, '')
+                     FROM findings f
+                     JOIN runs r ON r.id = f.run_id
+                     JOIN targets t ON t.id = r.target_id
+                     WHERE f.id = ?1",
+                    params![finding_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| format!("finding #{finding_id} not found"))?;
+            let http_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM finding_verifications
+                     WHERE finding_id = ?1 AND twin_spec LIKE '%\"spec\"%'",
+                    params![finding_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let twin_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM finding_verifications
+                     WHERE finding_id = ?1 AND mode = 'digital_twin' AND verdict = 'reproduced'
+                       AND twin_spec LIKE '%\"recipe\"%'",
+                    params![finding_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            Ok((rp, lu, http_cnt > 0, twin_cnt > 0))
+        })
+        .map_err(|e| (404, e))?;
+
+    if has_http_spec {
+        if live_u.trim().is_empty() {
+            return Err((
+                409,
+                "saved HTTP ProofSpec exists, but target has no admitted loopback live_url configured"
+                    .to_owned(),
+            ));
+        }
+        let admitted = crate::governance::admit_url(&live_u, &[]).map_err(|e| (409, e))?;
+        let res = crate::finding::replay_saved_proof(
+            store,
+            finding_id,
+            &admitted,
+            PathBuf::from(&repo_p).as_path(),
         )
-        .map_err(|e| e.to_string())
-    }) {
+        .await
+        .map_err(|e| (409, e))?;
+        return Ok(json!({
+            "finding_id": finding_id,
+            "mode": "live_url_replay_zero_cost",
+            "cost_usd": 0.0,
+            "reproduced": res.reproduced,
+            "verdict": if res.reproduced { "reproduced" } else { "inconclusive" },
+            "notes": res.reason,
+        }));
+    }
+
+    if has_twin_spec {
+        let res = crate::investigation::replay_saved_twin_proof(
+            store,
+            finding_id,
+            PathBuf::from(&repo_p).as_path(),
+            &crate::investigation::TwinVerifyConfig::default(),
+            None,
+        )
+        .await
+        .map_err(|e| (409, e))?;
+        return Ok(json!({
+            "finding_id": finding_id,
+            "mode": "digital_twin_replay_zero_cost",
+            "cost_usd": 0.0,
+            "reproduced": res.reproduced,
+            "verdict": if res.reproduced { "reproduced" } else { "inconclusive" },
+            "notes": res.reason,
+        }));
+    }
+
+    Err((
+        409,
+        format!(
+            "no saved zero-cost proof recipe for finding #{finding_id}; run --url or --twin verification first, or use LLM Retest"
+        ),
+    ))
+}
+
+async fn retest_finding(store: &Store, finding_id: i64, force_llm: bool) -> Result<Value, String> {
+    // Fast-path: unless force_llm is explicitly requested, replay deterministically
+    // at $0 LLM cost before invoking any model.
+    if !force_llm
+        && let Ok((repo_p, live_u)) = store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT t.repo_path, COALESCE(t.live_url, '')
+                 FROM findings f
+                 JOIN runs r ON r.id = f.run_id
+                 JOIN targets t ON t.id = r.target_id
+                 WHERE f.id = ?1",
+                params![finding_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(|e| e.to_string())
+        })
+    {
         if !live_u.trim().is_empty()
             && let Ok(admitted) = crate::governance::admit_url(&live_u, &[])
             && let Ok(res) = crate::finding::replay_saved_proof(
@@ -1153,4 +2222,283 @@ async fn dispatch_single_file_audit(
         "intent_id": intent_node_id,
         "file_path": norm,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::finding::{NewFinding, record_finding};
+    use crate::governance::TwinOutput;
+    use crate::investigation::commit_twin_proof;
+    use crate::surface::index_repo;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sekiwake-web-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn web_preflight_proofs_edges_reports_and_zero_cost_replay() {
+        let root = temp_test_dir("showcase");
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/auth.c"),
+            "int check_auth(const char *s) {\n  char buf[8];\n  strcpy(buf, s);\n  return buf[0];\n}\n",
+        )
+        .unwrap();
+
+        let store = Store::open(&data).unwrap();
+        let indexed = index_repo(&store, &repo).unwrap();
+        let (run_id, goal_id, intent_id, fact_id): (i64, i64, i64, i64) = store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO runs(target_id, goal, model, provider, status, stop_reason, limit_turns,
+                                      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+                     VALUES (?1, 'Verify C auth parser', 'claude-sonnet-4-5', 'anthropic', 'completed', 'planner_finished', 20,
+                             20000, 3000, 18000, 1000)",
+                    [indexed.target_id],
+                )
+                .unwrap();
+                let rid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                     VALUES (?1, 'goal', 'met', 'planner', '{\"goal\":\"Verify C auth parser\"}')",
+                    [rid],
+                )
+                .unwrap();
+                let gid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                     VALUES (?1, 'intent', 'done', 'planner', '{\"summary\":\"Audit src/auth.c\",\"scope_paths\":\"src/auth.c\"}')",
+                    [rid],
+                )
+                .unwrap();
+                let iid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                     VALUES (?1, 'fact', 'confirmed', 'w1', '{\"summary\":\"Unbounded strcpy on stack buffer\",\"file_path\":\"src/auth.c\"}')",
+                    [rid],
+                )
+                .unwrap();
+                let fid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_edges(run_id, src_id, dst_id, rel) VALUES (?1, ?2, ?3, 'spawns')",
+                    params![rid, gid, iid],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO exploration_edges(run_id, src_id, dst_id, rel) VALUES (?1, ?2, ?3, 'yields')",
+                    params![rid, iid, fid],
+                )
+                .unwrap();
+                Ok((rid, gid, iid, fid))
+            })
+            .unwrap();
+        let _ = (goal_id, intent_id);
+
+        let f1 = record_finding(
+            &store,
+            NewFinding {
+                run_id,
+                target_id: indexed.target_id,
+                parent_node_id: fact_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "buffer_overflow",
+                name: "Stack overflow in check_auth <script>",
+                severity: "critical",
+                summary: "Unbounded strcpy overflows 8-byte stack buffer.",
+                counterevidence: "No strlen bound check prior to strcpy in check_auth.",
+                file_path: "src/auth.c",
+                line_start: 2,
+                line_end: 3,
+                report_md: "## Root Cause\nDirect `strcpy(buf, s)` overflows `buf[8]`.",
+                force_register: false,
+            },
+        )
+        .unwrap();
+
+        let f_fp = record_finding(
+            &store,
+            NewFinding {
+                run_id,
+                target_id: indexed.target_id,
+                parent_node_id: fact_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "info_exposure",
+                name: "Dismissed false positive",
+                severity: "low",
+                summary: "False alarm.",
+                counterevidence: "Verified benign.",
+                file_path: "src/auth.c",
+                line_start: 4,
+                line_end: 4,
+                report_md: "Should be excluded from reports.",
+                force_register: true,
+            },
+        )
+        .unwrap();
+        update_finding_status(&store, f_fp.id, "false_positive").unwrap();
+
+        // Bind a digital twin proof log + twin_spec and an http_exchange snapshot to f1.
+        let probe_out = TwinOutput {
+            exit_code: 1,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: "ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7fff\n#0 check_auth src/auth.c:3".to_owned(),
+        };
+        let ctrl_out = TwinOutput {
+            exit_code: 0,
+            timed_out: false,
+            stdout: "control ok".to_owned(),
+            stderr: String::new(),
+        };
+        commit_twin_proof(
+            &store,
+            f1.id,
+            "c_harness",
+            r#"{"recipe":"c_harness","image":"sekiwake-twin-c:latest","rationale":"reproduce stack overflow"}"#,
+            &probe_out,
+            &ctrl_out,
+            true,
+            "ASan detected stack-buffer-overflow on probe; control exited 0",
+        )
+        .unwrap();
+
+        let (req_sha, req_len) = store.put_blob(b"{\"input\":\"AAAAAAAAAAAAAAAA\"}").unwrap();
+        let (resp_sha, resp_len) = store.put_blob(b"{\"error\":\"crashed\"}").unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO evidence_snapshots(id, kind, url, method, http_status, req_head, resp_head, blob_sha256, blob_len, resp_sha256, resp_len)
+                     VALUES ('snap-http-1', 'http_exchange', 'http://127.0.0.1:3000/auth', 'POST', 500,
+                             'POST /auth HTTP/1.1\r\nAuthorization: [REDACTED]\r\nContent-Type: application/json',
+                             'HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json',
+                             ?1, ?2, ?3, ?4)",
+                    params![req_sha, req_len, resp_sha, resp_len],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO finding_evidence_bindings(finding_id, snapshot_id, role, note, position)
+                     VALUES (?1, 'snap-http-1', 'reproducer', 'http probe', 9)",
+                    params![f1.id],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. GET /api/preflight returns expected keys and never returns secret strings.
+        let pf = handle_api_request(&store, "GET", "/api/preflight", "").await;
+        assert_eq!(pf.status, 200);
+        let pf_json: Value = serde_json::from_str(&pf.body).unwrap();
+        assert_eq!(pf_json["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert!(pf_json["anthropic_key_set"].is_boolean());
+        assert!(pf_json["openai_key_set"].is_boolean());
+        assert!(pf_json["twin_c_image"].is_boolean());
+        assert!(pf_json["twin_foundry_image"].is_boolean());
+        assert!(pf_json["twin_node_image"].is_boolean());
+        assert!(pf_json["codeql_available"].is_boolean());
+
+        // 2. GET /api/runs/:id/overview includes http_exchanges, twin_logs, twin_spec, report_md.
+        let ov =
+            handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/overview"), "").await;
+        assert_eq!(ov.status, 200);
+        let ov_json: Value = serde_json::from_str(&ov.body).unwrap();
+        let finding = &ov_json["findings"][0];
+        assert_eq!(finding["http_exchanges"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            finding["http_exchanges"][0]["http_status"].as_i64(),
+            Some(500)
+        );
+        assert!(
+            finding["http_exchanges"][0]["req_body_preview"]
+                .as_str()
+                .unwrap()
+                .contains("AAAAAAAAAAAAAAAA")
+        );
+        assert_eq!(finding["twin_logs"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            finding["twin_logs"][0]["recipe"].as_str(),
+            Some("c_harness")
+        );
+        assert_eq!(finding["twin_logs"][0]["exit_code"].as_i64(), Some(1));
+        assert!(
+            finding["twin_logs"][0]["log_preview"]
+                .as_str()
+                .unwrap()
+                .contains("AddressSanitizer")
+        );
+        assert_eq!(finding["twin_spec"]["recipe"].as_str(), Some("c_harness"));
+        assert!(
+            finding["report_md"]
+                .as_str()
+                .unwrap()
+                .contains("Root Cause")
+        );
+
+        // 3. GET /api/runs/:id/graph includes edges with id, from_node_id, to_node_id, relation.
+        let gr = handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/graph"), "").await;
+        assert_eq!(gr.status, 200);
+        let gr_json: Value = serde_json::from_str(&gr.body).unwrap();
+        let edges = gr_json["edges"].as_array().unwrap();
+        assert!(edges.len() >= 3);
+        assert!(edges.iter().all(|e| {
+            e["id"].is_i64()
+                && e["from_node_id"].is_i64()
+                && e["to_node_id"].is_i64()
+                && e["relation"].is_string()
+        }));
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["relation"].as_str() == Some("proves"))
+        );
+
+        // 4. GET /api/runs/:id/report.md and report.html exclude false_positive and escape HTML.
+        let rmd =
+            handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/report.md"), "").await;
+        assert_eq!(rmd.status, 200);
+        assert_eq!(rmd.content_type, "text/markdown; charset=utf-8");
+        assert!(rmd.body.contains("Stack overflow in check_auth"));
+        assert!(!rmd.body.contains("Dismissed false positive"));
+        assert!(rmd.body.contains("AddressSanitizer"));
+
+        let rhtml = handle_api_request(
+            &store,
+            "GET",
+            &format!("/api/runs/{run_id}/report.html"),
+            "",
+        )
+        .await;
+        assert_eq!(rhtml.status, 200);
+        assert_eq!(rhtml.content_type, "text/html; charset=utf-8");
+        assert!(rhtml.body.contains("@media print"));
+        assert!(rhtml.body.contains("&lt;script&gt;"));
+        assert!(!rhtml.body.contains("Dismissed false positive"));
+
+        // 5. POST /api/findings/:id/replay returns 409 for finding without replay recipe (never calls LLM).
+        let replay_fp = handle_api_request(
+            &store,
+            "POST",
+            &format!("/api/findings/{}/replay", f_fp.id),
+            "{}",
+        )
+        .await;
+        assert_eq!(replay_fp.status, 409);
+        assert!(replay_fp.body.contains("no saved zero-cost proof recipe"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

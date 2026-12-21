@@ -1,6 +1,7 @@
 mod budget;
 mod live_verifier;
 mod planner;
+pub mod playbooks;
 pub mod prompts;
 mod proof_router;
 mod repo;
@@ -12,6 +13,7 @@ mod variant;
 mod verifier;
 mod worker;
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,12 +32,13 @@ use crate::investigation::sweep::run_extract_sweep;
 use crate::investigation::threat_model::run_threat_model;
 use crate::investigation::variant::run_variant_analysis;
 use crate::investigation::verifier::verify_candidates;
-use crate::investigation::worker::run_worker;
+use crate::investigation::worker::run_worker_with_rules;
 use crate::platform::{Store, hex_sha256};
 use crate::surface::{CoverageCounts, SymbolIndex, coverage_counts, index_repo};
 
 pub use budget::{BudgetTracker, RunBudget, estimate_cost_usd_parts, estimate_usage_cost_usd};
 pub use live_verifier::LiveVerifySummary;
+pub use playbooks::{MAX_REPO_RULES_BYTES, PLAYBOOK_INDEX, get_playbook, load_repo_rules};
 pub use proof_router::{ProofLane, classify_finding_lane};
 pub use repo::find_semantic_duplicate_intent;
 pub use threat_model::ThreatModelMode;
@@ -127,8 +130,23 @@ pub(crate) struct IntentTask {
 /// Runs the domain-agnostic Planner + Parallel Workers security review loop
 /// on Strands, persisting all intents, facts, findings, anchors, and activity.
 pub async fn run_review(store: &Store, cfg: RunConfig) -> Result<RunSummary, String> {
+    run_review_with_diff(store, cfg, Vec::new()).await
+}
+
+/// Runs the security review loop with an optional PR-diff / commit-range file scope.
+/// When `diff_scope` is non-empty, full-repository indexing and `SymbolIndex` remain
+/// intact (so `find_definition` and `find_callers` resolve across unchanged files),
+/// while `diff_scope` files are prioritized at the top of planner context and injected
+/// as a `PR-Diff Focus Scope` block.
+pub async fn run_review_with_diff(
+    store: &Store,
+    cfg: RunConfig,
+    diff_scope: Vec<String>,
+) -> Result<RunSummary, String> {
     update_live(&cfg.live, |s| s.status = "indexing repository".to_owned());
     let indexed = index_repo(store, &cfg.repo_root)?;
+    let normalized_diff_scope = normalize_diff_scope(&diff_scope);
+    let repo_rules: Option<Arc<String>> = load_repo_rules(&cfg.repo_root).map(Arc::new);
     let (run_id, goal_node_id) = init_run_graph(
         store,
         indexed.target_id,
@@ -172,7 +190,7 @@ pub async fn run_review(store: &Store, cfg: RunConfig) -> Result<RunSummary, Str
     let mut total_usage = TokenUsage::default();
     let mut budget_tracker = BudgetTracker::new(&cfg.model_id, cfg.budget);
     let mut stop_reason = "completed".to_owned();
-    let files = Arc::new(indexed.files);
+    let files = Arc::new(prioritize_diff_files(indexed.files, &normalized_diff_scope));
     let submodules = Arc::new(indexed.submodules);
     let symbols = Arc::new(SymbolIndex::build_with_submodules(
         &cfg.repo_root,
@@ -239,6 +257,8 @@ pub async fn run_review(store: &Store, cfg: RunConfig) -> Result<RunSummary, Str
             &files,
             &symbols,
             &submodules,
+            &normalized_diff_scope,
+            repo_rules.as_deref().map(String::as_str),
             &nonce,
             &cfg.live,
             run_id,
@@ -318,18 +338,20 @@ pub async fn run_review(store: &Store, cfg: RunConfig) -> Result<RunSummary, Str
             let w_model = cfg.model.clone();
             let w_files = files.clone();
             let w_symbols = symbols.clone();
+            let w_rules = repo_rules.clone();
             let w_nonce = nonce.clone();
             let w_live = cfg.live.clone();
             let w_name = format!("worker-r{round}-{}", idx + 1);
             let target_id = indexed.target_id;
             handles.push(tokio::spawn(async move {
                 let _permit = permit_sem.acquire_owned().await;
-                run_worker(
+                run_worker_with_rules(
                     &w_store,
                     &w_repo,
                     w_model,
                     &w_files,
                     w_symbols,
+                    w_rules.as_deref().map(String::as_str),
                     &w_nonce,
                     &w_live,
                     run_id,
@@ -628,4 +650,216 @@ pub async fn verify_existing_run_live(
         &mut tracker,
     )
     .await
+}
+
+fn normalize_diff_scope(diff_scope: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for raw in diff_scope {
+        let cleaned = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_owned();
+        if !cleaned.is_empty() {
+            set.insert(cleaned);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn prioritize_diff_files(files: Vec<String>, diff_scope: &[String]) -> Vec<String> {
+    if diff_scope.is_empty() {
+        return files;
+    }
+    let scope_set: HashSet<&str> = diff_scope.iter().map(String::as_str).collect();
+    let mut prioritized = Vec::with_capacity(files.len());
+    let mut rest = Vec::with_capacity(files.len());
+    for f in files {
+        if scope_set.contains(f.as_str()) {
+            prioritized.push(f);
+        } else {
+            rest.push(f);
+        }
+    }
+    prioritized.extend(rest);
+    prioritized
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+    use strands::ContentBlock;
+    use strands::testing::MockTurn;
+    use strands::types::ToolUseBlock;
+
+    use super::*;
+    use crate::runtime::fake_model;
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sekiwake-inv-{prefix}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn prioritize_diff_files_places_changed_files_first_without_dropping_repo() {
+        let all = vec![
+            "a.rs".to_owned(),
+            "b.rs".to_owned(),
+            "c.rs".to_owned(),
+            "d.rs".to_owned(),
+        ];
+        let scope = normalize_diff_scope(&["./c.rs".to_owned(), "a.rs".to_owned(), "a.rs".into()]);
+        assert_eq!(scope, vec!["a.rs".to_owned(), "c.rs".to_owned()]);
+        let ordered = prioritize_diff_files(all, &scope);
+        assert_eq!(
+            ordered,
+            vec![
+                "a.rs".to_owned(),
+                "c.rs".to_owned(),
+                "b.rs".to_owned(),
+                "d.rs".to_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_review_with_diff_loads_rules_prioritizes_diff_and_exposes_load_playbook() {
+        let root = temp_dir("diff-playbook");
+        let repo = root.join("repo");
+        let data = root.join("data");
+        fs::create_dir_all(repo.join(".sekiwake")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join(".sekiwake/rules.md"),
+            "Always verify tenant_id authorization on invoice routes.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/auth.js"),
+            "function requireTenant(req) { return req.user && req.user.tenantId; }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/invoice.js"),
+            "function getInvoice(req, db) { return db.query('SELECT * FROM inv WHERE id=' + req.params.id); }\n",
+        )
+        .unwrap();
+
+        let model = fake_model([
+            // Planner round 1: list_files (changed file appears first) + dispatch intent.
+            MockTurn::content([
+                ContentBlock::from(ToolUseBlock::new("list_files", "p0", json!({}))),
+                ContentBlock::from(ToolUseBlock::new(
+                    "add_intent",
+                    "p1",
+                    json!({
+                        "summary": "Audit changed invoice route",
+                        "scope_paths": "src/invoice.js",
+                        "rationale": "Changed in PR diff"
+                    }),
+                )),
+            ]),
+            MockTurn::content(["Dispatched diff intent."]),
+            // Worker: load_playbook (valid + invalid) + find_definition across unchanged file + record_finding.
+            MockTurn::content([
+                ContentBlock::from(ToolUseBlock::new(
+                    "load_playbook",
+                    "w1",
+                    json!({"name": "api-authz"}),
+                )),
+                ContentBlock::from(ToolUseBlock::new(
+                    "load_playbook",
+                    "w2",
+                    json!({"name": "does-not-exist"}),
+                )),
+                ContentBlock::from(ToolUseBlock::new(
+                    "find_definition",
+                    "w3",
+                    json!({"symbol": "requireTenant"}),
+                )),
+            ]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "w4",
+                json!({
+                    "vuln_class": "sql_injection",
+                    "name": "SQLi in invoice lookup",
+                    "severity": "high",
+                    "file_path": "src/invoice.js",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "counterevidence": "Checked src/auth.js requireTenant and src/invoice.js; no parameterization or tenant check is invoked.",
+                    "summary": "req.params.id concatenated directly into SQL query",
+                    "report_md": "req.params.id flows unvalidated into db.query without binding or tenant check."
+                }),
+            ))]),
+            MockTurn::content(["Done."]),
+        ]);
+
+        let store = Store::open(&data).unwrap();
+        let summary = run_review_with_diff(
+            &store,
+            RunConfig {
+                repo_root: repo,
+                goal: "PR diff review".to_owned(),
+                model_id: "claude-haiku-5-5".to_owned(),
+                provider_name: "anthropic".to_owned(),
+                model,
+                planner_model: None,
+                threat_model: ThreatModelMode::None,
+                enable_sweep: false,
+                enable_variant_analysis: false,
+                max_parallel_workers: 1,
+                limit_turns: 16,
+                budget: RunBudget::default(),
+                live_url: None,
+                twin: None,
+                live: None,
+            },
+            vec!["src/invoice.js".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.indexed_files, 2);
+        assert_eq!(summary.findings.len(), 1);
+        assert_eq!(summary.findings[0].file_path, "src/invoice.js");
+
+        // Verify load_playbook succeeded once and errored once on invalid name.
+        let (pb_ok, pb_err): (i64, i64) = store
+            .with_conn(|conn| {
+                let ok: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'tool_result' AND tool = 'load_playbook' AND is_error = 0",
+                        [summary.run_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let err: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'tool_result' AND tool = 'load_playbook' AND is_error = 1",
+                        [summary.run_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                Ok((ok, err))
+            })
+            .unwrap();
+        assert_eq!((pb_ok, pb_err), (1, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

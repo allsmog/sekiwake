@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Sekiwake.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. If you found a security vulnerability in Sekiwake itself, please report it privately via [GitHub Private Security Advisories](https://github.com/allsmog/sekiwake/security/advisories/new) instead of opening a public issue.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+      placeholder: Running sekiwake with --sarif exited with an error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the sanitized command and flags used. Remove any private URLs, hostnames, or secrets.
+      placeholder: |
+        1. Run `sekiwake ./sample-repo --plain`
+        2. Observe the error output
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Sekiwake version
+      description: Output of `sekiwake --version` (or commit SHA if built from source).
+      placeholder: sekiwake 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: os_arch
+    attributes:
+      label: Operating system and architecture
+      description: Output of `uname -srm` or your OS version and CPU architecture.
+      placeholder: macOS 15.3 (arm64) / Ubuntu 24.04 (x86_64)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      description: How was Sekiwake installed?
+      options:
+        - Prebuilt GitHub Release archive
+        - Source build (cargo install --locked --path .)
+        - GitHub Action (allsmog/sekiwake)
+        - Container / Digital Twin environment
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Sanitized output or logs
+      description: Paste relevant terminal output after removing any secrets, tokens, or private repository details.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_confirmation
+    attributes:
+      label: Privacy and safety confirmation
+      description: Confirm before submitting this public issue.
+      options:
+        - label: I have removed all API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY), auth headers, cookies, and private target secrets from this report.
+          required: true
+        - label: This is a bug report and not a security vulnerability disclosure for Sekiwake itself.
+          required: true
