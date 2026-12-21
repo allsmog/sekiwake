@@ -1,0 +1,768 @@
+use std::collections::HashSet;
+
+use rusqlite::params;
+
+use crate::investigation::TokenUsage;
+use crate::platform::Store;
+use crate::surface::{SymbolIndex, dir_coverage_summary_ranked, hub_files_summary_ranked};
+
+/// Normalizes an intent direction summary by lowercasing, collapsing digits,
+/// and stripping punctuation so semantically identical rewordings match.
+fn normalize_direction(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphabetic() {
+            out.push(low);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn direction_words(norm: &str) -> HashSet<&str> {
+    norm.split_whitespace().filter(|w| w.len() >= 3).collect()
+}
+
+fn parse_scope_paths(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(|p| {
+            p.trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn scopes_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|pa| {
+        b.iter().any(|pb| {
+            pa == pb
+                || (pa.len() < pb.len() && pb.starts_with(pa) && pb.as_bytes()[pa.len()] == b'/')
+                || (pb.len() < pa.len() && pa.starts_with(pb) && pa.as_bytes()[pb.len()] == b'/')
+        })
+    })
+}
+
+/// Semantic duplicate-intent check:
+/// returns the existing in-flight intent ID if the candidate duplicates an
+/// `open`, `running`, or `paused` intent on overlapping scope (or identically
+/// worded scopeless direction). Distinct scopes never false-reject.
+pub fn find_semantic_duplicate_intent(
+    summary: &str,
+    scope_paths: &str,
+    in_flight: &[(i64, String, String)],
+) -> Option<i64> {
+    let cand_norm = normalize_direction(summary);
+    if cand_norm.is_empty() {
+        return None;
+    }
+    let cand_words = direction_words(&cand_norm);
+    let cand_scopes = parse_scope_paths(scope_paths);
+
+    for (id, ex_summary, ex_scope) in in_flight {
+        let ex_norm = normalize_direction(ex_summary);
+        if ex_norm.is_empty() {
+            continue;
+        }
+        let ex_scopes = parse_scope_paths(ex_scope);
+        let both_scopeless = cand_scopes.is_empty() && ex_scopes.is_empty();
+        let has_scope_overlap = !cand_scopes.is_empty()
+            && !ex_scopes.is_empty()
+            && scopes_overlap(&cand_scopes, &ex_scopes);
+
+        if both_scopeless {
+            if cand_norm == ex_norm {
+                return Some(*id);
+            }
+            continue;
+        }
+        if !has_scope_overlap {
+            continue;
+        }
+        if cand_norm == ex_norm {
+            return Some(*id);
+        }
+        let ex_words = direction_words(&ex_norm);
+        if !cand_words.is_empty() && !ex_words.is_empty() {
+            let inter = cand_words.intersection(&ex_words).count();
+            let union = cand_words.union(&ex_words).count();
+            let min_len = cand_words.len().min(ex_words.len());
+            let jaccard = inter as f64 / union.max(1) as f64;
+            let overlap = inter as f64 / min_len.max(1) as f64;
+            if jaccard >= 0.60 || (inter >= 3 && overlap >= 0.75) {
+                return Some(*id);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn init_run_graph(
+    store: &Store,
+    target_id: i64,
+    repo_asset_id: i64,
+    goal: &str,
+    model_id: &str,
+    provider: &str,
+    limit_turns: u64,
+) -> Result<(i64, i64), String> {
+    store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO runs(target_id, goal, model, provider, limit_turns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![target_id, goal, model_id, provider, limit_turns as i64],
+        )
+        .map_err(|e| format!("insert run failed: {e}"))?;
+        let run_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'begin', 'open', 'core')",
+            params![run_id],
+        )
+        .map_err(|e| format!("insert begin node failed: {e}"))?;
+        let begin_id = conn.last_insert_rowid();
+
+        let goal_payload = serde_json::json!({ "goal": goal }).to_string();
+        conn.execute(
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+             VALUES (?1, 'goal', 'open', 'planner', ?2)",
+            params![run_id, goal_payload],
+        )
+        .map_err(|e| format!("insert goal node failed: {e}"))?;
+        let goal_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO exploration_edges(run_id, src_id, dst_id, rel) VALUES (?1, ?2, ?3, 'spawns')",
+            params![run_id, begin_id, goal_id],
+        )
+        .map_err(|e| format!("insert begin->goal edge failed: {e}"))?;
+
+        conn.execute(
+            "INSERT OR IGNORE INTO exploration_anchors(node_id, asset_id) VALUES (?1, ?2)",
+            params![goal_id, repo_asset_id],
+        )
+        .map_err(|e| format!("insert goal anchor failed: {e}"))?;
+
+        Ok((run_id, goal_id))
+    })
+}
+
+pub(crate) fn finish_run(
+    store: &Store,
+    run_id: i64,
+    goal_node_id: i64,
+    status: &str,
+    stop_reason: &str,
+    usage: TokenUsage,
+) -> Result<(), String> {
+    store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE runs
+             SET status = ?1, stop_reason = ?2,
+                 input_tokens = ?3, output_tokens = ?4,
+                 cache_read_tokens = ?5, cache_write_tokens = ?6,
+                 finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?7",
+            params![
+                status,
+                stop_reason,
+                usage.input_tokens as i64,
+                usage.output_tokens as i64,
+                usage.cache_read_tokens as i64,
+                usage.cache_write_tokens as i64,
+                run_id
+            ],
+        )
+        .map_err(|e| format!("update run failed: {e}"))?;
+        if status == "completed" {
+            conn.execute(
+                "UPDATE exploration_nodes SET state = 'met', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?1",
+                params![goal_node_id],
+            )
+            .map_err(|e| format!("update goal node failed: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn insert_intent(
+    store: &Store,
+    run_id: i64,
+    src_id: i64,
+    rel: &str,
+    norm_key: &str,
+    payload: &str,
+) -> Result<i64, String> {
+    insert_intent_inner(store, run_id, src_id, rel, norm_key, payload, false)
+}
+
+/// Used exclusively by the LLM Planner's `add_intent` tool: enforces semantic
+/// in-flight duplicate rejection so parallel workers do not double-audit the same
+/// scope, without interfering with deterministic verifier batches (`verify:*`).
+pub(crate) fn insert_planner_intent(
+    store: &Store,
+    run_id: i64,
+    src_id: i64,
+    rel: &str,
+    norm_key: &str,
+    payload: &str,
+) -> Result<i64, String> {
+    insert_intent_inner(store, run_id, src_id, rel, norm_key, payload, true)
+}
+
+fn insert_intent_inner(
+    store: &Store,
+    run_id: i64,
+    src_id: i64,
+    rel: &str,
+    norm_key: &str,
+    payload: &str,
+    check_semantic_dup: bool,
+) -> Result<i64, String> {
+    store.with_conn(|conn| {
+        let dup: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM exploration_nodes
+                 WHERE run_id = ?1 AND kind = 'intent'
+                   AND json_extract(payload, '$.norm_key') = ?2",
+                params![run_id, norm_key],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check duplicate intent failed: {e}"))?;
+        if dup > 0 {
+            return Err(
+                "duplicate intent rejected: choose a different scope or direction".to_owned(),
+            );
+        }
+        if check_semantic_dup && let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+            let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("");
+            let scope = v.get("scope_paths").and_then(|s| s.as_str()).unwrap_or("");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, COALESCE(json_extract(payload, '$.summary'), ''),
+                            COALESCE(json_extract(payload, '$.scope_paths'), '')
+                     FROM exploration_nodes
+                     WHERE run_id = ?1 AND kind = 'intent'
+                       AND state IN ('open','running','paused')
+                       AND COALESCE(json_extract(payload, '$.norm_key'), '') NOT LIKE 'verify:%'",
+                )
+                .map_err(|e| format!("query in-flight intents failed: {e}"))?;
+            let in_flight: Vec<(i64, String, String)> = stmt
+                .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| format!("map in-flight intents failed: {e}"))?
+                .flatten()
+                .collect();
+            if let Some(existing_id) = find_semantic_duplicate_intent(summary, scope, &in_flight) {
+                return Err(format!(
+                    "duplicate in-flight intent rejected (overlaps open/running intent #{existing_id}); choose a disjoint scope or direction"
+                ));
+            }
+        }
+        conn.execute(
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+             VALUES (?1, 'intent', 'open', 'planner', ?2)",
+            params![run_id, payload],
+        )
+        .map_err(|e| format!("insert intent failed: {e}"))?;
+        let id = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO exploration_edges(run_id, src_id, dst_id, rel)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, src_id, id, rel],
+        );
+        Ok(id)
+    })
+}
+
+pub(crate) fn set_intent_state(
+    store: &Store,
+    node_id: i64,
+    state: &str,
+    owner: &str,
+) -> Result<(), String> {
+    store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE exploration_nodes
+             SET state = ?1, owner = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?3",
+            params![state, owner, node_id],
+        )
+        .map_err(|e| format!("update intent state failed: {e}"))?;
+        Ok(())
+    })
+}
+
+pub(crate) fn insert_fact(
+    store: &Store,
+    run_id: i64,
+    intent_node_id: i64,
+    worker_name: &str,
+    state: &str,
+    payload: &str,
+) -> Result<i64, String> {
+    store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+             VALUES (?1, 'fact', ?2, ?3, ?4)",
+            params![run_id, state, worker_name, payload],
+        )
+        .map_err(|e| format!("insert fact failed: {e}"))?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT OR IGNORE INTO exploration_edges(run_id, src_id, dst_id, rel)
+             VALUES (?1, ?2, ?3, 'yields')",
+            params![run_id, intent_node_id, id],
+        )
+        .map_err(|e| format!("insert fact edge failed: {e}"))?;
+        Ok(id)
+    })
+}
+
+pub(crate) fn insert_digest(
+    store: &Store,
+    run_id: i64,
+    goal_node_id: i64,
+    owner: &str,
+    payload: &str,
+) -> Result<i64, String> {
+    store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+             VALUES (?1, 'digest', 'active', ?2, ?3)",
+            params![run_id, owner, payload],
+        )
+        .map_err(|e| format!("insert digest failed: {e}"))?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT OR IGNORE INTO exploration_edges(run_id, src_id, dst_id, rel)
+             VALUES (?1, ?2, ?3, 'yields')",
+            params![run_id, goal_node_id, id],
+        )
+        .map_err(|e| format!("insert digest edge failed: {e}"))?;
+        Ok(id)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn log_activity(
+    store: &Store,
+    run_id: i64,
+    node_id: i64,
+    worker: &str,
+    kind: &str,
+    tool: &str,
+    tool_use_id: &str,
+    is_error: bool,
+    detail: &str,
+) -> Result<(), String> {
+    log_activity_with_usage(
+        store,
+        run_id,
+        node_id,
+        worker,
+        kind,
+        tool,
+        tool_use_id,
+        is_error,
+        detail,
+        TokenUsage::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn log_activity_with_usage(
+    store: &Store,
+    run_id: i64,
+    node_id: i64,
+    worker: &str,
+    kind: &str,
+    tool: &str,
+    tool_use_id: &str,
+    is_error: bool,
+    detail: &str,
+    usage: TokenUsage,
+) -> Result<(), String> {
+    let summary: String = detail.chars().take(240).collect();
+    store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO activity(
+                 run_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail,
+                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                run_id,
+                node_id,
+                worker,
+                kind,
+                tool,
+                tool_use_id,
+                i32::from(is_error),
+                summary,
+                detail,
+                usage.input_tokens as i64,
+                usage.output_tokens as i64,
+                usage.cache_read_tokens as i64,
+                usage.cache_write_tokens as i64,
+            ],
+        )
+        .map_err(|e| format!("insert activity failed: {e}"))?;
+        Ok(())
+    })
+}
+
+pub(crate) fn build_graph_overview(
+    store: &Store,
+    target_id: i64,
+    run_id: i64,
+    symbols: &SymbolIndex,
+    submodules: &[String],
+) -> Result<String, String> {
+    let dirs = dir_coverage_summary_ranked(store, target_id, run_id, Some(symbols), submodules)?;
+    let hubs = hub_files_summary_ranked(store, target_id, run_id, Some(symbols), submodules)?;
+
+    let (threat_digest, intents, facts, blindspots, continuations, findings) =
+        store.with_conn(|conn| {
+            let threat_opt: Option<(String, String)> = match conn.query_row(
+                "SELECT COALESCE(json_extract(payload, '$.mode'), ''),
+                        COALESCE(json_extract(payload, '$.content'), '')
+                 FROM exploration_nodes
+                 WHERE run_id = ?1 AND kind = 'digest' AND state = 'active'
+                 ORDER BY id DESC LIMIT 1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(format!("query digest failed: {e}")),
+            };
+
+            let mut all_intents = Vec::new();
+            {
+                let mut st = conn
+                    .prepare(
+                        "SELECT id, state, COALESCE(json_extract(payload, '$.summary'), ''),
+                                COALESCE(json_extract(payload, '$.scope_paths'), '')
+                         FROM exploration_nodes
+                         WHERE run_id = ?1 AND kind = 'intent'
+                         ORDER BY id ASC",
+                    )
+                    .map_err(|e| format!("query intents failed: {e}"))?;
+                let rows = st
+                    .query_map(params![run_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|e| format!("map intents failed: {e}"))?;
+                for r in rows.flatten() {
+                    all_intents.push(r);
+                }
+            }
+
+            let mut all_facts = Vec::new();
+            {
+                let mut st = conn
+                    .prepare(
+                        "SELECT id, state, COALESCE(json_extract(payload, '$.summary'), ''),
+                                COALESCE(json_extract(payload, '$.file_path'), ''),
+                                COALESCE(json_extract(payload, '$.untested_dimensions'), '')
+                         FROM exploration_nodes
+                         WHERE run_id = ?1 AND kind = 'fact'
+                         ORDER BY id ASC",
+                    )
+                    .map_err(|e| format!("query facts failed: {e}"))?;
+                let rows = st
+                    .query_map(params![run_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(|e| format!("map facts failed: {e}"))?;
+                for r in rows.flatten() {
+                    all_facts.push(r);
+                }
+            }
+
+            // Cold-node folding: fold older settled intents beyond the 14 most recent.
+            let mut intent_lines = Vec::new();
+            if all_intents.len() > 14 {
+                let folded_count = all_intents.len() - 14;
+                intent_lines.push(format!(
+                    "- [cold digest] {folded_count} older settled intents folded (already completed)"
+                ));
+            }
+            for (id, state, summary, scope) in all_intents.iter().rev().take(14).rev() {
+                intent_lines.push(format!("- intent #{id} [{state}]: {summary} (scope: {scope})"));
+            }
+
+            // Extract open blindspots (scoped negative observations with untested_dimensions)
+            // and older incomplete/lead planning continuations so they are never lost to folding.
+            let mut blindspot_lines = Vec::new();
+            let mut continuation_lines = Vec::new();
+            let mut fact_lines = Vec::new();
+            let recent_fact_start = all_facts.len().saturating_sub(18);
+            if recent_fact_start > 0 {
+                let folded_guards = all_facts[..recent_fact_start]
+                    .iter()
+                    .filter(|(_, s, _, _, _)| s == "guard_verified")
+                    .count();
+                fact_lines.push(format!(
+                    "- [cold digest] {recent_fact_start} older facts folded ({folded_guards} guard_verified)"
+                ));
+                for (id, state, summary, fp, unt) in &all_facts[..recent_fact_start] {
+                    let lower = summary.to_ascii_lowercase();
+                    if lower.contains("incomplete")
+                        || lower.contains("budget")
+                        || lower.contains("unverified")
+                        || lower.contains("lead")
+                    {
+                        continuation_lines.push(format!(
+                            "- continuation fact #{id} [{state}] ({fp}): {}",
+                            summary.chars().take(160).collect::<String>()
+                        ));
+                    }
+                    if !unt.trim().is_empty() && blindspot_lines.len() < 10 {
+                        blindspot_lines.push(format!(
+                            "- fact #{id} ({fp}): untested=[{}]",
+                            unt.trim()
+                        ));
+                    }
+                }
+            }
+            for (id, state, summary, fp, unt) in &all_facts[recent_fact_start..] {
+                fact_lines.push(format!("- fact #{id} [{state}]: {summary} ({fp})"));
+                if !unt.trim().is_empty() && blindspot_lines.len() < 10 {
+                    blindspot_lines.push(format!("- fact #{id} ({fp}): untested=[{}]", unt.trim()));
+                }
+            }
+
+            let mut finding_lines = Vec::new();
+            {
+                let mut st = conn
+                    .prepare(
+                        "SELECT id, severity, vuln_class, name
+                         FROM findings WHERE run_id = ?1 ORDER BY id ASC LIMIT 50",
+                    )
+                    .map_err(|e| format!("query findings failed: {e}"))?;
+                let rows = st
+                    .query_map(params![run_id], |r| {
+                        Ok(format!(
+                            "- finding #{} [{} {}]: {}",
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?
+                        ))
+                    })
+                    .map_err(|e| format!("map findings failed: {e}"))?;
+                for r in rows.flatten() {
+                    finding_lines.push(r);
+                }
+            }
+            Ok((
+                threat_opt,
+                intent_lines,
+                fact_lines,
+                blindspot_lines,
+                continuation_lines,
+                finding_lines,
+            ))
+        })?;
+
+    let join_or = |items: &[String], empty: &str| {
+        if items.is_empty() {
+            empty.to_owned()
+        } else {
+            items.join("\n")
+        }
+    };
+    let mut sections = Vec::new();
+    if let Some((mode, content)) = threat_digest
+        && !content.is_empty()
+    {
+        sections.push(format!("## Active threat model ({mode})\n{content}"));
+    }
+    sections.push(format!("## Top-level directory coverage\n{dirs}"));
+    if !hubs.is_empty() {
+        sections.push(format!(
+            "## Largest hub files (with read line coverage)\n{hubs}"
+        ));
+    }
+    if !blindspots.is_empty() {
+        sections.push(format!(
+            "## Open observation blindspots (partially checked files)\n{}",
+            blindspots.join("\n")
+        ));
+    }
+    if !continuations.is_empty() {
+        sections.push(format!(
+            "## Planning continuations (older incomplete leads)\n{}",
+            continuations
+                .into_iter()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    sections.push(format!(
+        "## Prior intents\n{}",
+        join_or(&intents, "(none yet)")
+    ));
+    sections.push(format!(
+        "## Recorded facts & verified guards\n{}",
+        join_or(&facts, "(none yet)")
+    ));
+    sections.push(format!(
+        "## Findings recorded so far\n{}",
+        join_or(&findings, "(none yet)")
+    ));
+    Ok(sections.join("\n\n"))
+}
+
+/// Builds a bounded, intent-scoped subgraph projection showing only prior
+/// facts and findings matching `scope_paths`.
+pub(crate) fn build_worker_projection(
+    store: &Store,
+    run_id: i64,
+    scope_paths: &str,
+) -> Result<String, String> {
+    let tokens: Vec<String> = scope_paths
+        .split([',', ';', '\n'])
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Ok(String::new());
+    }
+    let dir_prefixes: Vec<String> = tokens
+        .iter()
+        .map(|t| match t.split_once('/') {
+            Some((d, _)) => format!("{d}/"),
+            None => t.clone(),
+        })
+        .collect();
+
+    let matches_scope = |fp: &str| -> bool {
+        if fp.is_empty() {
+            return false;
+        }
+        tokens
+            .iter()
+            .any(|t| fp == t || fp.starts_with(t) || t.starts_with(fp))
+            || dir_prefixes.iter().any(|d| fp.starts_with(d))
+    };
+
+    let (facts, findings) = store.with_conn(|conn| {
+        let mut fact_out = Vec::new();
+        {
+            let mut st = conn
+                .prepare(
+                    "SELECT id, state, COALESCE(json_extract(payload, '$.file_path'), ''),
+                            COALESCE(json_extract(payload, '$.summary'), '')
+                     FROM exploration_nodes
+                     WHERE run_id = ?1 AND kind = 'fact'
+                     ORDER BY id DESC LIMIT 60",
+                )
+                .map_err(|e| format!("query projection facts failed: {e}"))?;
+            let rows = st
+                .query_map(params![run_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("map projection facts failed: {e}"))?;
+            for (id, state, fp, summ) in rows.flatten() {
+                if matches_scope(&fp) {
+                    fact_out.push(format!(
+                        "- fact #{id} [{state}] ({fp}): {}",
+                        summ.chars().take(160).collect::<String>()
+                    ));
+                    if fact_out.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut finding_out = Vec::new();
+        {
+            let mut st = conn
+                .prepare(
+                    "SELECT f.id, f.severity, f.vuln_class, f.name,
+                            COALESCE(e.file_path, ''), COALESCE(e.line_start, 0)
+                     FROM findings f
+                     LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
+                     LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                     WHERE f.run_id = ?1
+                     ORDER BY f.id DESC LIMIT 40",
+                )
+                .map_err(|e| format!("query projection findings failed: {e}"))?;
+            let rows = st
+                .query_map(params![run_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(|e| format!("map projection findings failed: {e}"))?;
+            for (id, sev, vc, name, fp, ls) in rows.flatten() {
+                if matches_scope(&fp) {
+                    finding_out.push(format!(
+                        "- already recorded #{id} [{sev} {vc}] {fp}:{ls} - {name}"
+                    ));
+                    if finding_out.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((fact_out, finding_out))
+    })?;
+
+    if facts.is_empty() && findings.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts = vec![
+        "## Scoped prior context (do not duplicate recorded findings or re-test verified guards)"
+            .to_owned(),
+    ];
+    if !findings.is_empty() {
+        parts.push(format!(
+            "Already recorded in scope:\n{}",
+            findings.join("\n")
+        ));
+    }
+    if !facts.is_empty() {
+        parts.push(format!("Prior facts in scope:\n{}", facts.join("\n")));
+    }
+    Ok(parts.join("\n"))
+}

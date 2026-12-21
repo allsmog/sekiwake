@@ -1,0 +1,105 @@
+mod evidence;
+mod proof;
+mod quality;
+mod repo;
+mod report;
+mod sarif;
+
+use std::path::Path;
+
+use serde::Serialize;
+
+pub use proof::{
+    DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofOracle, ProofRunResult, ProofSpec, SessionStep,
+    commit_http_proof, execute_and_judge_proof, extract_session_credentials, populate_jwt_session,
+    replay_saved_proof,
+};
+pub use quality::{FindingQuality, evaluate_finding_quality};
+pub use repo::{
+    VerificationInput, apply_verification, list_findings, list_findings_detailed, record_finding,
+    record_verification, update_finding_status,
+};
+pub use report::{format_quality_badge, to_judge_findings, to_judge_findings_with_store};
+pub use sarif::to_sarif_json;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerificationRecord {
+    pub id: i64,
+    pub mode: String,
+    pub verdict: String,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetailedFinding {
+    pub id: i64,
+    pub run_id: i64,
+    pub vuln_class: String,
+    pub name: String,
+    pub severity: String,
+    pub status: String,
+    pub verification_status: String,
+    pub proof_level: String,
+    pub worker: String,
+    pub summary: String,
+    pub counterevidence: String,
+    pub file_path: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub blob_sha256: String,
+    pub code_slice: String,
+    pub report_md: String,
+    pub created_at: String,
+    pub quality: FindingQuality,
+    pub verifications: Vec<VerificationRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FindingRecord {
+    pub id: i64,
+    pub vuln_class: String,
+    pub name: String,
+    pub severity: String,
+    pub summary: String,
+    pub counterevidence: String,
+    pub proof_level: String,
+    pub file_path: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub report_md: String,
+}
+
+/// Structured 5-field JSON shape for external benchmark judges.
+#[derive(Debug, Clone, Serialize)]
+pub struct JudgeFinding {
+    pub id: i64,
+    pub name: String,
+    pub severity: String,
+    pub summary: String,
+    pub report: String,
+}
+
+pub struct NewFinding<'a> {
+    pub run_id: i64,
+    pub target_id: i64,
+    pub parent_node_id: i64,
+    pub worker: &'a str,
+    pub repo_root: &'a Path,
+    pub vuln_class: &'a str,
+    pub name: &'a str,
+    pub severity: &'a str,
+    pub summary: &'a str,
+    pub counterevidence: &'a str,
+    pub file_path: &'a str,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub report_md: &'a str,
+    pub force_register: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SavedFinding {
+    pub id: i64,
+    pub duplicate: bool,
+}

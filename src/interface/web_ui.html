@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sekiwake Workbench</title>
+<style>
+:root {
+  --bg: #0b0e14; --panel: #121722; --panel-2: #171e2d; --border: #253047;
+  --text: #e6edf7; --muted: #8b9bb4; --accent: #5ea1ff;
+  --crit: #ff5c7a; --high: #ff944d; --med: #f2c94c; --low: #6ec6ff; --ok: #3ddc97;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.45; }
+button, select, input, textarea { font: inherit; color: inherit; }
+header.mission {
+  position: sticky; top: 0; z-index: 20; background: rgba(11,14,20,0.95); backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.02em; }
+.brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+select, input[type="text"] {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; color: var(--text);
+}
+.btn {
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px;
+  cursor: pointer; transition: 0.12s; font-size: 13px;
+}
+.btn:hover { border-color: var(--accent); color: #fff; }
+.btn.primary { background: #1e3a6e; border-color: var(--accent); color: #fff; }
+.btn.ok { background: #123b2c; border-color: var(--ok); color: #b7ffe0; }
+.btn.danger { background: #3f1722; border-color: var(--crit); color: #ffc2ce; }
+.btn.small { padding: 3px 8px; font-size: 12px; }
+.metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px;
+  padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0e131d;
+}
+.metric { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.metric .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.metric .v { font-size: 19px; font-weight: 700; margin-top: 2px; }
+.metric .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid transparent; }
+.b-critical { background: rgba(255,92,122,0.16); color: var(--crit); border-color: rgba(255,92,122,0.4); }
+.b-high { background: rgba(255,148,77,0.16); color: var(--high); border-color: rgba(255,148,77,0.4); }
+.b-medium { background: rgba(242,201,76,0.15); color: var(--med); border-color: rgba(242,201,76,0.4); }
+.b-low, .b-info { background: rgba(110,198,255,0.14); color: var(--low); border-color: rgba(110,198,255,0.35); }
+.b-pass, .b-confirmed, .b-verified, .b-guard_verified, .b-fixed { background: rgba(61,220,151,0.15); color: var(--ok); border-color: rgba(61,220,151,0.4); }
+.b-fail { background: rgba(255,92,122,0.18); color: var(--crit); border-color: rgba(255,92,122,0.5); }
+.b-muted, .b-false_positive, .b-open, .b-unverified, .b-source_trace { background: rgba(139,155,180,0.12); color: var(--muted); border-color: var(--border); }
+.tabs { display: flex; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: #0e131d; }
+.tab { padding: 8px 14px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; color: var(--muted); }
+.tab.active { background: var(--bg); border-color: var(--border); color: #fff; font-weight: 600; margin-bottom: -1px; }
+main { padding: 18px 20px 80px; max-width: 1400px; margin: 0 auto; }
+.lane-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.lane-pill { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12px; color: var(--muted); }
+.lane-pill strong { color: var(--text); }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; overflow: hidden; }
+.card-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; background: var(--panel-2); }
+.card-body { padding: 14px 16px; display: grid; gap: 12px; }
+.loc { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+pre.code {
+  margin: 0; padding: 12px; background: #090c12; border: 1px solid var(--border); border-radius: 6px;
+  font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+}
+.guard-box { background: rgba(94,161,255,0.08); border-left: 3px solid var(--accent); padding: 8px 12px; border-radius: 0 6px 6px 0; font-size: 13px; }
+.triage-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+.list-item { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.list-item:last-child { border-bottom: none; }
+.activity-box { max-height: 460px; overflow-y: auto; position: relative; font-family: var(--mono); font-size: 12px; background: #090c12; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.jump-btn { position: sticky; bottom: 8px; float: right; display: none; }
+.jump-btn.show { display: inline-block; }
+
+/* /btw Side Question Drawer */
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: 440px; max-width: 96vw; z-index: 50;
+  background: var(--panel); border-left: 1px solid var(--border); box-shadow: -8px 0 32px rgba(0,0,0,0.55);
+  display: flex; flex-direction: column; transform: translateX(100%); transition: transform 0.18s ease;
+}
+.drawer.open { transform: translateX(0); }
+.drawer-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: var(--panel-2); }
+.drawer-msgs { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.msg { padding: 9px 12px; border-radius: 8px; font-size: 13px; white-space: pre-wrap; }
+.msg.user { background: #1c2d4a; align-self: flex-end; max-width: 90%; }
+.msg.assistant { background: #171e2d; border: 1px solid var(--border); align-self: flex-start; max-width: 95%; }
+.drawer-foot { padding: 10px 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; position: relative; }
+.drawer-foot textarea { width: 100%; min-height: 64px; resize: vertical; background: #0b0e14; border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.mention-pop { position: absolute; bottom: 100%; left: 14px; right: 14px; background: var(--panel-2); border: 1px solid var(--accent); border-radius: 6px; max-height: 160px; overflow-y: auto; display: none; }
+.mention-pop.open { display: block; }
+.mention-opt { padding: 6px 10px; cursor: pointer; font-family: var(--mono); font-size: 12px; border-bottom: 1px solid var(--border); }
+.mention-opt:hover { background: #22324f; }
+.inline-err { color: var(--crit); font-size: 12px; }
+</style>
+</head>
+<body>
+<header class="mission">
+  <div class="brand"><span class="dot" id="liveDot"></span><span>SEKIWAKE WORKBENCH</span></div>
+  <div class="controls">
+    <select id="runSelect" title="Select run"></select>
+    <label style="font-size:12px;color:var(--muted)">Policy Gate:
+      <select id="gateSelect">
+        <option value="critical">fail on critical</option>
+        <option value="high" selected>fail on high+</option>
+        <option value="medium">fail on medium+</option>
+        <option value="off">advisory only</option>
+      </select>
+    </label>
+    <button class="btn" id="refreshBtn">Refresh</button>
+    <button class="btn" id="sarifBtn" title="Download SARIF 2.1.0 report">Export SARIF</button>
+    <button class="btn primary" id="btwBtn">/btw Side Question (?)</button>
+  </div>
+</header>
+
+<section class="metrics" id="metricsBar"></section>
+
+<nav class="tabs">
+  <div class="tab active" data-tab="findings">Findings Workbench</div>
+  <div class="tab" data-tab="graph">Dual Graph & Guards</div>
+  <div class="tab" data-tab="coverage">Blindspot Coverage Explorer</div>
+  <div class="tab" data-tab="activity">Live Activity Stream</div>
+</nav>
+
+<main>
+  <div class="lane-row" id="laneRow"></div>
+
+  <section id="tab-findings">
+    <div class="filters">
+      <input type="text" id="findingSearch" placeholder="Filter findings (file, class, title)..." style="min-width:260px" />
+      <select id="sevFilter">
+        <option value="all">All severities</option>
+        <option value="critical">Critical</option>
+        <option value="high">High</option>
+        <option value="medium">Medium</option>
+        <option value="low">Low</option>
+      </select>
+      <select id="statusFilter">
+        <option value="all">All statuses</option>
+        <option value="open">Open</option>
+        <option value="confirmed">Confirmed</option>
+        <option value="false_positive">False Positive</option>
+        <option value="fixed">Fixed</option>
+      </select>
+    </div>
+    <div id="findingsList"></div>
+  </section>
+
+  <section id="tab-graph" style="display:none">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><strong>Exploration Intents</strong><span id="intentCount" class="badge b-muted">0</span></div>
+        <div id="intentsList"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong>Verified Guards & Blindspots</strong><span id="factCount" class="badge b-muted">0</span></div>
+        <div id="factsList"></div>
+      </div>
+    </div>
+    <div class="card" id="threatCard" style="display:none">
+      <div class="card-head"><strong>Active Threat Model Digest</strong></div>
+      <div class="card-body"><pre class="code" id="threatBody"></pre></div>
+    </div>
+  </section>
+
+  <section id="tab-coverage" style="display:none">
+    <div class="filters">
+      <input type="text" id="dslInput" placeholder="DSL filter: audited:false dir:routes/ (or any path substring)" style="min-width:360px" />
+      <span style="font-size:12px;color:var(--muted)" id="covSummary"></span>
+    </div>
+    <div class="card" id="modulesList"></div>
+  </section>
+
+  <section id="tab-activity" style="display:none">
+    <div class="activity-box" id="activityBox">
+      <div id="activityRows"></div>
+      <button class="btn primary small jump-btn" id="jumpLatestBtn">Jump to latest ↓</button>
+    </div>
+  </section>
+</main>
+
+<aside class="drawer" id="btwDrawer" aria-label="/btw Side Questions">
+  <div class="drawer-head">
+    <div><strong>/btw Side Questions</strong><div style="font-size:11px;color:var(--muted)">Immutable snapshot · never interrupts workers</div></div>
+    <div style="display:flex;gap:6px">
+      <button class="btn small" id="btwClear">Clear</button>
+      <button class="btn small" id="btwClose">Close</button>
+    </div>
+  </div>
+  <div class="drawer-msgs" id="btwMsgs"></div>
+  <div class="drawer-foot">
+    <div class="mention-pop" id="mentionPop"></div>
+    <div class="inline-err" id="btwErr"></div>
+    <textarea id="btwInput" placeholder="Ask about this run, or type @ to mention a finding (#id) or file..."></textarea>
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <span style="font-size:11px;color:var(--muted)">Read-only · Ctrl/Cmd+Enter to send</span>
+      <button class="btn primary small" id="btwSend">Ask /btw</button>
+    </div>
+  </div>
+</aside>
+
+<script>
+const state = {
+  runs: [],
+  runId: null,
+  overview: null,
+  graph: null,
+  rawMode: new Set(),
+  btwHistory: [],
+  pinnedBottom: true,
+};
+
+const sevRank = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  const data = await res.json().catch(() => ({ error: 'Invalid response' }));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+async function loadRuns(keepSelection = true) {
+  const data = await api('/api/runs');
+  state.runs = data.runs || [];
+  const sel = document.getElementById('runSelect');
+  sel.innerHTML = '';
+  if (!state.runs.length) {
+    sel.innerHTML = '<option value="">(no runs in database)</option>';
+    document.getElementById('findingsList').innerHTML = '<div class="card"><div class="card-body">No runs found yet. Run <code>sekiwake &lt;repo&gt;</code> first.</div></div>';
+    return;
+  }
+  for (const r of state.runs) {
+    const opt = document.createElement('option');
+    opt.value = r.id;
+    opt.textContent = `Run #${r.id} · ${r.target_name} (${r.findings_total} bugs · $${r.est_cost_usd.toFixed(2)} · ${r.status})`;
+    sel.appendChild(opt);
+  }
+  if (!keepSelection || !state.runId || !state.runs.some(r => r.id === state.runId)) {
+    state.runId = state.runs[0].id;
+  }
+  sel.value = state.runId;
+  await loadRunData();
+}
+
+async function loadRunData() {
+  if (!state.runId) return;
+  const [ov, gr] = await Promise.all([
+    api(`/api/runs/${state.runId}/overview`),
+    api(`/api/runs/${state.runId}/graph`),
+  ]);
+  state.overview = ov;
+  state.graph = gr;
+  renderAll();
+}
+
+function computeGate() {
+  const thresh = document.getElementById('gateSelect').value;
+  if (thresh === 'off') return { label: 'ADVISORY', cls: 'b-muted', blockers: 0 };
+  const minR = sevRank[thresh] ?? 3;
+  const blockers = (state.overview?.findings || []).filter(
+    f => (f.status === 'open' || f.status === 'confirmed') && (sevRank[f.severity] ?? 0) >= minR
+  ).length;
+  return blockers > 0
+    ? { label: `FAIL (${blockers})`, cls: 'b-fail', blockers }
+    : { label: 'PASS', cls: 'b-pass', blockers: 0 };
+}
+
+function renderAll() {
+  const r = state.overview.run;
+  const cov = state.overview.coverage;
+  const fnds = state.overview.findings || [];
+  const gate = computeGate();
+  const activeCount = fnds.filter(f => f.status === 'open' || f.status === 'confirmed').length;
+  const fpCount = fnds.filter(f => f.status === 'false_positive').length;
+  const cacheTxt = r.cache_read_tokens === null ? 'unknown (legacy)' : `${r.cache_read_ratio.toFixed(1)}% hit`;
+
+  document.getElementById('liveDot').style.background = r.status === 'running' ? '#f2c94c' : '#3ddc97';
+  document.getElementById('metricsBar').innerHTML = `
+    <div class="metric"><div class="k">Scan Status</div><div class="v"><span class="badge ${r.status==='failed'?'b-fail':'b-pass'}">${esc(r.status)}</span></div><div class="sub">${esc(r.stop_reason || r.model)}</div></div>
+    <div class="metric"><div class="k">Policy Gate (Decoupled)</div><div class="v"><span class="badge ${gate.cls}">${esc(gate.label)}</span></div><div class="sub">Recomputes live on triage</div></div>
+    <div class="metric"><div class="k">Findings</div><div class="v">${activeCount} active <span style="font-size:13px;color:var(--muted)">/ ${fnds.length} total</span></div><div class="sub">${fpCount} dismissed as FP</div></div>
+    <div class="metric"><div class="k">Module Coverage</div><div class="v">${cov.modules_audited} / ${cov.modules_total}</div><div class="sub">Surfaces: ${cov.entry_points_audited}/${cov.entry_points_total}</div></div>
+    <div class="metric"><div class="k">Estimated Spend</div><div class="v">$${r.est_cost_usd.toFixed(2)}</div><div class="sub">${(r.input_tokens/1000).toFixed(1)}k in · ${(r.output_tokens/1000).toFixed(1)}k out</div></div>
+    <div class="metric"><div class="k">Prompt Cache Read</div><div class="v">${esc(cacheTxt)}</div><div class="sub">${r.cache_read_tokens === null ? 'pre-migration run' : `${((r.cache_read_tokens||0)/1000).toFixed(0)}k cached`}</div></div>
+  `;
+
+  document.getElementById('laneRow').innerHTML = (state.overview.lanes || []).map(l => `
+    <div class="lane-pill"><strong>${esc(l.lane)}</strong> · ${l.tool_calls} calls · ${l.errors} err · $${l.est_cost_usd.toFixed(3)}</div>
+  `).join('');
+
+  renderFindings();
+  renderGraph();
+  renderCoverage();
+  renderActivity();
+}
+
+function renderFindings() {
+  const q = document.getElementById('findingSearch').value.trim().toLowerCase();
+  const sev = document.getElementById('sevFilter').value;
+  const st = document.getElementById('statusFilter').value;
+  const list = (state.overview?.findings || []).filter(f => {
+    if (sev !== 'all' && f.severity !== sev) return false;
+    if (st !== 'all' && f.status !== st) return false;
+    if (q && !`${f.name} ${f.file_path} ${f.vuln_class} ${f.summary}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const el = document.getElementById('findingsList');
+  if (!list.length) {
+    el.innerHTML = '<div class="card"><div class="card-body" style="color:var(--muted)">No findings match the current filter.</div></div>';
+    return;
+  }
+  el.innerHTML = list.map(f => {
+    const isRaw = state.rawMode.has(f.id);
+    const verHtml = (f.verifications || []).slice(0, 2).map(v =>
+      `<div style="font-size:12px;color:var(--muted)">Retest (${esc(v.mode)}): <span class="badge ${v.verdict==='reproduced'?'b-fail':v.verdict==='disproved'?'b-pass':'b-muted'}">${esc(v.verdict)}</span> ${esc(v.notes)}</div>`
+    ).join('');
+    return `
+    <article class="card">
+      <div class="card-head">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <span class="badge b-${esc(f.severity)}">${esc(f.severity.toUpperCase())}</span>
+          <strong>#${f.id} ${esc(f.name)}</strong>
+          <span class="badge b-muted">${esc(f.vuln_class)}</span>
+          <span class="badge b-${esc(f.status)}">${esc(f.status)}</span>
+          <span class="badge b-${esc(f.proof_level)}">${esc(f.proof_level)}</span>
+          ${f.quality ? `<span class="badge ${f.quality.verification_state==='verified'?'b-pass':f.quality.verification_state==='stale'||f.quality.verification_state==='missing_evidence'?'b-fail':'b-muted'}">${esc(f.quality.verification_state)}</span>` : ''}
+          ${f.worker ? `<span class="badge b-muted">by ${esc(f.worker)}</span>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <span class="loc">${esc(f.file_path)}:${f.line_start}-${f.line_end}</span>
+          <button class="btn small" onclick="toggleRaw(${f.id})">${isRaw ? 'Formatted' : 'Raw JSON'}</button>
+          <button class="btn small" onclick="askAboutFinding(${f.id})">/btw</button>
+        </div>
+      </div>
+      <div class="card-body">
+        ${isRaw ? `<pre class="code">${esc(JSON.stringify(f, null, 2))}</pre>` : `
+          ${f.quality && f.quality.stale_on_disk ? `<div style="background:#3a1d24;border:1px solid #6b2634;color:#ff9aa9;padding:6px 10px;border-radius:6px;font-size:12px"><strong>Evidence stale on disk:</strong> ${esc(f.quality.staleness_reason)}</div>` : ''}
+          <div>${esc(f.summary)}</div>
+          <div class="guard-box"><strong>Counterevidence / Guard Check:</strong> ${esc(f.counterevidence || '(none)')}</div>
+          ${f.code_slice ? `<pre class="code">${esc(f.code_slice)}</pre>` : ''}
+          ${f.blob_sha256 ? `<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">Immutable evidence blob SHA-256: ${esc(f.blob_sha256)}</div>` : ''}
+          ${verHtml}
+        `}
+        <div class="triage-bar">
+          <span style="font-size:12px;color:var(--muted)">Triage:</span>
+          <button class="btn small ${f.status==='confirmed'?'ok':''}" onclick="triage(${f.id},'confirmed')">Confirm</button>
+          <button class="btn small ${f.status==='false_positive'?'danger':''}" onclick="triage(${f.id},'false_positive')">False Positive</button>
+          <button class="btn small ${f.status==='fixed'?'ok':''}" onclick="triage(${f.id},'fixed')">Fixed</button>
+          <button class="btn small" onclick="triage(${f.id},'open')">Reopen</button>
+          <span style="flex:1"></span>
+          <button class="btn small primary" onclick="retest(${f.id}, this)">Retest on Disk</button>
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+function renderGraph() {
+  const intents = state.graph?.intents || [];
+  const facts = state.graph?.facts || [];
+  document.getElementById('intentCount').textContent = intents.length;
+  document.getElementById('factCount').textContent = facts.length;
+  document.getElementById('intentsList').innerHTML = intents.length ? intents.map(i => `
+    <div class="list-item">
+      <div>
+        <div><span class="badge ${i.state==='done'?'b-pass':'b-muted'}">${esc(i.state)}</span> <strong>#${i.id}</strong> ${esc(i.summary)}</div>
+        <div class="loc" style="margin-top:2px">${esc(i.scope_paths)}</div>
+      </div>
+      <span style="font-size:11px;color:var(--muted)">${esc(i.owner)}</span>
+    </div>`).join('') : '<div class="list-item" style="color:var(--muted)">No intents recorded.</div>';
+
+  document.getElementById('factsList').innerHTML = facts.length ? facts.map(ft => `
+    <div class="list-item">
+      <div>
+        <div><span class="badge ${ft.state==='guard_verified'?'b-guard_verified':'b-muted'}">${esc(ft.state)}</span> ${esc(ft.summary)}</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px">
+          <span class="loc">${esc(ft.file_path)}</span>
+          ${ft.untested_dimensions ? ` · <span style="color:var(--med)">blindspots: ${esc(ft.untested_dimensions)}</span>` : ''}
+        </div>
+      </div>
+    </div>`).join('') : '<div class="list-item" style="color:var(--muted)">No facts recorded.</div>';
+
+  const tm = state.overview?.threat_model || '';
+  document.getElementById('threatCard').style.display = tm ? 'block' : 'none';
+  document.getElementById('threatBody').textContent = tm;
+}
+
+function renderCoverage() {
+  const raw = document.getElementById('dslInput').value.trim().toLowerCase();
+  const tokens = raw ? raw.split(/\s+/) : [];
+  const mods = (state.graph?.modules || []).filter(m => {
+    for (const t of tokens) {
+      if (t === 'audited:false' && m.audited) return false;
+      if (t === 'audited:true' && !m.audited) return false;
+      if (t.startsWith('dir:') && !m.file_path.toLowerCase().startsWith(t.slice(4))) return false;
+      if (!t.startsWith('audited:') && !t.startsWith('dir:') && !m.file_path.toLowerCase().includes(t)) return false;
+    }
+    return true;
+  });
+  document.getElementById('covSummary').textContent = `Showing ${mods.length} of ${(state.graph?.modules||[]).length} indexed modules`;
+  document.getElementById('modulesList').innerHTML = mods.slice(0, 200).map(m => `
+    <div class="list-item">
+      <div>
+        <span class="badge ${m.audited?'b-pass':'b-muted'}">${m.audited ? 'audited' : 'unaudited'}</span>
+        <span class="loc" style="margin-left:8px">${esc(m.file_path)}</span>
+        <span style="font-size:12px;color:var(--muted);margin-left:8px">${m.lines} lines</span>
+      </div>
+      ${!m.audited ? `<button class="btn small" onclick="auditFile('${esc(m.file_path)}', this)">Audit this file</button>` : ''}
+    </div>`).join('');
+}
+
+function renderActivity() {
+  const box = document.getElementById('activityBox');
+  const rows = state.graph?.activity || [];
+  document.getElementById('activityRows').innerHTML = rows.map(a => `
+    <div style="padding:3px 0;border-bottom:1px solid #161d2b;color:${a.is_error?'var(--crit)':'var(--text)'}">
+      <span style="color:var(--muted)">[${esc(a.worker)}]</span>
+      <span style="color:var(--accent)">${esc(a.tool || a.kind)}</span>
+      ${esc(a.summary)}
+      ${(a.input_tokens || a.output_tokens) ? `<span style="color:var(--ok)"> (${a.input_tokens}in/${a.output_tokens}out)</span>` : ''}
+    </div>`).join('');
+  if (state.pinnedBottom) box.scrollTop = box.scrollHeight;
+}
+
+window.toggleRaw = (id) => {
+  if (state.rawMode.has(id)) state.rawMode.delete(id); else state.rawMode.add(id);
+  renderFindings();
+};
+
+window.triage = async (id, status) => {
+  try {
+    await api(`/api/findings/${id}/triage`, { method: 'POST', body: JSON.stringify({ status }) });
+    await loadRunData();
+  } catch (e) { alert(e.message); }
+};
+
+window.retest = async (id, btn) => {
+  btn.disabled = true; btn.textContent = 'Retesting...';
+  try {
+    await api(`/api/findings/${id}/retest`, { method: 'POST', body: '{}' });
+    await loadRunData();
+  } catch (e) {
+    alert(`Retest: ${e.message}`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Retest on Disk';
+  }
+};
+
+window.auditFile = async (fp, btn) => {
+  btn.disabled = true; btn.textContent = 'Dispatching...';
+  try {
+    await api(`/api/runs/${state.runId}/audit-file`, { method: 'POST', body: JSON.stringify({ file_path: fp }) });
+    btn.textContent = 'Dispatched ✓';
+  } catch (e) {
+    alert(e.message);
+    btn.disabled = false; btn.textContent = 'Audit this file';
+  }
+};
+
+window.askAboutFinding = (id) => {
+  document.getElementById('btwDrawer').classList.add('open');
+  const inp = document.getElementById('btwInput');
+  inp.value = `Explain @#${id} and whether any upstream guard could still prevent it.`;
+  inp.focus();
+};
+
+function renderBtw() {
+  const el = document.getElementById('btwMsgs');
+  if (!state.btwHistory.length) {
+    el.innerHTML = '<div style="color:var(--muted);font-size:12px">Ask anything about this run. Use <code>@#id</code> or <code>@path</code> to pull exact evidence slices into the snapshot.</div>';
+    return;
+  }
+  el.innerHTML = state.btwHistory.map(m => `<div class="msg ${esc(m.role)}">${esc(m.text)}</div>`).join('');
+  el.scrollTop = el.scrollHeight;
+}
+
+async function sendBtw() {
+  const inp = document.getElementById('btwInput');
+  const err = document.getElementById('btwErr');
+  const q = inp.value.trim();
+  if (!q || !state.runId) return;
+  err.textContent = '';
+  const btn = document.getElementById('btwSend');
+  btn.disabled = true; btn.textContent = 'Asking...';
+  try {
+    const res = await api(`/api/runs/${state.runId}/side-question`, {
+      method: 'POST',
+      body: JSON.stringify({ question: q, history: state.btwHistory }),
+    });
+    // Preserve draft on error; only clear after successful delivery.
+    state.btwHistory.push({ role: 'user', text: q });
+    state.btwHistory.push({ role: 'assistant', text: res.answer });
+    inp.value = '';
+    renderBtw();
+  } catch (e) {
+    err.textContent = `Failed (draft preserved): ${e.message}`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Ask /btw';
+  }
+}
+
+// @mention autocomplete for findings & files in /btw
+document.getElementById('btwInput').addEventListener('input', (ev) => {
+  const pop = document.getElementById('mentionPop');
+  const val = ev.target.value;
+  const m = val.match(/@([#\w./-]*)$/);
+  if (!m) { pop.classList.remove('open'); return; }
+  const needle = m[1].toLowerCase();
+  const opts = [];
+  for (const f of (state.overview?.findings || [])) {
+    const label = `#${f.id} ${f.name}`;
+    if (label.toLowerCase().includes(needle)) opts.push({ insert: `#${f.id}`, label });
+  }
+  for (const mod of (state.graph?.modules || []).slice(0, 120)) {
+    if (mod.file_path.toLowerCase().includes(needle)) opts.push({ insert: mod.file_path, label: mod.file_path });
+  }
+  if (!opts.length) { pop.classList.remove('open'); return; }
+  pop.innerHTML = opts.slice(0, 8).map(o => `<div class="mention-opt" data-ins="${esc(o.insert)}">${esc(o.label)}</div>`).join('');
+  pop.classList.add('open');
+});
+document.getElementById('mentionPop').addEventListener('click', (ev) => {
+  const opt = ev.target.closest('.mention-opt');
+  if (!opt) return;
+  const inp = document.getElementById('btwInput');
+  inp.value = inp.value.replace(/@([#\w./-]*)$/, `@${opt.dataset.ins} `);
+  document.getElementById('mentionPop').classList.remove('open');
+  inp.focus();
+});
+
+// Tabs & controls
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  t.classList.add('active');
+  ['findings','graph','coverage','activity'].forEach(k => {
+    document.getElementById(`tab-${k}`).style.display = (k === t.dataset.tab) ? 'block' : 'none';
+  });
+}));
+document.getElementById('runSelect').addEventListener('change', (e) => {
+  state.runId = Number(e.target.value);
+  state.btwHistory = [];
+  renderBtw();
+  loadRunData();
+});
+document.getElementById('gateSelect').addEventListener('change', renderAll);
+document.getElementById('findingSearch').addEventListener('input', renderFindings);
+document.getElementById('sevFilter').addEventListener('change', renderFindings);
+document.getElementById('statusFilter').addEventListener('change', renderFindings);
+document.getElementById('dslInput').addEventListener('input', renderCoverage);
+document.getElementById('refreshBtn').addEventListener('click', () => loadRuns(true));
+document.getElementById('sarifBtn').addEventListener('click', async () => {
+  if (!state.runId) return;
+  const btn = document.getElementById('sarifBtn');
+  btn.disabled = true; btn.textContent = 'Exporting...';
+  try {
+    const res = await fetch(`/api/runs/${state.runId}/sarif`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    const text = await res.text();
+    const blob = new Blob([text], { type: 'application/sarif+json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sekiwake-run-${state.runId}.sarif.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    alert(`SARIF export failed: ${e.message}`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Export SARIF';
+  }
+});
+document.getElementById('btwBtn').addEventListener('click', () => { document.getElementById('btwDrawer').classList.toggle('open'); renderBtw(); });
+document.getElementById('btwClose').addEventListener('click', () => document.getElementById('btwDrawer').classList.remove('open'));
+document.getElementById('btwClear').addEventListener('click', () => { state.btwHistory = []; renderBtw(); });
+document.getElementById('btwSend').addEventListener('click', sendBtw);
+document.getElementById('btwInput').addEventListener('keydown', (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') sendBtw(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === '?' && !['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) {
+    document.getElementById('btwDrawer').classList.toggle('open');
+    renderBtw();
+  }
+});
+
+// Smart auto-scroll lock + Jump-to-latest pill in Activity Stream
+const actBox = document.getElementById('activityBox');
+const jumpBtn = document.getElementById('jumpLatestBtn');
+actBox.addEventListener('scroll', () => {
+  const atBottom = actBox.scrollHeight - actBox.scrollTop - actBox.clientHeight < 28;
+  state.pinnedBottom = atBottom;
+  jumpBtn.classList.toggle('show', !atBottom);
+});
+jumpBtn.addEventListener('click', () => {
+  state.pinnedBottom = true;
+  actBox.scrollTop = actBox.scrollHeight;
+  jumpBtn.classList.remove('show');
+});
+
+loadRuns(false);
+setInterval(() => {
+  if (state.overview?.run?.status === 'running') loadRunData();
+}, 4000);
+</script>
+</body>
+</html>

@@ -1,0 +1,167 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use strands::models::Model;
+use tokio::sync::Semaphore;
+
+use crate::investigation::repo::insert_intent;
+use crate::investigation::sweep::CandidateBug;
+use crate::investigation::worker::run_worker;
+use crate::investigation::{IntentTask, LiveHandle, TokenUsage, update_live};
+use crate::platform::Store;
+use crate::surface::SymbolIndex;
+
+const MAX_CANDIDATES_PER_VERIFIER: usize = 4;
+const MAX_VERIFIER_BATCHES: usize = 10;
+
+/// Fresh-context adversarial Verifier/Falsifier: takes candidate bugs from sweep,
+/// outlier matrix, or variant analysis and dispatches independent verifier workers
+/// with repo read/search tools to confirm (with counterevidence) or disprove each one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_candidates(
+    store: &Store,
+    repo_root: &Path,
+    model: Arc<dyn Model>,
+    files: &[String],
+    symbols: Arc<SymbolIndex>,
+    nonce: &str,
+    live: &Option<LiveHandle>,
+    run_id: i64,
+    target_id: i64,
+    goal_node_id: i64,
+    candidates: Vec<CandidateBug>,
+    max_workers: usize,
+    batch_prefix: &str,
+) -> Result<TokenUsage, String> {
+    if candidates.is_empty() {
+        return Ok(TokenUsage::default());
+    }
+
+    // Deduplicate candidate list by (file_path, line_start / 5, vuln_class), then sort by
+    // severity descending (critical > high > medium > low) so low-severity CI/config
+    // notes never crowd out critical/high code candidates.
+    let mut deduped: BTreeMap<(String, u32, String), CandidateBug> = BTreeMap::new();
+    for c in candidates {
+        let key = (
+            c.file_path.clone(),
+            c.line_start / 5,
+            c.vuln_class.trim().to_ascii_lowercase(),
+        );
+        deduped.entry(key).or_insert(c);
+    }
+    let mut ordered: Vec<CandidateBug> = deduped.into_values().collect();
+    ordered.sort_by(|a, b| {
+        severity_rank(&b.severity)
+            .cmp(&severity_rank(&a.severity))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.line_start.cmp(&b.line_start))
+    });
+    let chunks: Vec<Vec<CandidateBug>> = ordered
+        .chunks(MAX_CANDIDATES_PER_VERIFIER)
+        .take(MAX_VERIFIER_BATCHES)
+        .map(|s| s.to_vec())
+        .collect();
+
+    update_live(live, |s| {
+        s.status = format!(
+            "verifying {} candidates in {} fresh workers",
+            ordered
+                .len()
+                .min(MAX_CANDIDATES_PER_VERIFIER * MAX_VERIFIER_BATCHES),
+            chunks.len()
+        );
+    });
+
+    let sem = Arc::new(Semaphore::new(max_workers.clamp(1, 8)));
+    let mut handles = Vec::with_capacity(chunks.len());
+    for (idx, group) in chunks.into_iter().enumerate() {
+        let scopes: Vec<String> = group
+            .iter()
+            .map(|c| c.file_path.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let scope_paths = scopes.join(", ");
+        let mut details = String::from(
+            "ADVERSARIAL VERIFICATION TASK (fresh context - assume candidates may be FALSE POSITIVES or already PATCHED/PARAMETERIZED until proven in code):\n",
+        );
+        for (i, c) in group.iter().enumerate() {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                &mut details,
+                "{}. [{} {} {}] {} at {}:{}-{}: {} (suspected guard gap: {})",
+                i + 1,
+                c.source_tag,
+                c.severity,
+                c.vuln_class,
+                c.name,
+                c.file_path,
+                c.line_start,
+                c.line_end,
+                c.summary,
+                c.guard_gap
+            );
+        }
+        details.push_str(
+            "\nFor EACH candidate: read the exact lines AND inspect callers/middleware/sanitizers/parameterization. \
+             Only call record_finding if the flaw is genuinely unmitigated in the actual code on disk right now. \
+             If the code is parameterized, sanitized, guarded, or patched, call record_fact(..., guard_verified=true) and DO NOT report it.",
+        );
+
+        let norm_key = format!("verify:{batch_prefix}:{idx}:{scope_paths}");
+        let payload = serde_json::json!({
+            "summary": format!("Verify {} candidate(s) in {scope_paths}", group.len()),
+            "scope_paths": scope_paths,
+            "rationale": details,
+            "norm_key": norm_key,
+        })
+        .to_string();
+        let Ok(node_id) = insert_intent(store, run_id, goal_node_id, "spawns", &norm_key, &payload)
+        else {
+            continue;
+        };
+
+        let intent = IntentTask {
+            node_id,
+            summary: format!("Verify {} candidate(s) in {scope_paths}", group.len()),
+            scope_paths,
+            rationale: details,
+        };
+        let permit_sem = sem.clone();
+        let w_store = store.clone();
+        let w_repo = repo_root.to_path_buf();
+        let w_model = model.clone();
+        let w_files = files.to_vec();
+        let w_symbols = symbols.clone();
+        let w_nonce = nonce.to_owned();
+        let w_live = live.clone();
+        let w_name = format!("verify-{batch_prefix}-{}", idx + 1);
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire_owned().await;
+            run_worker(
+                &w_store, &w_repo, w_model, &w_files, w_symbols, &w_nonce, &w_live, run_id,
+                target_id, intent, &w_name, 7,
+            )
+            .await
+        }));
+    }
+
+    let mut usage = TokenUsage::default();
+    for h in handles {
+        if let Ok(Ok(u)) = h.await {
+            usage.add(u);
+        }
+    }
+    Ok(usage)
+}
+
+fn severity_rank(sev: &str) -> u8 {
+    match sev.trim().to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}

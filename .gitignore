@@ -1,0 +1,17 @@
+# Working material stays local: plans, notes, transcripts, benchmark output.
+.local/
+.claude/
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Build output and dependencies
+target/
+dist/
+build/
+node_modules/
+
+.DS_Store

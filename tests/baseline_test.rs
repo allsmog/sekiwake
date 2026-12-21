@@ -1,0 +1,3721 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+use strands::ContentBlock;
+use strands::testing::MockTurn;
+use strands::types::ToolUseBlock;
+
+use sekiwake::finding::to_judge_findings;
+use sekiwake::governance::confine_path;
+use sekiwake::investigation::{
+    BudgetTracker, DEFAULT_PARALLEL_WORKERS, RunBudget, RunConfig, ThreatModelMode, TokenUsage,
+    find_semantic_duplicate_intent, run_review,
+};
+use sekiwake::platform::Store;
+use sekiwake::runtime::{ProviderKind, fake_model, provider_for_model};
+use sekiwake::surface::{
+    CodeqlSinkSpec, SymbolIndex, ast_search, hub_files_summary, index_repo, parse_codeql_csv,
+    render_taint_query, select_sinks_by_specificity, untested_assets,
+};
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("sekiwake-{prefix}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[tokio::test]
+async fn planner_and_worker_populate_dual_graph_dedup_and_blobs() {
+    let root = temp_dir("planner-worker");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/login.js"),
+        "// app.get('/commented/out', noop)\napp.post(\n  '/rest/user/login',\n  (req, db) => {\n    const q = \"SELECT * FROM users WHERE email = '\" + req.body.email + \"'\";\n    return db.query(q);\n  }\n);\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/basket.js"),
+        "app.get('/rest/basket/:id', (req, res) => res.json({}));\n",
+    )
+    .unwrap();
+
+    // Turn sequence across Planner (round 1) -> Worker 1 -> done (limit_turns=16 => 1 round).
+    let model = fake_model([
+        // Planner round 1: dispatch one intent + duplicate attempt (rejected).
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "p1",
+                json!({
+                    "summary": "Audit authentication query handling",
+                    "scope_paths": "src/login.js",
+                    "rationale": "Untrusted login credentials flow to DB"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "p2",
+                json!({
+                    "summary": "Audit authentication query handling",
+                    "scope_paths": "src/login.js",
+                    "rationale": "Duplicate should be rejected"
+                }),
+            )),
+        ]),
+        MockTurn::content(["Dispatched 1 intent."]),
+        // Worker 1 executes the intent: ast_search -> record_asset x2 -> read_file -> fact + finding (+ dup).
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "ast_search",
+            "w1",
+            json!({"lang": "js", "pattern": "$APP.post($ROUTE, $$$H)", "path_prefix": "src/"}),
+        ))]),
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "record_asset",
+                "w2a",
+                json!({
+                    "kind": "entry_point",
+                    "name": "POST /rest/user/login",
+                    "file_path": "src/login.js",
+                    "line_start": 2,
+                    "method": "POST",
+                    "url": "/rest/user/login"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "record_asset",
+                "w2b",
+                json!({
+                    "kind": "entry_point",
+                    "name": "GET /rest/basket/:id",
+                    "file_path": "src/basket.js",
+                    "line_start": 1,
+                    "method": "GET",
+                    "url": "/rest/basket/:id"
+                }),
+            )),
+        ]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "w3",
+            json!({"file_path": "src/login.js", "line_start": 1, "line_end": 8}),
+        ))]),
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "record_fact",
+                "w4",
+                json!({
+                    "summary": "password path uses hash() before SQL",
+                    "file_path": "src/login.js",
+                    "guard_verified": true
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "w5-empty",
+                json!({
+                    "vuln_class": "sql_injection",
+                    "name": "Missing counterevidence should fail",
+                    "severity": "critical",
+                    "summary": "should be rejected",
+                    "counterevidence": "   ",
+                    "file_path": "src/login.js",
+                    "line_start": 5,
+                    "line_end": 6,
+                    "report_md": "missing guard check"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "w5a",
+                json!({
+                    "vuln_class": "sql_injection",
+                    "name": "SQL injection in login email lookup",
+                    "severity": "critical",
+                    "summary": "req.body.email is concatenated directly into SQL query",
+                    "counterevidence": "Checked login handler and middleware; no validator or parameter binding is applied to req.body.email.",
+                    "file_path": "src/login.js",
+                    "line_start": 5,
+                    "line_end": 6,
+                    "report_md": "Untrusted req.body.email flows to db.query(q) without parameterization."
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "w5b",
+                json!({
+                    "vuln_class": "SQL injection (authentication bypass)",
+                    "name": "Near-duplicate login SQLi with reworded class",
+                    "severity": "critical",
+                    "summary": "reworded duplicate on nearby line",
+                    "counterevidence": "Checked login handler; no parameter binding.",
+                    "file_path": "src/login.js",
+                    "line_start": 6,
+                    "line_end": 7,
+                    "report_md": "duplicate"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "w5c",
+                json!({
+                    "vuln_class": "SQL injection (override)",
+                    "name": "Force-registered distinct finding",
+                    "severity": "medium",
+                    "summary": "forced override",
+                    "counterevidence": "Distinct secondary parameter checked.",
+                    "file_path": "src/login.js",
+                    "line_start": 5,
+                    "line_end": 6,
+                    "report_md": "forced",
+                    "force_register": true
+                }),
+            )),
+        ]),
+        MockTurn::content(["Intent complete."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo.clone(),
+            goal: "Find vulnerabilities in fixture".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: DEFAULT_PARALLEL_WORKERS,
+            limit_turns: 16,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.indexed_files, 2);
+    assert_eq!(summary.coverage.entry_points_total, 2);
+    assert_eq!(summary.coverage.entry_points_audited, 1);
+    // w5a saved, w5b suppressed by proximity+class-token dedup, w5c saved via force_register=true.
+    assert_eq!(summary.findings.len(), 2);
+    assert_eq!(summary.findings[0].proof_level, "source_trace");
+    assert_eq!(summary.findings[0].file_path, "src/login.js");
+    assert!(
+        summary.findings[0]
+            .counterevidence
+            .contains("no validator or parameter binding")
+    );
+    assert_eq!(summary.usage.cache_read_tokens, 0);
+    assert_eq!(summary.usage.cache_write_tokens, 0);
+
+    let target_id: i64 = store
+        .with_conn(|conn| {
+            conn.query_row("SELECT id FROM targets LIMIT 1", [], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let remaining = untested_assets(&store, target_id, summary.run_id, "entry_point", 10).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].file_path, "src/basket.js");
+
+    let (intents, facts_guarded, edges, blob_sha): (i64, i64, i64, String) = store
+        .with_conn(|conn| {
+            let i: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM exploration_nodes WHERE kind = 'intent' AND state = 'done'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let fg: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM exploration_nodes WHERE kind = 'fact' AND state = 'guard_verified'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let e: i64 = conn
+                .query_row("SELECT COUNT(*) FROM exploration_edges", [], |r| r.get(0))
+                .unwrap();
+            let sha: String = conn
+                .query_row("SELECT blob_sha256 FROM evidence_snapshots LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            Ok((i, fg, e, sha))
+        })
+        .unwrap();
+
+    // Only 1 intent created (duplicate rejected), 1 guard_verified fact, 5 edges (begin->goal->intent->fact & 2 findings).
+    assert_eq!(intents, 1);
+    assert_eq!(facts_guarded, 1);
+    assert_eq!(edges, 5);
+
+    let (cache_r, cache_w): (i64, i64) = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT cache_read_tokens, cache_write_tokens FROM runs WHERE id = ?1",
+                [summary.run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!((cache_r, cache_w), (0, 0));
+
+    let ast_hits = ast_search(
+        &repo,
+        &["src/login.js".to_owned(), "src/basket.js".to_owned()],
+        "js",
+        "$DB.query($Q)",
+        Some("src/"),
+        10,
+    )
+    .unwrap();
+    assert_eq!(ast_hits.len(), 1);
+    assert_eq!(ast_hits[0].file_path, "src/login.js");
+    assert_eq!(ast_hits[0].line_start, 6);
+    assert!(ast_search(&repo, &[], "unknownlang", "$A", None, 10).is_err());
+
+    let blob_text = fs::read_to_string(store.blob_path(&blob_sha)).unwrap();
+    assert!(blob_text.contains("SELECT * FROM users"));
+
+    let judge = to_judge_findings(&summary.findings);
+    assert_eq!(judge.len(), 2);
+    assert!(judge[0].summary.contains("src/login.js:5-6"));
+    assert!(judge[0].report.contains("Proof: source_trace"));
+    assert!(judge[0].report.contains("Guard check:"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn worker_hits_read_budget_and_writes_back_finding_in_same_loop() {
+    let root = temp_dir("settlement");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.js"), "eval(req.query.code);\n").unwrap();
+
+    // limit_turns=12 => worker gets max_turns=6 => max_read_calls=6.
+    // Issue 7 read_file calls (7th is canceled by read-budget hook), then record_finding succeeds!
+    let mut read_batch = Vec::new();
+    for i in 1..=7 {
+        read_batch.push(ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            format!("r{i}"),
+            json!({"file_path": "src/app.js"}),
+        )));
+    }
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({
+                "summary": "Audit eval sink",
+                "scope_paths": "src/app.js",
+                "rationale": "Dynamic code execution"
+            }),
+        ))]),
+        MockTurn::content(["Dispatched 1 intent."]),
+        MockTurn::content(read_batch),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "record_finding",
+            "s2",
+            json!({
+                "vuln_class": "code_injection",
+                "name": "eval of query parameter",
+                "severity": "critical",
+                "summary": "req.query.code passed directly to eval()",
+                "counterevidence": "No validation or allowlist around req.query.code.",
+                "file_path": "src/app.js",
+                "line_start": 1,
+                "line_end": 1,
+                "report_md": "Unvalidated req.query.code reaches eval()."
+            }),
+        ))]),
+        MockTurn::content(["Settled 1 finding."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Check eval".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: DEFAULT_PARALLEL_WORKERS,
+            limit_turns: 12,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.findings.len(), 1);
+    assert_eq!(summary.findings[0].vuln_class, "code_injection");
+
+    let canceled_reads: i64 = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM activity WHERE kind = 'tool_result' AND tool = 'read_file' AND is_error = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(canceled_reads, 1);
+
+    let err_detail: String = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT detail FROM activity WHERE kind = 'tool_result' AND tool = 'read_file' AND is_error = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert!(
+        err_detail.contains("Read/search budget reached"),
+        "expected wrapup prompt in error detail, got: {err_detail}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn indexer_skips_dot_dirs_and_search_caps_long_lines() {
+    let root = temp_dir("search-cap");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join(".cache/v3")).unwrap();
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join(".cache/v3/blob.json"),
+        format!("secret_needle {}", "x".repeat(50_000)),
+    )
+    .unwrap();
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+    fs::write(
+        repo.join("src/minified.js"),
+        format!("const secret_needle = '{}';\n", "a".repeat(40_000)),
+    )
+    .unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    assert!(
+        !indexed.files.iter().any(|f| f.starts_with(".cache/")),
+        "hidden cache dirs must be skipped: {:?}",
+        indexed.files
+    );
+    assert!(
+        indexed
+            .files
+            .iter()
+            .any(|f| f == ".github/workflows/ci.yml"),
+        ".github workflows should remain indexed"
+    );
+
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({
+                "summary": "Check search cap",
+                "scope_paths": "src/minified.js",
+                "rationale": "Verify minified lines do not blow up context"
+            }),
+        ))]),
+        MockTurn::content(["Dispatched."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "search_code",
+            "w1",
+            json!({"needle": "secret_needle", "path_prefix": "src/"}),
+        ))]),
+        MockTurn::content(["Done."]),
+    ]);
+
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Check search cap".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: DEFAULT_PARALLEL_WORKERS,
+            limit_turns: 12,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.indexed_files, 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn threat_model_persists_digest_and_tracks_hub_line_coverage() {
+    assert_eq!(
+        ThreatModelMode::parse("none").unwrap(),
+        ThreatModelMode::None
+    );
+    assert_eq!(
+        ThreatModelMode::parse("pasta").unwrap(),
+        ThreatModelMode::Pasta
+    );
+    assert!(ThreatModelMode::parse("simple").is_err());
+    assert!(ThreatModelMode::parse("invalid").is_err());
+
+    let root = temp_dir("threat-model");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(&repo).unwrap();
+    let mut big_server = String::new();
+    for i in 1..=260 {
+        big_server.push_str(&format!("const line{i} = {i};\n"));
+    }
+    fs::write(repo.join("server.ts"), big_server).unwrap();
+
+    // Planner model handles Round-0 PASTA threat model + Round-1 planner (separate from worker model!).
+    let planner_model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "save_threat_model",
+            "tm1",
+            json!({"content": "Stage 2: server.ts hub. Stage 6: inspect unread tail lines 201-260."}),
+        ))]),
+        MockTurn::content(["Saved PASTA digest."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({
+                "summary": "Audit server.ts lines 1-100",
+                "scope_paths": "server.ts",
+                "rationale": "Central router hub"
+            }),
+        ))]),
+        MockTurn::content(["Dispatched 1 intent."]),
+    ]);
+    let worker_model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "w1",
+            json!({"file_path": "server.ts", "line_start": 1, "line_end": 100}),
+        ))]),
+        MockTurn::content(["Read first 100 lines."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Test threat model and hub coverage".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model: worker_model,
+            planner_model: Some(planner_model),
+            threat_model: ThreatModelMode::Pasta,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 4,
+            limit_turns: 12,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (target_id, digest_mode, digest_content): (i64, String, String) = store
+        .with_conn(|conn| {
+            let tid: i64 = conn
+                .query_row("SELECT id FROM targets LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            let (mode, body): (String, String) = conn
+                .query_row(
+                    "SELECT json_extract(payload, '$.mode'), json_extract(payload, '$.content')
+                     FROM exploration_nodes WHERE run_id = ?1 AND kind = 'digest' AND state = 'active' LIMIT 1",
+                    [summary.run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            Ok((tid, mode, body))
+        })
+        .unwrap();
+    assert_eq!(digest_mode, "pasta");
+    assert!(digest_content.contains("server.ts"));
+
+    let hubs = hub_files_summary(&store, target_id, summary.run_id).unwrap();
+    assert!(
+        hubs.contains("server.ts (260 lines; read ~1-100; unread tail 101-260)"),
+        "expected unread tail in hub summary, got: {hubs}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
+    let root = temp_dir("sweep-variant");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/a.js"),
+        "function a(req) {\n  return eval(req.query.x);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/b.js"),
+        "function b(req) {\n  return eval(req.query.y);\n}\n",
+    )
+    .unwrap();
+
+    // Sequence:
+    // 1. Planner round 1 finishes immediately (finish_review) -> both files remain unread.
+    // 2. Sweep single-shot extract emits 1 candidate on src/a.js:2.
+    // 3. Fresh Verifier confirms src/a.js:2 via record_finding.
+    // 4. Variant analysis emits ast-grep pattern `eval($X)` (js), Rust finds src/b.js:2!
+    // 5. Fresh Verifier confirms src/b.js:2 via record_finding.
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "p1",
+            json!({"reason": "hand off to sweep"}),
+        ))]),
+        MockTurn::content(["Done planning."]),
+        MockTurn::content([
+            r#"{"handlers":[{"file":"src/a.js","name":"a","inputs":"req.query.x","guards":"none","sinks":"eval","state":"none"}],"candidates":[{"vuln_class":"code_injection","name":"eval of req.query.x","severity":"critical","file_path":"src/a.js","line_start":2,"line_end":2,"summary":"req.query.x flows to eval()","guard_gap":"no allowlist"}]}"#,
+        ]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "record_finding",
+            "v1",
+            json!({
+                "vuln_class": "code_injection",
+                "name": "eval of req.query.x",
+                "severity": "critical",
+                "file_path": "src/a.js",
+                "line_start": 2,
+                "line_end": 2,
+                "counterevidence": "Checked src/a.js; no validation before eval().",
+                "summary": "req.query.x passed straight to eval()",
+                "report_md": "Unvalidated req.query.x reaches eval()."
+            }),
+        ))]),
+        MockTurn::content(["Verified src/a.js."]),
+        MockTurn::content([
+            r#"{"patterns":[{"lang":"js","pattern":"eval($X)","path_prefix":"src/","vuln_class":"code_injection","rationale":"Direct eval of untrusted input"}]}"#,
+        ]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "record_finding",
+            "v2",
+            json!({
+                "vuln_class": "code_injection",
+                "name": "eval of req.query.y",
+                "severity": "critical",
+                "file_path": "src/b.js",
+                "line_start": 2,
+                "line_end": 2,
+                "counterevidence": "Checked src/b.js; no validation before eval().",
+                "summary": "req.query.y passed straight to eval()",
+                "report_md": "Unvalidated req.query.y reaches eval()."
+            }),
+        ))]),
+        MockTurn::content(["Verified variant src/b.js."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Verify sweep and variant pipeline".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: true,
+            enable_variant_analysis: true,
+            max_parallel_workers: 1,
+            limit_turns: 60,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.findings.len(), 2);
+    let paths: Vec<&str> = summary
+        .findings
+        .iter()
+        .map(|f| f.file_path.as_str())
+        .collect();
+    assert!(paths.contains(&"src/a.js"));
+    assert!(paths.contains(&"src/b.js"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn fail_loop_guard_blocks_repeated_errors_and_tracks_blindspots() {
+    let root = temp_dir("fail-loop");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(
+        repo.join("routes/order.js"),
+        "app.post('/order', (req, db) => db.query('SELECT ' + req.body.id));\n",
+    )
+    .unwrap();
+
+    // limit_turns=40 => 2 rounds.
+    // Worker 1 fails 4 identical read_file calls on missing file (4th blocked by fail-loop guard),
+    // records a fact with untested_dimensions + a finding. Round 2 planner sees the blindspot and finishes.
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({
+                "summary": "Audit order route",
+                "scope_paths": "routes/order.js",
+                "rationale": "Order handler"
+            }),
+        ))]),
+        MockTurn::content(["Dispatched round 1."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "f1",
+            json!({"file_path": "routes/missing.js"}),
+        ))]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "f2",
+            json!({"file_path": "routes/missing.js"}),
+        ))]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "f3",
+            json!({"file_path": "routes/missing.js"}),
+        ))]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "f4",
+            json!({"file_path": "routes/missing.js"}),
+        ))]),
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "record_fact",
+                "rf1",
+                json!({
+                    "summary": "Checked SQL sink in routes/order.js",
+                    "file_path": "routes/order.js",
+                    "guard_verified": false,
+                    "untested_dimensions": "authz, ownership"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "fnd1",
+                json!({
+                    "vuln_class": "sql_injection",
+                    "name": "SQLi in order route",
+                    "severity": "high",
+                    "file_path": "routes/order.js",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "counterevidence": "Checked routes/order.js; no parameterization.",
+                    "summary": "req.body.id concatenated into SQL",
+                    "report_md": "Direct SQL concatenation."
+                }),
+            )),
+        ]),
+        MockTurn::content(["Worker done."]),
+        // Round 2 planner finishes:
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "p2",
+            json!({"reason": "complete"}),
+        ))]),
+        MockTurn::content(["Done."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Verify fail-loop guard and blindspots".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 1,
+            limit_turns: 40,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.findings.len(), 1);
+    let (blindspot_facts, fail_loop_hits): (i64, i64) = store
+        .with_conn(|conn| {
+            let bf: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM exploration_nodes
+                     WHERE run_id = ?1 AND kind = 'fact'
+                       AND COALESCE(json_extract(payload, '$.untested_dimensions'), '') != ''",
+                    [summary.run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let fl: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'tool_result' AND detail LIKE '%Fail-loop guard:%'",
+                    [summary.run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            Ok((bf, fl))
+        })
+        .unwrap();
+    assert_eq!(blindspot_facts, 1, "expected fact with untested_dimensions");
+    assert_eq!(
+        fail_loop_hits, 1,
+        "expected 4th identical failing call canceled by fail-loop guard"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn path_confinement_blocks_traversal_and_provider_never_falls_back() {
+    let root = temp_dir("gov");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(root.join("outside.txt"), "secret").unwrap();
+
+    assert!(confine_path(&repo, "../outside.txt").is_err());
+    assert_eq!(
+        provider_for_model("claude-haiku-5-5").unwrap(),
+        ProviderKind::Anthropic
+    );
+    assert_eq!(provider_for_model("gpt-5.4").unwrap(), ProviderKind::OpenAI);
+    assert!(provider_for_model("mystery-model").is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_empty_home_checks_key_before_creating_state() {
+    let root = temp_dir("first-run");
+    let home = root.join("empty-home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([repo.to_str().unwrap(), "--plain"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run sekiwake binary");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ANTHROPIC_API_KEY"),
+        "expected missing key message, got: {stderr}"
+    );
+    assert!(
+        !home.join(".sekiwake").exists(),
+        "must not create ~/.sekiwake before key check passes"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tree_sitter_symbol_index_finds_definitions_and_callers_across_files() {
+    let root = temp_dir("sym-idx");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("lib")).unwrap();
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(
+        repo.join("lib/auth.ts"),
+        "export function verifyToken(raw: string) {\n  return raw.startsWith('ok:');\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/admin.ts"),
+        "// verifyToken('commented')\nimport { verifyToken } from '../lib/auth'\nexport function handleAdmin(req: any) {\n  return verifyToken(req.headers.auth)\n}\n",
+    )
+    .unwrap();
+
+    let files = vec!["lib/auth.ts".to_owned(), "routes/admin.ts".to_owned()];
+    let idx = SymbolIndex::build(&repo, &files);
+    let defs = idx.format_definitions(&repo, "verifyToken", None);
+    assert!(defs.contains("lib/auth.ts:1-3"), "got: {defs}");
+    assert!(defs.contains("raw.startsWith('ok:')"), "got: {defs}");
+
+    let callers = idx.format_callers("verifyToken", None);
+    assert!(
+        callers.contains("routes/admin.ts:4 (in handleAdmin)"),
+        "got: {callers}"
+    );
+    assert!(
+        !callers.contains("commented"),
+        "must ignore comments: {callers}"
+    );
+
+    // Also verify C/C++ and Solidity AST search + symbol index support.
+    fs::create_dir_all(repo.join("native")).unwrap();
+    fs::write(
+        repo.join("native/parser.c"),
+        "static char *parse_hdr(char *dst, const char *src) {\n  strcpy(dst, src);\n  return dst;\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("vault/src")).unwrap();
+    fs::write(
+        repo.join("vault/src/Vault.sol"),
+        "contract Vault {\n  modifier onlyOwner() { _; }\n  function withdraw(uint256 amt) external { payable(msg.sender).transfer(amt); }\n}\n",
+    )
+    .unwrap();
+    let multi_files = vec![
+        "native/parser.c".to_owned(),
+        "vault/src/Vault.sol".to_owned(),
+    ];
+    let multi_idx = SymbolIndex::build(&repo, &multi_files);
+    assert!(
+        multi_idx
+            .format_definitions(&repo, "parse_hdr", None)
+            .contains("native/parser.c:1-4")
+    );
+    assert!(
+        multi_idx
+            .format_callers("strcpy", None)
+            .contains("native/parser.c:2 (in parse_hdr)")
+    );
+    assert!(
+        multi_idx
+            .format_definitions(&repo, "Vault", None)
+            .contains("vault/src/Vault.sol:1-4")
+    );
+    let c_hits = ast_search(&repo, &multi_files, "c", "strcpy($D, $S)", None, 10).unwrap();
+    assert_eq!(c_hits.len(), 1);
+    assert_eq!(c_hits[0].file_path, "native/parser.c");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codeql_taint_query_renderer_and_csv_parser_work() {
+    let ql = render_taint_query(
+        "javascript",
+        &[
+            ("sequelize".to_owned(), "query".to_owned()),
+            (String::new(), "redirect".to_owned()),
+        ],
+    )
+    .unwrap();
+    assert!(ql.contains("getReceiver().toString().toLowerCase().matches(\"%sequelize%\")"));
+    assert!(ql.contains("sinkName = \"sequelize.query\""));
+    assert!(ql.contains("sinkName = \"redirect\""));
+    assert!(ql.contains("TaintTracking::Global<VariantFlow>"));
+
+    // Empirical ubiquity check (zero hardcoded blocklist): bare `get` called 40x is skipped,
+    // while receiver-qualified `request.get` and rare `sendFile` are kept.
+    let root = temp_dir("codeql-freq");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let mut noisy = String::from("function f(m: any, req: any) {\n");
+    for i in 0..40 {
+        noisy.push_str(&format!("  m.get('k{i}');\n"));
+    }
+    noisy.push_str("  req.sendFile('x');\n}\n");
+    fs::write(repo.join("src/a.ts"), noisy).unwrap();
+    let idx = SymbolIndex::build(&repo, &["src/a.ts".to_owned()]);
+    let selected = select_sinks_by_specificity(
+        &[
+            CodeqlSinkSpec {
+                receiver: String::new(),
+                sink_name: "get".to_owned(),
+                vuln_class: "ssrf".to_owned(),
+                rationale: "bare ubiquitous get".to_owned(),
+            },
+            CodeqlSinkSpec {
+                receiver: "request".to_owned(),
+                sink_name: "get".to_owned(),
+                vuln_class: "ssrf".to_owned(),
+                rationale: "qualified request.get".to_owned(),
+            },
+            CodeqlSinkSpec {
+                receiver: String::new(),
+                sink_name: "sendFile".to_owned(),
+                vuln_class: "path_traversal".to_owned(),
+                rationale: "rare sink".to_owned(),
+            },
+        ],
+        &idx,
+    );
+    assert_eq!(
+        selected,
+        vec![
+            ("request".to_owned(), "get".to_owned()),
+            (String::new(), "sendFile".to_owned()),
+        ]
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    let csv = "\"col0\",\"col1\",\"col2\",\"col3\",\"col4\"\n\
+               \"query\",\"routes/login.ts:34\",\"routes/login.ts\",36,\"`SELECT ...`\"\n\
+               \"query\",\"routes/login.ts:34\",\"routes/login.ts\",36,\"dup\"\n\
+               \"redirect\",\"routes/redirect.ts:12\",\"routes/redirect.ts\",18,\"res.redirect(toUrl)\"\n";
+    let hits = parse_codeql_csv(csv, 10);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].sink_name, "query");
+    assert_eq!(hits[0].hit.file_path, "routes/login.ts");
+    assert_eq!(hits[0].hit.line_start, 36);
+    assert_eq!(hits[1].sink_name, "redirect");
+}
+
+#[tokio::test]
+async fn planner_rejects_round1_finish_after_dispatch_and_retries_fresh_on_zero_intents() {
+    let root = temp_dir("planner-guards");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.js"), "eval(req.query.x);\n").unwrap();
+
+    // limit_turns=40 => 2 rounds.
+    // Round 1 attempt 1: prose only (0 intents) -> fresh retry agent dispatches 1 intent AND wrongly calls finish_review (rejected!).
+    // Worker 1 finishes -> Round 2 still runs and cleanly calls finish_review.
+    let model = fake_model([
+        MockTurn::content(["Round 1 prose plan without tool calls."]),
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "r1a",
+                json!({
+                    "scope_paths": "src/a.js",
+                    "summary": "Audit eval sink",
+                    "rationale": "Dynamic eval"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "finish_review",
+                "r1f",
+                json!({"reason": "accidental early finish"}),
+            )),
+        ]),
+        MockTurn::content(["Dispatched intent in retry."]),
+        MockTurn::content(["Worker done."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "r2f",
+            json!({"reason": "round 2 done"}),
+        ))]),
+        MockTurn::content(["Review complete."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Test planner guards".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 1,
+            limit_turns: 40,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.stop_reason, "planner_finished");
+
+    let (retry_stops, rejected_early_finish): (i64, i64) = store
+        .with_conn(|conn| {
+            let r: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'planner_stop' AND detail LIKE 'r1-retry %'",
+                    [summary.run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let f: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'tool_result' AND tool = 'finish_review' AND is_error = 1",
+                    [summary.run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            Ok((r, f))
+        })
+        .unwrap();
+    assert_eq!(retry_stops, 1, "expected fresh retry planner session");
+    assert_eq!(
+        rejected_early_finish, 1,
+        "expected Round-1 finish_review after add_intent to be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn option_a_hardening_guards_read_file_submodules_solidity_and_r1_fallback() {
+    let root = temp_dir("opt-a-hardening");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("vault/src")).unwrap();
+    fs::create_dir_all(repo.join("vault/lib/oz/src")).unwrap();
+    fs::create_dir_all(repo.join("native")).unwrap();
+    fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"oz\"]\n\tpath = vault/lib/oz\n\turl = https://example.com/oz.git\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("README.md"),
+        format!("# Docs\n{}", "documentation line\n".repeat(120)),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("vault/lib/oz/src/Token.sol"),
+        "contract Token {\n  function mint(address to, uint256 amt) external {}\n  function burn(address to, uint256 amt) external {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("vault/src/Vault.sol"),
+        "contract Vault {\n  struct Deposit { uint256 amount; }\n  modifier onlyOwner() { _; }\n  function withdraw(address target, uint256 amt) external onlyOwner {\n    (bool ok, ) = target.call{value: amt}(\"\");\n    require(ok);\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("native/buf.h"),
+        "#define MAX_BUF 64\nstruct Buf { char *data; };\n",
+    )
+    .unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    assert!(
+        indexed.submodules.iter().any(|s| s == "vault/lib/oz/"),
+        "expected .gitmodules prefix discovered, got: {:?}",
+        indexed.submodules
+    );
+
+    let idx = SymbolIndex::build_with_submodules(&repo, &indexed.files, &indexed.submodules);
+    // Solidity call{value: amt}("") and modifier_invocation and struct + C macros/structs indexed.
+    assert!(
+        idx.format_callers("call", None)
+            .contains("vault/src/Vault.sol:5 (in withdraw)"),
+        "expected call{{value}} caller, got: {}",
+        idx.format_callers("call", None)
+    );
+    assert!(
+        idx.format_callers("onlyOwner", None)
+            .contains("vault/src/Vault.sol:4"),
+        "expected modifier_invocation caller, got: {}",
+        idx.format_callers("onlyOwner", None)
+    );
+    assert!(
+        idx.format_definitions(&repo, "MAX_BUF", None)
+            .contains("native/buf.h:1"),
+        "expected C macro definition, got: {}",
+        idx.format_definitions(&repo, "MAX_BUF", None)
+    );
+    let ranked = idx.top_ranked_files(&indexed.files, &indexed.submodules, 5);
+    assert_eq!(
+        ranked.first().map(String::as_str),
+        Some("vault/src/Vault.sol"),
+        "expected Vault.sol ranked #1 ahead of README.md and submodule Token.sol, got: {ranked:?}"
+    );
+
+    // Round 1 planner fails to emit intents twice -> deterministic structural-rank fallback
+    // dispatches an intent on Vault.sol, and worker safely handles inverted read_file line_end < line_start!
+    let model = fake_model([
+        MockTurn::content(["No tool call attempt 1."]),
+        MockTurn::content(["No tool call attempt 2."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            "inv1",
+            json!({"file_path": "vault/src/Vault.sol", "line_start": 6, "line_end": 2}),
+        ))]),
+        MockTurn::content(["Worker done without panic."]),
+    ]);
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Verify Option A hardening".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 1,
+            limit_turns: 16,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+    let fallback_logged: i64 = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'planner_stop' AND detail LIKE 'r1-fallback %'",
+                [summary.run_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(fallback_logged, 1, "expected deterministic r1-fallback");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn storage_atomicity_evidence_bounds_and_legacy_migration() {
+    use sekiwake::finding::{NewFinding, record_finding};
+
+    let root = temp_dir("gs-storage-fixes");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.js"), "const a = 1;\neval(req.q);\n").unwrap();
+    fs::write(repo.join("src/blank.js"), "\n").unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    let (run_id, goal_id): (i64, i64) = store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id, goal, model, provider, limit_turns) VALUES (?1, 'g', 'm', 'p', 10)",
+                [indexed.target_id],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                [rid],
+            )
+            .unwrap();
+            let gid = conn.last_insert_rowid();
+            Ok((rid, gid))
+        })
+        .unwrap();
+
+    // 1. Strict evidence bounds: reject line_end > EOF, line_end < line_start, and single-newline empty slice.
+    let base_input = |fp: &'static str, ls: i64, le: i64| NewFinding {
+        run_id,
+        target_id: indexed.target_id,
+        parent_node_id: goal_id,
+        worker: "w1",
+        repo_root: &repo,
+        vuln_class: "code_injection",
+        name: "eval bug",
+        severity: "high",
+        summary: "eval",
+        counterevidence: "checked guards; none exist",
+        file_path: fp,
+        line_start: ls,
+        line_end: le,
+        report_md: "details",
+        force_register: false,
+    };
+    assert!(record_finding(&store, base_input("src/app.js", 2, 99)).is_err());
+    assert!(record_finding(&store, base_input("src/app.js", 2, 1)).is_err());
+    assert!(record_finding(&store, base_input("src/blank.js", 1, 1)).is_err());
+
+    // 2. Atomic rollback on injected anchor AND binding faults -> zero stray rows, clean retry!
+    for (trig_name, table) in [
+        ("fail_anchor", "exploration_anchors"),
+        ("fail_binding", "finding_evidence_bindings"),
+    ] {
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER {trig_name} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected fault'); END;"
+                ))
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert!(
+            record_finding(&store, base_input("src/app.js", 2, 2)).is_err(),
+            "fault on {table} must abort record_finding"
+        );
+        let (f_cnt, n_cnt): (i64, i64) = store
+            .with_conn(|conn| {
+                let fc: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM findings WHERE run_id = ?1", [run_id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                let nc: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM exploration_nodes WHERE run_id = ?1 AND kind = 'finding'",
+                        [run_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                conn.execute_batch(&format!("DROP TRIGGER {trig_name};"))
+                    .unwrap();
+                Ok((fc, nc))
+            })
+            .unwrap();
+        assert_eq!(
+            (f_cnt, n_cnt),
+            (0, 0),
+            "rollback after {table} fault must leave zero stray findings or nodes"
+        );
+    }
+
+    // Retry after faults cleared must succeed cleanly (NOT false duplicate) with full links.
+    let saved = record_finding(&store, base_input("src/app.js", 2, 2)).unwrap();
+    assert!(!saved.duplicate);
+    let (anchors, bindings): (i64, i64) = store
+        .with_conn(|conn| {
+            let a: i64 = conn
+                .query_row("SELECT COUNT(*) FROM exploration_anchors", [], |r| r.get(0))
+                .unwrap();
+            let b: i64 = conn
+                .query_row("SELECT COUNT(*) FROM finding_evidence_bindings", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            Ok((a, b))
+        })
+        .unwrap();
+    assert_eq!((anchors, bindings), (1, 1));
+
+    // 3. Legacy database migration preserves NULL (unknown) for unmeasured historical cache columns.
+    let legacy_dir = root.join("legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    {
+        let conn = rusqlite::Connection::open(legacy_dir.join("sekiwake.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE targets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, repo_path TEXT NOT NULL UNIQUE, live_url TEXT NOT NULL DEFAULT '', allowlist TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL DEFAULT '');
+             CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', goal TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL, limit_turns INTEGER NOT NULL DEFAULT 25, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'completed', stop_reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '', finished_at TEXT);
+             INSERT INTO targets(name, repo_path) VALUES ('t', '/tmp/t');
+             INSERT INTO runs(target_id, goal, model, provider, input_tokens, output_tokens) VALUES (1, 'g', 'm', 'p', 100, 50);",
+        )
+        .unwrap();
+    }
+    let upgraded = Store::open(&legacy_dir).unwrap();
+    let (cr, cw): (Option<i64>, Option<i64>) = upgraded
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT cache_read_tokens, cache_write_tokens FROM runs WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        (cr, cw),
+        (None, None),
+        "legacy migrated rows must retain NULL (unknown) instead of fabricated 0"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "offline $0.00 structural rank eval over SEKIWAKE_BENCH_DIR"]
+fn offline_rank_all_staged_benchmarks() {
+    let Ok(dir) = std::env::var("SEKIWAKE_BENCH_DIR") else {
+        eprintln!("set SEKIWAKE_BENCH_DIR to run staged benchmark ranking eval");
+        return;
+    };
+    let staged = PathBuf::from(dir);
+    if !staged.exists() {
+        eprintln!("staged dir missing: {}", staged.display());
+        return;
+    }
+    let mut manifests = Vec::new();
+    for suite_entry in fs::read_dir(&staged).unwrap().flatten() {
+        if !suite_entry.path().is_dir() {
+            continue;
+        }
+        for case_entry in fs::read_dir(suite_entry.path()).unwrap().flatten() {
+            let m = case_entry.path().join("manifest.json");
+            if m.exists() {
+                manifests.push(m);
+            }
+        }
+    }
+    manifests.sort();
+    println!(
+        "{:<36} | {:>5} | {:>4} | {:<45} | GT FILE RANKS",
+        "CASE", "FILES", "SUBM", "TOP-3 RANKED"
+    );
+    println!("{}", "-".repeat(130));
+    for m in manifests {
+        let raw = fs::read_to_string(&m).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let suite = v["suite"].as_str().unwrap_or("");
+        let case_id = v["case_id"].as_str().unwrap_or("");
+        let repo_path = PathBuf::from(v["repo_path"].as_str().unwrap_or(""));
+        if !repo_path.exists() {
+            continue;
+        }
+        let tmp = temp_dir("rank-eval");
+        let store = Store::open(&tmp).unwrap();
+        let indexed = index_repo(&store, &repo_path).unwrap();
+        let sym =
+            SymbolIndex::build_with_submodules(&repo_path, &indexed.files, &indexed.submodules);
+        let ranked = sym.top_ranked_files(&indexed.files, &indexed.submodules, indexed.files.len());
+        let top3: Vec<&str> = ranked.iter().take(3).map(String::as_str).collect();
+        let mut gt_files: Vec<String> = v["gt_sites"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|g| g["file"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        gt_files.sort();
+        gt_files.dedup();
+        let gt_ranks: Vec<String> = gt_files
+            .iter()
+            .map(|gf| {
+                let pos = ranked
+                    .iter()
+                    .position(|r| r == gf || r.ends_with(gf) || gf.ends_with(r));
+                match pos {
+                    Some(i) => format!("{gf}=#{} (sc={})", i + 1, sym.file_score(&ranked[i])),
+                    None => format!("{gf}=MISS"),
+                }
+            })
+            .collect();
+        println!(
+            "{:<36} | {:>5} | {:>4} | {:<45} | {}",
+            format!("{suite}/{case_id}"),
+            indexed.files.len(),
+            indexed.submodules.len(),
+            top3.join(", "),
+            if gt_ranks.is_empty() {
+                "(no gt_sites)".to_owned()
+            } else {
+                gt_ranks.join(", ")
+            }
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+#[ignore = "exports anonymous AST feature CSV using SEKIWAKE_BENCH_DIR and SEKIWAKE_EXPORT_DIR"]
+fn export_ast_feature_csv() {
+    use sekiwake::surface::{is_in_submodule, is_low_priority_path};
+    use std::collections::{HashMap, HashSet};
+
+    let Ok(staged_env) = std::env::var("SEKIWAKE_BENCH_DIR") else {
+        eprintln!("set SEKIWAKE_BENCH_DIR and SEKIWAKE_EXPORT_DIR to export AST feature CSV");
+        return;
+    };
+    let Ok(out_env) = std::env::var("SEKIWAKE_EXPORT_DIR") else {
+        eprintln!("set SEKIWAKE_BENCH_DIR and SEKIWAKE_EXPORT_DIR to export AST feature CSV");
+        return;
+    };
+    let staged = PathBuf::from(staged_env);
+    let out_dir = PathBuf::from(out_env);
+    fs::create_dir_all(&out_dir).unwrap();
+    let csv_path = out_dir.join("ast_file_features.csv");
+    let map_path = out_dir.join("repo_id_map_LOCAL_ONLY.json");
+
+    let mut manifests = Vec::new();
+    for suite_entry in fs::read_dir(&staged).unwrap().flatten() {
+        if !suite_entry.path().is_dir() {
+            continue;
+        }
+        for case_entry in fs::read_dir(suite_entry.path()).unwrap().flatten() {
+            let m = case_entry.path().join("manifest.json");
+            if m.exists() {
+                manifests.push(m);
+            }
+        }
+    }
+    manifests.sort();
+
+    let mut csv = String::from(
+        "repo_id,suite,file_id,is_gt,is_low_priority,is_submodule,is_generated,depth,total_lines,file_bytes,dir_file_count,top_dir_file_count,repo_file_count,def_count,fn_count,class_count,type_count,macro_count,state_var_count,body_lines,max_fn_lines,calls_total,unique_callees,ext_calls,unique_ext_callees,rare_ext_callees,cross_file_fanin,cross_file_fanout,uncalled_fns,branch_nodes,optA_score,optA_rank\n",
+    );
+    let mut repo_map = Vec::new();
+    let mut total_rows = 0usize;
+    let mut total_gt_rows = 0usize;
+
+    for (r_idx, m) in manifests.iter().enumerate() {
+        let raw = fs::read_to_string(m).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let suite = v["suite"].as_str().unwrap_or("");
+        let case_id = v["case_id"].as_str().unwrap_or("");
+        let repo_path = PathBuf::from(v["repo_path"].as_str().unwrap_or(""));
+        if !repo_path.exists() {
+            continue;
+        }
+        let repo_id = format!("R{:02}", r_idx + 1);
+        let gt_files: HashSet<String> = v["gt_sites"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|g| g["file"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let tmp = temp_dir("h17-export");
+        let store = Store::open(&tmp).unwrap();
+        let indexed = index_repo(&store, &repo_path).unwrap();
+        let sym =
+            SymbolIndex::build_with_submodules(&repo_path, &indexed.files, &indexed.submodules);
+        let ranked = sym.top_ranked_files(&indexed.files, &indexed.submodules, indexed.files.len());
+        let rank_map: HashMap<&str, usize> = ranked
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.as_str(), i + 1))
+            .collect();
+
+        let mut dir_counts: HashMap<String, usize> = HashMap::new();
+        let mut top_dir_counts: HashMap<String, usize> = HashMap::new();
+        for f in &indexed.files {
+            let parent = f.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+            let top = f.split_once('/').map(|(d, _)| d).unwrap_or(".");
+            *dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
+            *top_dir_counts.entry(top.to_owned()).or_insert(0) += 1;
+        }
+
+        let mut repo_gt_found = 0usize;
+        for (f_idx, rel) in indexed.files.iter().enumerate() {
+            let is_gt = gt_files
+                .iter()
+                .any(|gf| rel == gf || rel.ends_with(gf) || gf.ends_with(rel));
+            if is_gt {
+                repo_gt_found += 1;
+                total_gt_rows += 1;
+            }
+            let is_low = is_low_priority_path(rel);
+            let is_sub = is_in_submodule(rel, &indexed.submodules);
+            let feat = sym.file_features(rel);
+            let abs = repo_path.join(rel);
+            let file_bytes = fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+            let total_lines = fs::read_to_string(&abs)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            let depth = rel.matches('/').count();
+            let parent = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+            let top = rel.split_once('/').map(|(d, _)| d).unwrap_or(".");
+            let d_cnt = dir_counts.get(parent).copied().unwrap_or(1);
+            let td_cnt = top_dir_counts.get(top).copied().unwrap_or(1);
+            let sc = sym.file_score(rel);
+            let rk = rank_map.get(rel.as_str()).copied().unwrap_or(0);
+
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                &mut csv,
+                "{repo_id},{suite},F{:05},{},{},{},{},{depth},{total_lines},{file_bytes},{d_cnt},{td_cnt},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{sc},{rk}",
+                f_idx + 1,
+                u8::from(is_gt),
+                u8::from(is_low),
+                u8::from(is_sub),
+                u8::from(feat.is_generated),
+                indexed.files.len(),
+                feat.def_count,
+                feat.fn_count,
+                feat.class_count,
+                feat.type_count,
+                feat.macro_count,
+                feat.state_var_count,
+                feat.body_lines,
+                feat.max_fn_lines,
+                feat.calls_total,
+                feat.unique_callees,
+                feat.ext_calls,
+                feat.unique_ext_callees,
+                feat.rare_ext_callees,
+                feat.cross_file_fanin,
+                feat.cross_file_fanout,
+                feat.uncalled_fns,
+                feat.branch_nodes,
+            );
+            total_rows += 1;
+        }
+        repo_map.push(serde_json::json!({
+            "repo_id": repo_id,
+            "suite": suite,
+            "case_id": case_id,
+            "files": indexed.files.len(),
+            "gt_files_matched": repo_gt_found,
+        }));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fs::write(&csv_path, &csv).unwrap();
+    fs::write(&map_path, serde_json::to_string_pretty(&repo_map).unwrap()).unwrap();
+    println!(
+        "Exported {total_rows} anonymous rows ({total_gt_rows} GT positives across {} repos) to {}",
+        repo_map.len(),
+        csv_path.display()
+    );
+}
+
+#[tokio::test]
+async fn workbench_web_ui_api_serves_evidence_triage_graph_and_offline_btw() {
+    use sekiwake::finding::{NewFinding, record_finding};
+    use sekiwake::interface::handle_api_request;
+
+    let root = temp_dir("web-workbench");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(
+        repo.join("routes/login.ts"),
+        "export function login(req: any, db: any) {\n  return db.query('SELECT * FROM users WHERE u=' + req.body.user);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/health.ts"),
+        "export function health() { return { ok: true }; }\n",
+    )
+    .unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    let (run_id, goal_id): (i64, i64) = store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id, goal, model, provider, status, stop_reason, limit_turns,
+                                  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+                 VALUES (?1, 'Audit login flow', 'offline-test-model', 'anthropic', 'completed', 'planner_finished', 20,
+                         10000, 1500, 8000, 500)",
+                [indexed.target_id],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                 VALUES (?1, 'goal', 'open', 'planner', '{\"summary\":\"Root goal\"}')",
+                [rid],
+            )
+            .unwrap();
+            let gid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                 VALUES (?1, 'intent', 'done', 'planner',
+                         '{\"summary\":\"Inspect login SQL query\",\"scope_paths\":\"routes/login.ts\",\"rationale\":\"Auth entry\"}')",
+                [rid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                 VALUES (?1, 'fact', 'confirmed', 'w1',
+                         '{\"summary\":\"No auth rate limit on login\",\"file_path\":\"routes/login.ts\",\"guard_verified\":false,\"untested_dimensions\":\"bruteforce\"}')",
+                [rid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO activity(run_id, worker, kind, tool, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+                 VALUES (?1, 'w1', 'worker_done', 'worker', 'completed intent', 4000, 600, 3000, 200)",
+                [rid],
+            )
+            .unwrap();
+            Ok((rid, gid))
+        })
+        .unwrap();
+
+    let saved = record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id: indexed.target_id,
+            parent_node_id: goal_id,
+            worker: "w1",
+            repo_root: &repo,
+            vuln_class: "sql_injection",
+            name: "Unsanitized SQL query in login",
+            severity: "critical",
+            summary: "req.body.user is concatenated straight into db.query().",
+            counterevidence: "Checked routes/login.ts; no parameterized query or sanitizer exists.",
+            file_path: "routes/login.ts",
+            line_start: 1,
+            line_end: 3,
+            report_md: "Direct string concatenation reaches db.query().",
+            force_register: false,
+        },
+    )
+    .unwrap();
+    let finding_id = saved.id;
+
+    // 1. GET / serves embedded HTML workbench.
+    let home = handle_api_request(&store, "GET", "/", "").await;
+    assert_eq!(home.status, 200);
+    assert!(home.content_type.starts_with("text/html"));
+    assert!(home.body.contains("SEKIWAKE WORKBENCH"));
+
+    // 2. GET /api/runs lists the run with telemetry.
+    let runs_resp = handle_api_request(&store, "GET", "/api/runs", "").await;
+    assert_eq!(runs_resp.status, 200);
+    let runs_json: serde_json::Value = serde_json::from_str(&runs_resp.body).unwrap();
+    assert_eq!(runs_json["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(runs_json["runs"][0]["id"].as_i64(), Some(run_id));
+    assert_eq!(runs_json["runs"][0]["findings_total"].as_i64(), Some(1));
+    assert_eq!(runs_json["runs"][0]["findings_active"].as_i64(), Some(1));
+
+    // 3. GET /api/runs/:id/overview returns code_slice from SHA-256 blob store, counterevidence, lanes, and coverage.
+    let ov_resp =
+        handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/overview"), "").await;
+    assert_eq!(ov_resp.status, 200);
+    let ov: serde_json::Value = serde_json::from_str(&ov_resp.body).unwrap();
+    assert_eq!(ov["coverage"]["modules_total"].as_i64(), Some(2));
+    let f0 = &ov["findings"][0];
+    assert_eq!(f0["id"].as_i64(), Some(finding_id));
+    assert_eq!(f0["status"].as_str(), Some("open"));
+    assert!(
+        f0["code_slice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SELECT * FROM users"),
+        "expected blob-backed code slice, got: {}",
+        f0["code_slice"]
+    );
+    assert!(
+        f0["counterevidence"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no parameterized query")
+    );
+    assert!(
+        ov["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["lane"].as_str() == Some("workers")),
+        "expected workers lane spend row"
+    );
+
+    // 4. GET /api/runs/:id/graph returns intents, facts (with blindspot), modules, and activity.
+    let gr_resp = handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/graph"), "").await;
+    assert_eq!(gr_resp.status, 200);
+    let gr: serde_json::Value = serde_json::from_str(&gr_resp.body).unwrap();
+    assert_eq!(gr["intents"].as_array().unwrap().len(), 1);
+    assert_eq!(gr["facts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        gr["facts"][0]["untested_dimensions"].as_str(),
+        Some("bruteforce")
+    );
+    assert_eq!(gr["modules"].as_array().unwrap().len(), 2);
+    assert!(!gr["activity"].as_array().unwrap().is_empty());
+
+    // 5. POST /api/findings/:id/triage updates status & rejects invalid status cleanly.
+    let bad_tr = handle_api_request(
+        &store,
+        "POST",
+        &format!("/api/findings/{finding_id}/triage"),
+        r#"{"status":"bogus"}"#,
+    )
+    .await;
+    assert_eq!(bad_tr.status, 400);
+
+    let ok_tr = handle_api_request(
+        &store,
+        "POST",
+        &format!("/api/findings/{finding_id}/triage"),
+        r#"{"status":"false_positive"}"#,
+    )
+    .await;
+    assert_eq!(ok_tr.status, 200);
+
+    let ov2 = handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/overview"), "").await;
+    let ov2_json: serde_json::Value = serde_json::from_str(&ov2.body).unwrap();
+    assert_eq!(
+        ov2_json["findings"][0]["status"].as_str(),
+        Some("false_positive")
+    );
+
+    // 6. POST /api/runs/:id/side-question (/btw) answers from immutable snapshot without mutating graph.
+    let nodes_before: i64 = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM exploration_nodes WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+    let btw = handle_api_request(
+        &store,
+        "POST",
+        &format!("/api/runs/{run_id}/side-question"),
+        &format!(r#"{{"question":"Explain @#{finding_id} in @routes/login.ts","history":[]}}"#),
+    )
+    .await;
+    assert_eq!(btw.status, 200);
+    let btw_json: serde_json::Value = serde_json::from_str(&btw.body).unwrap();
+    assert_eq!(btw_json["mode"].as_str(), Some("offline_snapshot"));
+    assert!(
+        btw_json["answer"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Unsanitized SQL query in login"),
+        "expected grounded snapshot match, got: {}",
+        btw_json["answer"]
+    );
+
+    let nodes_after: i64 = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM exploration_nodes WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        nodes_before, nodes_after,
+        "/btw side question must never mutate the exploration graph"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn group1_guardrails_duplicate_intent_budget_spill_and_staleness() {
+    use sekiwake::finding::{
+        NewFinding, format_quality_badge, list_findings_detailed, record_finding,
+        record_verification,
+    };
+
+    // 1. Semantic duplicate-intent rejection on overlapping scope.
+    let in_flight = vec![
+        (
+            10,
+            "Audit SQL injection in auth login route".to_owned(),
+            "routes/login.ts, lib/auth.ts".to_owned(),
+        ),
+        (20, "Check global CORS middleware".to_owned(), String::new()),
+    ];
+    // Reworded direction on overlapping scope -> rejected with existing intent #10.
+    assert_eq!(
+        find_semantic_duplicate_intent(
+            "Audit SQL injection inside routes login route",
+            "routes/login.ts",
+            &in_flight
+        ),
+        Some(10)
+    );
+    // Identical wording on DISJOINT scope -> allowed (never false-rejects different files).
+    assert_eq!(
+        find_semantic_duplicate_intent(
+            "Audit SQL injection in auth login route",
+            "routes/orders.ts",
+            &in_flight
+        ),
+        None
+    );
+    // Scopeless exact normalized duplicate -> rejected with #20.
+    assert_eq!(
+        find_semantic_duplicate_intent("Check global CORS middleware!", "", &in_flight),
+        Some(20)
+    );
+
+    // 2. Hierarchical BudgetTracker with 5% wrap-up reserve.
+    let mut tracker = BudgetTracker::new(
+        "claude-haiku-5-5",
+        RunBudget {
+            max_tokens: Some(100_000),
+            max_cost_usd: Some(1.00),
+        },
+    );
+    assert_eq!(tracker.wrapup_reserve_tokens(), 20_000);
+    assert!(tracker.can_dispatch_work().is_ok());
+    assert_eq!(tracker.effective_worker_turns(10), 10);
+    tracker.record(TokenUsage {
+        input_tokens: 65_000,
+        output_tokens: 5_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    });
+    // Remaining 30k <= 2x reserve (40k) -> tightens worker turns cleanly.
+    assert!(tracker.can_dispatch_work().is_ok());
+    assert_eq!(tracker.effective_worker_turns(10), 6);
+    tracker.record(TokenUsage {
+        input_tokens: 15_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    });
+    // Spent 85k + 20k reserve >= 100k -> stops new dispatch cleanly.
+    assert!(tracker.can_dispatch_work().is_err());
+
+    // 3. Tool-output spill to disk + strictly confined read_spill + budget_exhausted stop.
+    let root = temp_dir("g1-guardrails");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let mut many_hits = String::new();
+    for i in 1..=70 {
+        many_hits.push_str(&format!("const sink_{i} = eval(user_{i});\n"));
+    }
+    fs::write(repo.join("src/sinks.js"), &many_hits).unwrap();
+
+    let store = Store::open(&data).unwrap();
+    // Search overflows MAX_SEARCH_HITS (50) -> persists all 70 lines into a spill file!
+    let spill_model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({
+                "scope_paths": "src/sinks.js",
+                "summary": "Audit eval sinks in src/sinks.js",
+                "rationale": "Many eval calls"
+            }),
+        ))]),
+        MockTurn::content(["Dispatched 1 intent."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "search_code",
+            "s1",
+            json!({"needle": "eval("}),
+        ))]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_spill",
+            "bad_spill",
+            json!({"name": "../sekiwake.db"}),
+        ))]),
+        MockTurn::content(["Worker done."]),
+    ]);
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo.clone(),
+            goal: "Verify spill and budget".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model: spill_model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 1,
+            limit_turns: 16,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Confirm a spill file was created with all 70 hits and can be read via Store::read_spill,
+    // while traversal names are rejected.
+    let spill_dir = data.join("spill").join(format!("run_{}", summary.run_id));
+    let spill_files: Vec<String> = fs::read_dir(&spill_dir)
+        .expect("spill dir should exist")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(spill_files.len(), 1, "expected 1 search_code spill file");
+    let spilled = store.read_spill(summary.run_id, &spill_files[0]).unwrap();
+    assert_eq!(spilled.lines().count(), 70);
+    assert!(spilled.contains("sink_70"));
+    assert!(store.read_spill(summary.run_id, "../sekiwake.db").is_err());
+
+    // 4. Single-source FindingQuality & live on-disk staleness contract.
+    let (target_id, goal_id): (i64, i64) = store
+        .with_conn(|conn| {
+            let tid: i64 = conn
+                .query_row(
+                    "SELECT target_id FROM runs WHERE id = ?1",
+                    [summary.run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let gid: i64 = conn
+                .query_row(
+                    "SELECT id FROM exploration_nodes WHERE run_id = ?1 AND kind = 'goal' LIMIT 1",
+                    [summary.run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            Ok((tid, gid))
+        })
+        .unwrap();
+    let saved = record_finding(
+        &store,
+        NewFinding {
+            run_id: summary.run_id,
+            target_id,
+            parent_node_id: goal_id,
+            worker: "w1",
+            repo_root: &repo,
+            vuln_class: "code_injection",
+            name: "eval on user_1",
+            severity: "critical",
+            summary: "user_1 reaches eval()",
+            counterevidence: "checked src/sinks.js; no validation",
+            file_path: "src/sinks.js",
+            line_start: 1,
+            line_end: 2,
+            report_md: "eval(user_1)",
+            force_register: false,
+        },
+    )
+    .unwrap();
+
+    // Initially unverified & fresh on disk.
+    let d1 = list_findings_detailed(&store, summary.run_id).unwrap();
+    assert_eq!(d1[0].quality.verification_state, "unverified");
+    assert!(!d1[0].quality.stale_on_disk);
+    assert!(format_quality_badge(&d1[0].quality).contains("state: unverified"));
+
+    // After reproduced verification -> verified & fresh.
+    record_verification(
+        &store,
+        saved.id,
+        "static_falsifier",
+        "reproduced",
+        "still present",
+    )
+    .unwrap();
+    let d2 = list_findings_detailed(&store, summary.run_id).unwrap();
+    assert_eq!(d2[0].quality.verification_state, "verified");
+    assert!(!d2[0].quality.stale_on_disk);
+
+    // Edit lines 1-2 on disk -> single-source quality immediately flips to stale!
+    fs::write(
+        repo.join("src/sinks.js"),
+        "const sink_1 = safeParse(user_1);\nconst sink_2 = safeParse(user_2);\n",
+    )
+    .unwrap();
+    let d3 = list_findings_detailed(&store, summary.run_id).unwrap();
+    assert_eq!(d3[0].quality.verification_state, "stale");
+    assert!(d3[0].quality.stale_on_disk);
+    assert!(format_quality_badge(&d3[0].quality).contains("STALE:"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr1_ui_csrf_guard_and_monotonic_verification() {
+    use sekiwake::finding::{
+        NewFinding, VerificationInput, apply_verification, list_findings_detailed, record_finding,
+    };
+    use sekiwake::interface::validate_ui_request_headers;
+
+    // 1. UI Host/Origin/Sec-Fetch-Site CSRF guard.
+    assert!(
+        validate_ui_request_headers(
+            "GET",
+            &[("host".to_owned(), "127.0.0.1:7777".to_owned())],
+            7777
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_ui_request_headers(
+            "POST",
+            &[
+                ("host".to_owned(), "localhost:7777".to_owned()),
+                ("origin".to_owned(), "http://localhost:7777".to_owned()),
+                ("sec-fetch-site".to_owned(), "same-origin".to_owned()),
+            ],
+            7777
+        )
+        .is_ok()
+    );
+    assert!(validate_ui_request_headers("GET", &[], 7777).is_err());
+    assert!(
+        validate_ui_request_headers(
+            "GET",
+            &[("host".to_owned(), "127.0.0.1.evil.test:7777".to_owned())],
+            7777
+        )
+        .is_err()
+    );
+    assert!(
+        validate_ui_request_headers(
+            "POST",
+            &[
+                ("host".to_owned(), "127.0.0.1:7777".to_owned()),
+                ("origin".to_owned(), "https://evil.example".to_owned()),
+            ],
+            7777
+        )
+        .is_err()
+    );
+    assert!(
+        validate_ui_request_headers(
+            "POST",
+            &[
+                ("host".to_owned(), "127.0.0.1:7777".to_owned()),
+                ("sec-fetch-site".to_owned(), "cross-site".to_owned()),
+            ],
+            7777
+        )
+        .is_err()
+    );
+
+    // 2. Monotonic apply_verification state machine.
+    let root = temp_dir("pr1-monotonic");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.js"), "eval(req.query.x);\n").unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    let (run_id, goal_id): (i64, i64) = store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id, goal, model, provider, limit_turns) VALUES (?1, 'g', 'm', 'p', 10)",
+                [indexed.target_id],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                [rid],
+            )
+            .unwrap();
+            Ok((rid, conn.last_insert_rowid()))
+        })
+        .unwrap();
+    let saved = record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id: indexed.target_id,
+            parent_node_id: goal_id,
+            worker: "w1",
+            repo_root: &repo,
+            vuln_class: "code_injection",
+            name: "eval bug",
+            severity: "critical",
+            summary: "eval",
+            counterevidence: "no sanitizer",
+            file_path: "src/a.js",
+            line_start: 1,
+            line_end: 1,
+            report_md: "eval(req.query.x)",
+            force_register: false,
+        },
+    )
+    .unwrap();
+
+    // live_url and digital_twin MUST refuse to write disproved.
+    assert!(
+        apply_verification(
+            &store,
+            VerificationInput {
+                finding_id: saved.id,
+                mode: "live_url",
+                verdict: "disproved",
+                notes: "should fail",
+                twin_spec_json: "{}",
+                promote_executed: false,
+            }
+        )
+        .is_err()
+    );
+
+    // live_url reproduced with promote_executed raises proof_level -> executed and status -> verified.
+    apply_verification(
+        &store,
+        VerificationInput {
+            finding_id: saved.id,
+            mode: "live_url",
+            verdict: "reproduced",
+            notes: "3/3 nonce oracle passed",
+            twin_spec_json: r#"{"oracle":"computed"}"#,
+            promote_executed: true,
+        },
+    )
+    .unwrap();
+    let d1 = list_findings_detailed(&store, run_id).unwrap();
+    assert_eq!(d1[0].proof_level, "executed");
+    assert_eq!(d1[0].verification_status, "verified");
+
+    // Subsequent inconclusive or blocked NEVER downgrades executed or verified.
+    for v in ["inconclusive", "blocked"] {
+        apply_verification(
+            &store,
+            VerificationInput {
+                finding_id: saved.id,
+                mode: "live_url",
+                verdict: v,
+                notes: "transient issue",
+                twin_spec_json: "{}",
+                promote_executed: false,
+            },
+        )
+        .unwrap();
+        let d = list_findings_detailed(&store, run_id).unwrap();
+        assert_eq!(d[0].proof_level, "executed");
+        assert_eq!(d[0].verification_status, "verified");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pr2_target_gate_blocks_escapes_and_enforces_single_chokepoint() {
+    use sekiwake::governance::{CredentialVault, ProbeRequest, admit_url, send_probe};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Strict URL admission (zero DNS resolution on loopback).
+    assert!(admit_url("http://127.0.0.1:3000", &[]).is_ok());
+    assert!(admit_url("http://[::1]:3000", &[]).is_ok());
+    assert!(admit_url("http://localhost:3000", &[]).is_ok());
+    for bad in [
+        "https://127.0.0.1:3000",
+        "http://127.1:3000",
+        "http://0x7f000001:3000",
+        "http://localhost.evil.com:3000",
+        "http://169.254.169.254",
+        "http://user@127.0.0.1:3000",
+        "http://127.0.0.1:3000/api",
+        "http://127.0.0.1:3000?x=1",
+    ] {
+        assert!(admit_url(bad, &[]).is_err(), "must reject {bad}");
+    }
+
+    // 2. Two local listeners: target sends 302 -> trap; trap must get ZERO connections,
+    //    and Authorization + Set-Cookie must be redacted in stored headers.
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_port = trap_listener.local_addr().unwrap().port();
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_hits_bg = trap_hits.clone();
+    let trap_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = trap_listener.accept().await {
+            trap_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrap")
+                .await;
+        }
+    });
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/steal\r\nSet-Cookie: sid=super_secret_cookie\r\nContent-Length: 8\r\n\r\nredirect"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+        }
+    });
+
+    let scoped = admit_url(&format!("http://127.0.0.1:{target_port}"), &[]).unwrap();
+    let mut vault = CredentialVault::default();
+    vault.insert("user_a", "Authorization", "Bearer top_secret_jwt_123");
+
+    // Reject CRLF, absolute-form URL, and Host header override.
+    assert!(
+        send_probe(
+            &scoped,
+            &ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/ok\r\nX-Injected: 1".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            &vault,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        send_probe(
+            &scoped,
+            &ProbeRequest {
+                method: "GET".to_owned(),
+                path: "http://127.0.0.1/abs".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            &vault,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        send_probe(
+            &scoped,
+            &ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/ok".to_owned(),
+                headers: vec![("Host".to_owned(), "evil.test".to_owned())],
+                body: String::new(),
+                cred_ref: None,
+            },
+            &vault,
+        )
+        .await
+        .is_err()
+    );
+
+    let ex = send_probe(
+        &scoped,
+        &ProbeRequest {
+            method: "GET".to_owned(),
+            path: "/redirect".to_owned(),
+            headers: vec![("Accept".to_owned(), "application/json".to_owned())],
+            body: String::new(),
+            cred_ref: Some("user_a".to_owned()),
+        },
+        &vault,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ex.status, 302);
+    assert_eq!(ex.location, format!("http://127.0.0.1:{trap_port}/steal"));
+    assert!(ex.req_head_redacted.contains("Authorization: [REDACTED]"));
+    assert!(!ex.req_head_redacted.contains("top_secret_jwt_123"));
+    assert!(ex.resp_head_redacted.contains("Set-Cookie: [REDACTED]"));
+    assert!(!ex.resp_head_redacted.contains("super_secret_cookie"));
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "target_gate must NEVER follow 3xx redirects"
+    );
+    target_task.abort();
+    trap_task.abort();
+
+    // 3. Static architectural choke-point invariant: TcpStream::connect and Command::new
+    //    may only appear in approved governance / surface files.
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut rs_files = Vec::new();
+    collect_rs(&manifest_dir.join("src"), &mut rs_files);
+    for p in rs_files {
+        let rel = p
+            .strip_prefix(&manifest_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(&p).unwrap();
+        if text.contains("TcpStream::connect") {
+            assert_eq!(
+                rel, "src/governance/target_gate.rs",
+                "TcpStream::connect forbidden outside target_gate.rs (found in {rel})"
+            );
+        }
+        if text.contains("Command::new") {
+            assert!(
+                matches!(
+                    rel.as_str(),
+                    "src/surface/codeql.rs" | "src/governance/sandbox.rs"
+                ),
+                "Command::new forbidden outside allowlisted files (found in {rel})"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pr3_rust_nonce_oracles_and_live_verifier_end_to_end() {
+    use sekiwake::finding::{
+        DEFAULT_PROOF_REPLAYS, ProofOracle, ProofSpec, execute_and_judge_proof,
+        list_findings_detailed, replay_saved_proof, to_judge_findings_with_store,
+    };
+    use sekiwake::governance::{CredentialVault, ProbeRequest, admit_url};
+    use sekiwake::investigation::{ProofLane, classify_finding_lane};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let root = temp_dir("pr3-live-proof");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"mock-target-app\",\n  \"version\": \"1.0.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/eval.js"),
+        "app.get('/eval', (req, res) => res.send(String(eval(req.query.expr))));\n",
+    )
+    .unwrap();
+
+    // Local mock vulnerable HTTP server supporting:
+    // - /always500 (always returns HTTP 500 — must NEVER yield reproduced)
+    // - /eval?expr=A*B (computes integer multiplication A*B)
+    // - /read?f=package.json (returns package.json contents)
+    // - /redir?to=... (returns 302 Location: <to>)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pkg_bytes = fs::read_to_string(repo.join("package.json")).unwrap();
+    let srv_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let pkg = pkg_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if target_path.starts_with("/always500") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nerror"
+                        .to_owned()
+                } else if let Some(expr) = target_path.strip_prefix("/eval?expr=") {
+                    let body = if let Some((a, b)) = expr.split_once('*') {
+                        match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(x), Ok(y)) => format!("result={}", x * y),
+                            _ => "result=invalid".to_owned(),
+                        }
+                    } else {
+                        format!("echo={expr}")
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if target_path == "/read?f=package.json" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{pkg}",
+                        pkg.len()
+                    )
+                } else if target_path.starts_with("/read") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_owned()
+                } else if let Some(to) = target_path.strip_prefix("/redir?to=") {
+                    if to.starts_with("http") {
+                        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone".to_owned()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let scoped = admit_url(&format!("http://127.0.0.1:{port}"), &[]).unwrap();
+    let vault = CredentialVault::default();
+
+    // 1. Generic 500 endpoint MUST NEVER yield reproduced.
+    let res500 = execute_and_judge_proof(
+        &scoped,
+        &repo,
+        &ProofSpec {
+            oracle: ProofOracle::Computed,
+            auth_sessions: vec![],
+            jwt_sessions: vec![],
+            setup: None,
+            control: ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/always500?x=1".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            probe: ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/always500?x={{A}}*{{B}}".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            rationale: "500 must not count".to_owned(),
+        },
+        &vault,
+        DEFAULT_PROOF_REPLAYS,
+    )
+    .await;
+    assert!(!res500.reproduced, "500 response must never be reproduced");
+
+    // 2. RepoFile and RedirectTarget oracles pass 3/3 fresh-nonce replays.
+    let res_file = execute_and_judge_proof(
+        &scoped,
+        &repo,
+        &ProofSpec {
+            oracle: ProofOracle::RepoFile {
+                file_path: "package.json".to_owned(),
+            },
+            auth_sessions: vec![],
+            jwt_sessions: vec![],
+            setup: None,
+            control: ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/read?f=missing.txt".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            probe: ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/read?f=package.json".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            rationale: "reads package.json".to_owned(),
+        },
+        &vault,
+        DEFAULT_PROOF_REPLAYS,
+    )
+    .await;
+    assert!(res_file.reproduced && res_file.passed_replays == 3);
+
+    let res_redir = execute_and_judge_proof(
+        &scoped,
+        &repo,
+        &ProofSpec {
+            oracle: ProofOracle::RedirectTarget,
+            auth_sessions: vec![],
+            jwt_sessions: vec![],
+            setup: None,
+            control: ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/redir?to=/home".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            probe: ProbeRequest {
+                method: "GET".to_owned(),
+                path: "/redir?to={{REDIRECT_URL}}".to_owned(),
+                headers: vec![],
+                body: String::new(),
+                cred_ref: None,
+            },
+            rationale: "open redirect".to_owned(),
+        },
+        &vault,
+        DEFAULT_PROOF_REPLAYS,
+    )
+    .await;
+    assert!(res_redir.reproduced && res_redir.passed_replays == 3);
+
+    // 2b. Verify pure-Rust JWT HS256 / alg:none signing and Cookie-mapped vault delivery.
+    fs::write(repo.join("jwt.pub"), "test-public-key-bytes").unwrap();
+    let mut jwt_vault = CredentialVault::default();
+    sekiwake::finding::populate_jwt_session(
+        &repo,
+        &sekiwake::finding::JwtTokenStep {
+            cred_ref: "jwt_hs".to_owned(),
+            alg: "HS256".to_owned(),
+            key_repo_path: Some("jwt.pub".to_owned()),
+            claims_json: r#"{"role":"admin"}"#.to_owned(),
+        },
+        &mut jwt_vault,
+    )
+    .unwrap();
+    let hs_headers = jwt_vault.resolve_headers("jwt_hs").unwrap();
+    assert_eq!(hs_headers[0].0, "Authorization");
+    let hs_tok = hs_headers[0].1.strip_prefix("Bearer ").unwrap();
+    assert_eq!(hs_tok.split('.').count(), 3);
+    let cookie_headers = jwt_vault.resolve_headers("cookie:token:jwt_hs").unwrap();
+    assert_eq!(cookie_headers[0].0, "Cookie");
+    assert_eq!(cookie_headers[0].1, format!("token={hs_tok}"));
+
+    sekiwake::finding::populate_jwt_session(
+        &repo,
+        &sekiwake::finding::JwtTokenStep {
+            cred_ref: "jwt_none".to_owned(),
+            alg: "none".to_owned(),
+            key_repo_path: None,
+            claims_json: r#"{"role":"admin"}"#.to_owned(),
+        },
+        &mut jwt_vault,
+    )
+    .unwrap();
+    let none_tok = jwt_vault.resolve_headers("jwt_none").unwrap()[0]
+        .1
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_owned();
+    assert!(none_tok.ends_with('.'));
+
+    // 3. Full end-to-end run_review with live_url + fake_model -> promotes finding to executed,
+    //    embeds Executed Proof into judge report, and replays deterministically at $0 LLM cost!
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({
+                "scope_paths": "routes/eval.js",
+                "summary": "Audit eval route",
+                "rationale": "Dynamic eval"
+            }),
+        ))]),
+        MockTurn::content(["Dispatched 1 intent."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "record_finding",
+            "rf1",
+            json!({
+                "vuln_class": "code_injection",
+                "name": "eval injection on /eval",
+                "severity": "critical",
+                "file_path": "routes/eval.js",
+                "line_start": 1,
+                "line_end": 1,
+                "counterevidence": "Checked routes/eval.js; req.query.expr passed straight to eval().",
+                "summary": "req.query.expr reaches eval()",
+                "report_md": "Unsanitized expression reaches eval()."
+            }),
+        ))]),
+        MockTurn::content(["Worker done."]),
+        // Live verifier agent submits differential Computed ProofSpec:
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "submit_proof_spec",
+            "lv1",
+            json!({
+                "oracle_kind": "computed",
+                "probe_method": "GET",
+                "probe_path": "/eval?expr={{A}}*{{B}}",
+                "control_method": "GET",
+                "control_path": "/eval?expr=benign",
+                "rationale": "Evaluates A*B server-side"
+            }),
+        ))]),
+        MockTurn::content(["Executed proof verified."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo.clone(),
+            goal: "Verify Phase 1 live --url proof".to_owned(),
+            model_id: "claude-haiku-5-5".to_owned(),
+            provider_name: "anthropic".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 1,
+            limit_turns: 16,
+            budget: RunBudget::default(),
+            live_url: Some(scoped.clone()),
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.findings.len(), 1);
+    assert_eq!(
+        classify_finding_lane(&summary.findings[0]),
+        ProofLane::LiveHttp
+    );
+    assert_eq!(summary.findings[0].proof_level, "executed");
+    let detailed = list_findings_detailed(&store, summary.run_id).unwrap();
+    assert_eq!(detailed[0].proof_level, "executed");
+    assert_eq!(detailed[0].verification_status, "verified");
+
+    let judge_rows = to_judge_findings_with_store(&store, &summary.findings);
+    assert!(
+        judge_rows[0].report.contains("Executed Proof:"),
+        "expected Executed Proof block in judge output: {}",
+        judge_rows[0].report
+    );
+
+    // 4. Deterministic $0 replay from saved ProofSpec in SQLite!
+    let replayed = replay_saved_proof(&store, summary.findings[0].id, &scoped, &repo)
+        .await
+        .unwrap();
+    assert!(replayed.reproduced && replayed.passed_replays == 3);
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr5_to_7_sandbox_argv_tar_symlink_strip_closure_and_offline_module_twin() {
+    use sekiwake::finding::{NewFinding, list_findings_detailed, record_finding};
+    use sekiwake::governance::{TwinOutput, admit_sandbox, build_sandbox_argv, build_tar_archive};
+    use sekiwake::investigation::{
+        commit_twin_proof, compute_local_closure, judge_c_sanitizer_twin, judge_foundry_twin,
+        run_offline_node_module_twin,
+    };
+
+    // 1. Pure closed argv invariants (no Docker needed).
+    let argv = build_sandbox_argv(
+        "sekiwake-test-1",
+        "node:24-alpine",
+        512,
+        64,
+        64,
+        &["sh", "-c", "true"],
+    );
+    assert!(argv.contains(&"--network".to_owned()) && argv.contains(&"none".to_owned()));
+    assert!(argv.contains(&"--read-only".to_owned()));
+    assert!(argv.contains(&"--cap-drop".to_owned()) && argv.contains(&"ALL".to_owned()));
+    assert!(argv.contains(&"no-new-privileges:true".to_owned()));
+    for forbidden in [
+        "-v",
+        "--volume",
+        "--mount",
+        "--privileged",
+        "-p",
+        "--publish",
+        "-e",
+    ] {
+        assert!(
+            !argv.iter().any(|a| a == forbidden),
+            "forbidden flag {forbidden} appeared in sandbox argv"
+        );
+    }
+
+    // 2. Tar-over-stdin staging drops symlinks and computes transitive local module closure.
+    let root = temp_dir("pr5-twin");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::create_dir_all(repo.join("lib")).unwrap();
+    fs::write(
+        repo.join("lib/calc.mjs"),
+        "export function runExpr(expr) { return String(eval(expr)); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/eval.mjs"),
+        "import { runExpr } from '../lib/calc.mjs';\nexport function handle(x) { return runExpr(x); }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("routes/unrelated.mjs"), "export const x = 1;\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/passwd", repo.join("routes/evil_link.mjs")).unwrap();
+    }
+
+    let indexed = vec![
+        "lib/calc.mjs".to_owned(),
+        "routes/eval.mjs".to_owned(),
+        "routes/unrelated.mjs".to_owned(),
+        "routes/evil_link.mjs".to_owned(),
+    ];
+    let closure = compute_local_closure(&repo, "routes/eval.mjs", &indexed, 16);
+    assert!(closure.contains(&"routes/eval.mjs".to_owned()));
+    assert!(closure.contains(&"lib/calc.mjs".to_owned()));
+    assert!(!closure.contains(&"routes/unrelated.mjs".to_owned()));
+
+    let (tar, count) = build_tar_archive(
+        &repo,
+        &[
+            "routes/eval.mjs".to_owned(),
+            "routes/evil_link.mjs".to_owned(),
+        ],
+        &[("poc.txt", b"hello")],
+    )
+    .unwrap();
+    // evil_link.mjs is a symlink -> dropped (confine_path or symlink_metadata), only eval.mjs + poc.txt remain!
+    assert_eq!(count, 2, "symlink must never be staged into tar");
+    assert!(!String::from_utf8_lossy(&tar).contains("root:x:0:0"));
+
+    // 3. Pure-Rust C sanitizer & Foundry twin judges.
+    let (c_ok, _) = judge_c_sanitizer_twin(
+        "src/parser.c",
+        &TwinOutput {
+            exit_code: 1,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4012 in parse src/parser.c:42\n".to_owned(),
+        },
+        &TwinOutput {
+            exit_code: 0,
+            timed_out: false,
+            stdout: "ok".to_owned(),
+            stderr: String::new(),
+        },
+    );
+    assert!(c_ok);
+
+    let (f_ok, _) = judge_foundry_twin(
+        &TwinOutput {
+            exit_code: 0,
+            timed_out: false,
+            stdout: "[PASS] test_probe() (gas: 12000)\n".to_owned(),
+            stderr: String::new(),
+        },
+        Some(&TwinOutput {
+            exit_code: 1,
+            timed_out: false,
+            stdout: "[FAIL] test_probe()\n".to_owned(),
+            stderr: String::new(),
+        }),
+        &TwinOutput {
+            exit_code: 0,
+            timed_out: false,
+            stdout: "[PASS] test_benign() (gas: 8000)\n".to_owned(),
+            stderr: String::new(),
+        },
+    );
+    assert!(f_ok);
+
+    // 4. Live offline --network none Node Module Twin test (runs when Docker/Colima is active;
+    //    gracefully skips if no Docker engine is present on CI).
+    if let Ok(admitted) = admit_sandbox(Some("node:24-alpine")) {
+        let harness = r#"
+import fs from 'node:fs';
+import { handle } from './routes/eval.mjs';
+const inp = fs.readFileSync(process.argv[2], 'utf8').trim();
+console.log('OUT=' + handle(inp));
+"#;
+        let (ok, reason, probe_out, ctrl_out) = run_offline_node_module_twin(
+            &admitted,
+            &repo,
+            &closure,
+            harness,
+            "1009*1013",
+            "'benign'",
+            "1022117",
+        )
+        .unwrap();
+        assert!(ok, "expected offline module twin proof, got: {reason}");
+
+        let store = Store::open(&data).unwrap();
+        let idx = index_repo(&store, &repo).unwrap();
+        let (run_id, goal_id): (i64, i64) = store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO runs(target_id, goal, model, provider, limit_turns) VALUES (?1, 'g', 'm', 'p', 10)",
+                    [idx.target_id],
+                )
+                .unwrap();
+                let rid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                    [rid],
+                )
+                .unwrap();
+                Ok((rid, conn.last_insert_rowid()))
+            })
+            .unwrap();
+        let saved = record_finding(
+            &store,
+            NewFinding {
+                run_id,
+                target_id: idx.target_id,
+                parent_node_id: goal_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "code_injection",
+                name: "eval in calc.mjs",
+                severity: "critical",
+                summary: "eval",
+                counterevidence: "no sanitizer",
+                file_path: "lib/calc.mjs",
+                line_start: 1,
+                line_end: 1,
+                report_md: "eval(expr)",
+                force_register: false,
+            },
+        )
+        .unwrap();
+        commit_twin_proof(
+            &store,
+            saved.id,
+            "module_http",
+            r#"{"recipe":"module_http"}"#,
+            &probe_out,
+            &ctrl_out,
+            ok,
+            &reason,
+        )
+        .unwrap();
+        let det = list_findings_detailed(&store, run_id).unwrap();
+        assert_eq!(det[0].proof_level, "executed");
+        assert_eq!(det[0].verification_status, "verified");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn twin_verifier_authoring_loop_and_blocked_fallback() {
+    use sekiwake::finding::{NewFinding, list_findings_detailed, record_finding};
+    use sekiwake::governance::{admit_sandbox, has_local_image};
+    use sekiwake::investigation::{
+        DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
+        TwinVerifyConfig, verify_existing_run_twin,
+    };
+
+    let root = temp_dir("twin-loop");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("lib")).unwrap();
+    fs::create_dir_all(repo.join("routes")).unwrap();
+
+    fs::write(
+        repo.join("src/Vault.sol"),
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Vault {\n  mapping(address => uint256) public bal;\n  function deposit() external payable { bal[msg.sender] += msg.value; }\n  function drain(address to) external { payable(to).transfer(address(this).balance); }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/parser.c"),
+        "#include <string.h>\nint parse_input(const char *src) {\n  char buf[8];\n  strcpy(buf, src);\n  return (int)buf[0];\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("lib/calc.mjs"),
+        "export function runExpr(expr) { return String(eval(expr)); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/eval.mjs"),
+        "import { runExpr } from '../lib/calc.mjs';\nexport function handle(x) { return runExpr(x); }\n",
+    )
+    .unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+
+    // Helper to seed a run + goal node.
+    let seed_run = || -> (i64, i64) {
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO runs(target_id, goal, model, provider, limit_turns) VALUES (?1, 'twin-test', 'fake', 'anthropic', 10)",
+                    [indexed.target_id],
+                )
+                .unwrap();
+                let rid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                    [rid],
+                )
+                .unwrap();
+                Ok((rid, conn.last_insert_rowid()))
+            })
+            .unwrap()
+    };
+
+    // 1. Blocked fallback when required image is missing: records verdict = "blocked" cleanly,
+    //    returns Ok without erroring, spends zero LLM turns, and never falls back to host execution.
+    let (blocked_run_id, blocked_goal_id) = seed_run();
+    record_finding(
+        &store,
+        NewFinding {
+            run_id: blocked_run_id,
+            target_id: indexed.target_id,
+            parent_node_id: blocked_goal_id,
+            worker: "w1",
+            repo_root: &repo,
+            vuln_class: "buffer_overflow",
+            name: "Stack overflow in parse_input",
+            severity: "critical",
+            summary: "strcpy copies unbounded src into 8-byte stack buffer",
+            counterevidence: "Checked src/parser.c; no length bound before strcpy.",
+            file_path: "src/parser.c",
+            line_start: 2,
+            line_end: 5,
+            report_md: "Unbounded strcpy into stack buffer.",
+            force_register: false,
+        },
+    )
+    .unwrap();
+
+    let missing_cfg = TwinVerifyConfig {
+        c_image: "sekiwake-nonexistent-test:missing".to_owned(),
+        foundry_image: "sekiwake-nonexistent-foundry:missing".to_owned(),
+        node_image: "sekiwake-nonexistent-node:missing".to_owned(),
+    };
+    let blocked_summary = verify_existing_run_twin(
+        &store,
+        blocked_run_id,
+        &repo,
+        "claude-haiku-5-5",
+        fake_model([]),
+        &missing_cfg,
+        RunBudget::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_summary.blocked, 1);
+    assert_eq!(blocked_summary.attempted, 0);
+    assert_eq!(blocked_summary.executed_proofs, 0);
+    let det_blocked = list_findings_detailed(&store, blocked_run_id).unwrap();
+    assert_eq!(det_blocked[0].proof_level, "source_trace");
+    assert_eq!(det_blocked[0].verification_status, "blocked");
+    assert_eq!(det_blocked[0].verifications[0].mode, "digital_twin");
+    assert_eq!(det_blocked[0].verifications[0].verdict, "blocked");
+
+    // 2. Real offline Node Module Twin authoring loop (runs when Docker + node:24-alpine exist).
+    if has_local_image(DEFAULT_TWIN_NODE_IMAGE)
+        && admit_sandbox(Some(DEFAULT_TWIN_NODE_IMAGE)).is_ok()
+    {
+        let (node_run_id, node_goal_id) = seed_run();
+        record_finding(
+            &store,
+            NewFinding {
+                run_id: node_run_id,
+                target_id: indexed.target_id,
+                parent_node_id: node_goal_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "code_injection",
+                name: "eval injection in routes/eval.mjs",
+                severity: "critical",
+                summary: "Untrusted expression reaches eval() in lib/calc.mjs",
+                counterevidence: "Checked routes/eval.mjs and lib/calc.mjs; no validation.",
+                file_path: "routes/eval.mjs",
+                line_start: 1,
+                line_end: 2,
+                report_md: "handle(x) delegates directly to eval(expr).",
+                force_register: false,
+            },
+        )
+        .unwrap();
+
+        let node_model = fake_model([
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "find_definition",
+                "t1",
+                json!({"symbol": "runExpr"}),
+            ))]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "submit_node_module_harness",
+                "t2",
+                json!({
+                    "harness_mjs": "import fs from 'node:fs';\nimport { handle } from './routes/eval.mjs';\nconst inp = fs.readFileSync(process.argv[2], 'utf8').trim();\nconsole.log('OUT=' + handle(inp));\n",
+                    "probe_expr": "{{A}}*{{B}}",
+                    "control_expr": "'benign'",
+                    "rationale": "Evaluates Rust-minted prime product offline"
+                }),
+            ))]),
+            MockTurn::content(["Offline node module proof verified."]),
+        ]);
+
+        let node_summary = verify_existing_run_twin(
+            &store,
+            node_run_id,
+            &repo,
+            "claude-haiku-5-5",
+            node_model,
+            &TwinVerifyConfig::default(),
+            RunBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node_summary.attempted, 1);
+        assert_eq!(node_summary.executed_proofs, 1);
+        assert_eq!(node_summary.blocked, 0);
+
+        let det_node = list_findings_detailed(&store, node_run_id).unwrap();
+        assert_eq!(det_node[0].proof_level, "executed");
+        assert_eq!(det_node[0].verification_status, "verified");
+        assert_eq!(det_node[0].verifications[0].mode, "digital_twin");
+        assert_eq!(det_node[0].verifications[0].verdict, "reproduced");
+
+        // Zero-cost ($0) deterministic replay with newly minted primes.
+        let node_replays = sekiwake::investigation::replay_run_twins(
+            &store,
+            node_run_id,
+            &repo,
+            &TwinVerifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node_replays.len(), 1);
+        assert!(node_replays[0].reproduced, "{:?}", node_replays[0]);
+    }
+
+    // 3. Real offline C/ASan Twin authoring loop (runs when sekiwake-c-asan:local is built).
+    if has_local_image(DEFAULT_TWIN_C_IMAGE) && admit_sandbox(Some(DEFAULT_TWIN_C_IMAGE)).is_ok() {
+        let (c_run_id, c_goal_id) = seed_run();
+        record_finding(
+            &store,
+            NewFinding {
+                run_id: c_run_id,
+                target_id: indexed.target_id,
+                parent_node_id: c_goal_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "buffer_overflow",
+                name: "Stack buffer overflow in parse_input",
+                severity: "critical",
+                summary: "strcpy copies unbounded src into 8-byte stack buffer",
+                counterevidence: "Checked src/parser.c; no bounds check before strcpy.",
+                file_path: "src/parser.c",
+                line_start: 2,
+                line_end: 5,
+                report_md: "Unbounded strcpy into stack buffer.",
+                force_register: false,
+            },
+        )
+        .unwrap();
+
+        let c_model = fake_model([
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "submit_c_harness",
+                "c1",
+                json!({
+                    "harness_c": "#include <stdio.h>\n#include <stdlib.h>\nint parse_input(const char *src);\nint main(int argc, char **argv) {\n  FILE *f = fopen(argv[1], \"rb\");\n  if (!f) return 2;\n  char in[256] = {0};\n  size_t n = fread(in, 1, sizeof(in) - 1, f);\n  in[n] = '\\0';\n  fclose(f);\n  parse_input(in);\n  return 0;\n}\n",
+                    "probe_input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "control_input": "ok",
+                    "target_files_csv": "src/parser.c",
+                    "rationale": "Triggers stack-buffer-overflow in src/parser.c via 32-byte input"
+                }),
+            ))]),
+            MockTurn::content(["Offline C ASan proof verified."]),
+        ]);
+
+        let c_summary = verify_existing_run_twin(
+            &store,
+            c_run_id,
+            &repo,
+            "claude-haiku-5-5",
+            c_model,
+            &TwinVerifyConfig::default(),
+            RunBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_summary.attempted, 1);
+        assert_eq!(c_summary.executed_proofs, 1);
+        assert_eq!(c_summary.blocked, 0);
+
+        let det_c = list_findings_detailed(&store, c_run_id).unwrap();
+        assert_eq!(det_c[0].proof_level, "executed");
+        assert_eq!(det_c[0].verification_status, "verified");
+        assert_eq!(det_c[0].verifications[0].mode, "digital_twin");
+        assert_eq!(det_c[0].verifications[0].verdict, "reproduced");
+
+        // Zero-cost ($0) deterministic replay of saved C/ASan harness.
+        let c_replays = sekiwake::investigation::replay_run_twins(
+            &store,
+            c_run_id,
+            &repo,
+            &TwinVerifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_replays.len(), 1);
+        assert!(c_replays[0].reproduced, "{:?}", c_replays[0]);
+
+        // 3b. Real offline multi-file C/ASan project build (Makefile preset + hex input + $0 replay).
+        let proj_repo = root.join("c-proj-repo");
+        fs::create_dir_all(proj_repo.join("src")).unwrap();
+        fs::write(
+            proj_repo.join("Makefile"),
+            "all:\n\t$(CC) $(CFLAGS) -o app src/main.c src/parser.c $(LDFLAGS)\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_repo.join("src/parser.c"),
+            "#include <string.h>\nint parse_input(const char *src) {\n  char buf[8];\n  strcpy(buf, src);\n  return (int)buf[0];\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_repo.join("src/main.c"),
+            "#include <stdio.h>\nint parse_input(const char *src);\nint main(int argc, char **argv) {\n  FILE *f = fopen(argv[1], \"rb\");\n  if (!f) return 2;\n  char in[256] = {0};\n  size_t n = fread(in, 1, sizeof(in) - 1, f);\n  in[n] = '\\0';\n  fclose(f);\n  parse_input(in);\n  return 0;\n}\n",
+        )
+        .unwrap();
+        let proj_indexed = sekiwake::surface::index_repo(&store, &proj_repo).unwrap();
+        let (proj_run_id, proj_goal_id) = store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO runs(target_id, commit_sha, goal, model, provider, limit_turns, status)
+                     VALUES (?1, 'proj-sha', 'twin proj', 'claude-haiku-5-5', 'anthropic', 10, 'completed')",
+                    [proj_indexed.target_id],
+                )
+                .map_err(|e| e.to_string())?;
+                let rid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                    [rid],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((rid, conn.last_insert_rowid()))
+            })
+            .unwrap();
+        record_finding(
+            &store,
+            NewFinding {
+                run_id: proj_run_id,
+                target_id: proj_indexed.target_id,
+                parent_node_id: proj_goal_id,
+                worker: "w1",
+                repo_root: &proj_repo,
+                vuln_class: "buffer_overflow",
+                name: "Stack buffer overflow in Makefile C project",
+                severity: "critical",
+                summary: "strcpy copies unbounded input into 8-byte buffer",
+                counterevidence: "Checked src/parser.c; no bounds check.",
+                file_path: "src/parser.c",
+                line_start: 4,
+                line_end: 4,
+                report_md: "Unbounded strcpy in multi-file C project.",
+                force_register: false,
+            },
+        )
+        .unwrap();
+        let proj_model = fake_model([
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "submit_c_project_test",
+                "cp1",
+                json!({
+                    "build_preset": "make",
+                    "binary_path": "app",
+                    "args_before_input": "",
+                    "probe_input": "4141414141414141414141414141414141414141414141414141414141414141",
+                    "control_input": "6f6b",
+                    "input_encoding": "hex",
+                    "rationale": "Triggers ASan stack-buffer-overflow in src/parser.c via Makefile build"
+                }),
+            ))]),
+            MockTurn::content(["Offline C project build proof verified."]),
+        ]);
+        let proj_summary = verify_existing_run_twin(
+            &store,
+            proj_run_id,
+            &proj_repo,
+            "claude-haiku-5-5",
+            proj_model,
+            &TwinVerifyConfig::default(),
+            RunBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proj_summary.executed_proofs, 1);
+        let proj_replays = sekiwake::investigation::replay_run_twins(
+            &store,
+            proj_run_id,
+            &proj_repo,
+            &TwinVerifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proj_replays.len(), 1);
+        assert!(proj_replays[0].reproduced, "{:?}", proj_replays[0]);
+    }
+
+    // 4. Real offline Foundry Twin authoring loop (runs when sekiwake-foundry:local is built).
+    if has_local_image(DEFAULT_TWIN_FOUNDRY_IMAGE)
+        && admit_sandbox(Some(DEFAULT_TWIN_FOUNDRY_IMAGE)).is_ok()
+    {
+        let (sol_run_id, sol_goal_id) = seed_run();
+        record_finding(
+            &store,
+            NewFinding {
+                run_id: sol_run_id,
+                target_id: indexed.target_id,
+                parent_node_id: sol_goal_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "access_control",
+                name: "Unprotected Vault.drain allows any caller to withdraw funds",
+                severity: "critical",
+                summary: "drain() lacks owner check and transfers full contract balance",
+                counterevidence: "Checked src/Vault.sol; drain() has no onlyOwner modifier.",
+                file_path: "src/Vault.sol",
+                line_start: 6,
+                line_end: 6,
+                report_md: "Anyone can call drain(to) and steal deposited ETH.",
+                force_register: false,
+            },
+        )
+        .unwrap();
+
+        let sol_model = fake_model([
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "submit_foundry_test",
+                "f1",
+                json!({
+                    "test_sol_name": "SekiwakePoC.t.sol",
+                    "test_sol_source": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\nimport \"../src/Vault.sol\";\ncontract SekiwakePoC {\n  receive() external payable {}\n  function test_benign() public {\n    Vault v = new Vault();\n    v.deposit{value: 1 ether}();\n    assert(address(v).balance == 1 ether);\n  }\n  function test_probe() public {\n    Vault v = new Vault();\n    v.deposit{value: 1 ether}();\n    v.drain(address(this));\n    assert(address(v).balance == 0);\n  }\n}\n",
+                    "rationale": "Demonstrates unauthorized drain of deposited balance offline"
+                }),
+            ))]),
+            MockTurn::content(["Offline Foundry proof verified."]),
+        ]);
+
+        let sol_summary = verify_existing_run_twin(
+            &store,
+            sol_run_id,
+            &repo,
+            "claude-haiku-5-5",
+            sol_model,
+            &TwinVerifyConfig::default(),
+            RunBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sol_summary.attempted, 1);
+        assert_eq!(sol_summary.executed_proofs, 1);
+        assert_eq!(sol_summary.blocked, 0);
+
+        let det_sol = list_findings_detailed(&store, sol_run_id).unwrap();
+        assert_eq!(det_sol[0].proof_level, "executed");
+        assert_eq!(det_sol[0].verification_status, "verified");
+        assert_eq!(det_sol[0].verifications[0].mode, "digital_twin");
+        assert_eq!(det_sol[0].verifications[0].verdict, "reproduced");
+
+        // Zero-cost ($0) deterministic replay of saved Foundry PoC.
+        let sol_replays = sekiwake::investigation::replay_run_twins(
+            &store,
+            sol_run_id,
+            &repo,
+            &TwinVerifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sol_replays.len(), 1);
+        assert!(sol_replays[0].reproduced, "{:?}", sol_replays[0]);
+
+        // 5. Verify the 5-read wrap-up hook cancels the 6th read before first submission,
+        // nudging the model into calling submit_foundry_test instead of exhausting turns.
+        let (cap_run_id, cap_goal_id) = seed_run();
+        record_finding(
+            &store,
+            NewFinding {
+                run_id: cap_run_id,
+                target_id: indexed.target_id,
+                parent_node_id: cap_goal_id,
+                worker: "w1",
+                repo_root: &repo,
+                vuln_class: "access_control",
+                name: "Unprotected Vault.drain read-cap test",
+                severity: "critical",
+                summary: "drain() lacks owner check",
+                counterevidence: "Checked src/Vault.sol; no onlyOwner.",
+                file_path: "src/Vault.sol",
+                line_start: 6,
+                line_end: 6,
+                report_md: "Anyone can drain Vault.",
+                force_register: false,
+            },
+        )
+        .unwrap();
+        let cap_model = fake_model([
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "read_file",
+                "r1",
+                json!({"file_path": "src/Vault.sol", "line_start": 1, "line_end": 10}),
+            ))]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "read_file",
+                "r2",
+                json!({"file_path": "src/Vault.sol", "line_start": 1, "line_end": 10}),
+            ))]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "read_file",
+                "r3",
+                json!({"file_path": "src/Vault.sol", "line_start": 1, "line_end": 10}),
+            ))]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "read_file",
+                "r4",
+                json!({"file_path": "src/Vault.sol", "line_start": 1, "line_end": 10}),
+            ))]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "read_file",
+                "r5",
+                json!({"file_path": "src/Vault.sol", "line_start": 1, "line_end": 10}),
+            ))]),
+            // 6th read triggers the wrap-up cancellation hook before submission:
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "read_file",
+                "r6",
+                json!({"file_path": "src/Vault.sol", "line_start": 1, "line_end": 10}),
+            ))]),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "submit_foundry_test",
+                "f_cap",
+                json!({
+                    "test_sol_name": "SekiwakePoC.t.sol",
+                    "test_sol_source": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\nimport \"../src/Vault.sol\";\ncontract SekiwakePoC {\n  receive() external payable {}\n  function test_benign() public {\n    Vault v = new Vault();\n    v.deposit{value: 1 ether}();\n    assert(address(v).balance == 1 ether);\n  }\n  function test_probe() public {\n    Vault v = new Vault();\n    v.deposit{value: 1 ether}();\n    v.drain(address(this));\n    assert(address(v).balance == 0);\n  }\n}\n",
+                    "rationale": "Submitted right after 5-read wrap-up nudge"
+                }),
+            ))]),
+            MockTurn::content(["Proved after read-cap wrap-up."]),
+        ]);
+        let cap_summary = verify_existing_run_twin(
+            &store,
+            cap_run_id,
+            &repo,
+            "claude-haiku-5-5",
+            cap_model,
+            &TwinVerifyConfig::default(),
+            RunBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cap_summary.executed_proofs, 1);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn sarif_210_export_and_ui_endpoint_preserve_triage_and_proof_metadata() {
+    use sekiwake::finding::{
+        NewFinding, VerificationInput, apply_verification, list_findings_detailed, record_finding,
+        to_sarif_json, update_finding_status,
+    };
+    use sekiwake::interface::handle_api_request;
+
+    let root = temp_dir("sarif-210");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(
+        repo.join("routes/login.js"),
+        "app.post('/login', (req, db) => {\n  return db.query('SELECT * FROM users WHERE u=' + req.body.user);\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/search.js"),
+        "app.get('/search', (req, db) => {\n  return db.query('SELECT * FROM items WHERE q=' + req.query.q);\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/debug.js"),
+        "app.get('/debug', (req, res) => {\n  res.json({ env: process.env.NODE_ENV });\n});\n",
+    )
+    .unwrap();
+
+    let store = Store::open(&data).unwrap();
+    let indexed = index_repo(&store, &repo).unwrap();
+    let (run_id, goal_id): (i64, i64) = store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id, goal, model, provider, limit_turns) VALUES (?1, 'sarif test', 'claude-haiku-5-5', 'anthropic', 10)",
+                [indexed.target_id],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')",
+                [rid],
+            )
+            .unwrap();
+            Ok((rid, conn.last_insert_rowid()))
+        })
+        .unwrap();
+
+    // 1. Critical SQLi promoted to executed proof.
+    let f1 = record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id: indexed.target_id,
+            parent_node_id: goal_id,
+            worker: "worker-1",
+            repo_root: &repo,
+            vuln_class: "sql_injection",
+            name: "Unsanitized SQL in login route",
+            severity: "critical",
+            summary: "req.body.user concatenated directly into SQL query",
+            counterevidence: "Checked routes/login.js; no parameterized query used.",
+            file_path: "routes/login.js",
+            line_start: 2,
+            line_end: 2,
+            report_md: "User input reaches db.query without binding.",
+            force_register: false,
+        },
+    )
+    .unwrap();
+    apply_verification(
+        &store,
+        VerificationInput {
+            finding_id: f1.id,
+            mode: "live_url",
+            verdict: "reproduced",
+            notes: "3/3 differential SQLi probes passed",
+            twin_spec_json: r#"{"oracle":"sql_auth_bypass"}"#,
+            promote_executed: true,
+        },
+    )
+    .unwrap();
+
+    // 2. Medium SQLi (same vuln_class -> tests rule dedup) triaged as false_positive.
+    let f2 = record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id: indexed.target_id,
+            parent_node_id: goal_id,
+            worker: "worker-2",
+            repo_root: &repo,
+            vuln_class: "sql_injection",
+            name: "Search query string interpolation",
+            severity: "medium",
+            summary: "req.query.q concatenated into items query",
+            counterevidence: "Checked routes/search.js; no escape helper in file.",
+            file_path: "routes/search.js",
+            line_start: 2,
+            line_end: 2,
+            report_md: "Query string interpolation in /search.",
+            force_register: false,
+        },
+    )
+    .unwrap();
+    update_finding_status(&store, f2.id, "false_positive").unwrap();
+
+    // 3. Low info exposure left open, then edited on disk to verify stale_on_disk propagation.
+    let _f3 = record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id: indexed.target_id,
+            parent_node_id: goal_id,
+            worker: "worker-3",
+            repo_root: &repo,
+            vuln_class: "info_exposure",
+            name: "Debug endpoint exposes runtime mode",
+            severity: "low",
+            summary: "Exposes NODE_ENV to unauthenticated callers",
+            counterevidence: "Checked routes/debug.js; no auth middleware present.",
+            file_path: "routes/debug.js",
+            line_start: 2,
+            line_end: 2,
+            report_md: "Unauthenticated /debug response.",
+            force_register: false,
+        },
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/debug.js"),
+        "app.get('/debug', (req, res) => {\n  res.json({ ok: true });\n});\n",
+    )
+    .unwrap();
+
+    let detailed = list_findings_detailed(&store, run_id).unwrap();
+    let sarif = to_sarif_json(&store, run_id, &detailed);
+
+    // Validate top-level SARIF 2.1.0 schema and tool driver.
+    assert_eq!(
+        sarif["$schema"].as_str(),
+        Some("https://json.schemastore.org/sarif-2.1.0.json")
+    );
+    assert_eq!(sarif["version"].as_str(), Some("2.1.0"));
+    let run = &sarif["runs"][0];
+    assert_eq!(run["tool"]["driver"]["name"].as_str(), Some("Sekiwake"));
+    assert_eq!(
+        run["tool"]["driver"]["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    // Rules are deduplicated across the two sql_injection findings (2 unique rules total).
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["id"].as_str(), Some("sql_injection"));
+    assert_eq!(rules[0]["name"].as_str(), Some("SqlInjection"));
+    assert!(
+        rules[0]["shortDescription"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sql injection")
+    );
+    assert_eq!(rules[1]["id"].as_str(), Some("info_exposure"));
+
+    // Results preserve severity levels, physicalLocation, fingerprints, proof metadata, and suppressions.
+    let results = run["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+
+    // Result 0: critical executed SQLi (sorted critical -> medium -> low).
+    let r0 = &results[0];
+    assert_eq!(r0["ruleId"].as_str(), Some("sql_injection"));
+    assert_eq!(r0["level"].as_str(), Some("error"));
+    assert_eq!(
+        r0["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].as_str(),
+        Some("routes/login.js")
+    );
+    assert_eq!(
+        r0["locations"][0]["physicalLocation"]["region"]["startLine"].as_i64(),
+        Some(2)
+    );
+    assert_eq!(
+        r0["locations"][0]["physicalLocation"]["region"]["endLine"].as_i64(),
+        Some(2)
+    );
+    assert!(
+        r0["locations"][0]["physicalLocation"]["region"]["snippet"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SELECT * FROM users")
+    );
+    assert_eq!(
+        r0["partialFingerprints"]["primaryLocationLineHash"].as_str(),
+        Some(detailed[0].blob_sha256.as_str())
+    );
+    assert!(r0.get("suppressions").is_none());
+    assert_eq!(r0["properties"]["proof_level"].as_str(), Some("executed"));
+    assert_eq!(
+        r0["properties"]["verification_status"].as_str(),
+        Some("verified")
+    );
+    assert_eq!(r0["properties"]["stale_on_disk"].as_bool(), Some(false));
+    assert_eq!(r0["properties"]["severity"].as_str(), Some("critical"));
+    assert_eq!(r0["properties"]["status"].as_str(), Some("open"));
+    assert_eq!(r0["properties"]["worker"].as_str(), Some("worker-1"));
+    assert!(
+        r0["properties"]["counterevidence"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no parameterized query")
+    );
+
+    // Result 1: medium false_positive SQLi carries accepted SARIF suppression.
+    let r1 = &results[1];
+    assert_eq!(r1["ruleId"].as_str(), Some("sql_injection"));
+    assert_eq!(r1["level"].as_str(), Some("warning"));
+    assert_eq!(r1["properties"]["status"].as_str(), Some("false_positive"));
+    let sup = r1["suppressions"].as_array().unwrap();
+    assert_eq!(sup.len(), 1);
+    assert_eq!(sup[0]["kind"].as_str(), Some("inSource"));
+    assert_eq!(sup[0]["status"].as_str(), Some("accepted"));
+    assert_eq!(
+        sup[0]["justification"].as_str(),
+        Some("Triaged false_positive in Sekiwake")
+    );
+
+    // Result 2: low info_exposure edited on disk reports note + stale_on_disk=true.
+    let r2 = &results[2];
+    assert_eq!(r2["ruleId"].as_str(), Some("info_exposure"));
+    assert_eq!(r2["level"].as_str(), Some("note"));
+    assert_eq!(
+        r2["properties"]["proof_level"].as_str(),
+        Some("source_trace")
+    );
+    assert_eq!(r2["properties"]["stale_on_disk"].as_bool(), Some(true));
+
+    // Verify GET /api/runs/:id/sarif endpoint returns 200 valid SARIF JSON + proper content type.
+    let resp = handle_api_request(&store, "GET", &format!("/api/runs/{run_id}/sarif"), "").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.content_type, "application/sarif+json; charset=utf-8");
+    let api_sarif: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+    assert_eq!(api_sarif["version"].as_str(), Some("2.1.0"));
+    assert_eq!(api_sarif["runs"][0]["results"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        api_sarif["runs"][0]["results"][1]["suppressions"][0]["status"].as_str(),
+        Some("accepted")
+    );
+
+    // Missing and invalid run IDs return 404 and 400 cleanly.
+    let not_found = handle_api_request(&store, "GET", "/api/runs/99999/sarif", "").await;
+    assert_eq!(not_found.status, 404);
+    let bad_id = handle_api_request(&store, "GET", "/api/runs/notanid/sarif", "").await;
+    assert_eq!(bad_id.status, 400);
+
+    // UI page includes the Export SARIF button.
+    let ui_home = handle_api_request(&store, "GET", "/", "").await;
+    assert_eq!(ui_home.status, 200);
+    assert!(ui_home.body.contains("id=\"sarifBtn\""));
+    assert!(ui_home.body.contains("Export SARIF"));
+
+    // Verify CLI --sarif-run exports valid SARIF 2.1.0 at $0 with no API key.
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args([
+            "--sarif-run",
+            &run_id.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .expect("run sekiwake --sarif-run");
+    assert!(
+        cli_out.status.success(),
+        "expected --sarif-run to succeed without API key, stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_sarif: serde_json::Value =
+        serde_json::from_slice(&cli_out.stdout).expect("valid SARIF JSON on stdout");
+    assert_eq!(cli_sarif["version"].as_str(), Some("2.1.0"));
+    assert_eq!(cli_sarif["runs"][0]["results"].as_array().unwrap().len(), 3);
+
+    let _ = fs::remove_dir_all(&root);
+}
