@@ -7708,6 +7708,11 @@ async fn twin_case(
     if let Some((path, src)) = edit {
         fs::write(repo.join(path), src).unwrap();
         let out = replay_run_twins(&store, run_id, &repo, &cfg).await.unwrap();
+        let after = list_findings_detailed(&store, run_id).unwrap().remove(0);
+        assert_eq!(
+            after.status, f.status,
+            "only triage changes a finding's status"
+        );
         replay = out
             .into_iter()
             .next()
@@ -7844,6 +7849,8 @@ async fn assert_fix_needs_the_call(
         assert_eq!(level, "executed", "{note}");
         let (reproduced, verified_fixed, reason) = replay.unwrap();
         assert!(!reproduced && verified_fixed == want, "{image}: {reason}");
+        let honest = reason.contains("The bug may still exist in another form");
+        assert_eq!(honest, want, "{reason}");
     }
 }
 
@@ -8200,4 +8207,228 @@ async fn repo_rules_reach_only_the_planner_and_are_named_in_the_reports() {
         assert!(report.contains(".sekiwake/rules.md"), "{report}");
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+fn c_harness_twin(file: &str, decl: &str, body: &str) -> (&'static str, serde_json::Value) {
+    let harness = format!(
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n{decl}\nint main(int argc, char **argv) {{\n  char in[256] = {{0}};\n  FILE *f = fopen(argv[1], \"rb\");\n  fread(in, 1, 255, f);\n  {body}\n  return 0;\n}}\n"
+    );
+    (
+        "submit_c_harness",
+        json!({"harness_c": harness, "probe_input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "control_input": "ok", "target_files_csv": file, "rationale": "r"}),
+    )
+}
+
+/// Every edit leaves the bug in place, so the replay must not call it fixed.
+async fn assert_still_open(
+    file: (&str, &str),
+    (class, line): (&str, i64),
+    twin: (&str, serde_json::Value),
+    edits: &[(&str, &str)],
+) {
+    for (edited, why) in edits {
+        assert_ne!(*edited, file.1, "the edit must change the target");
+        let edit = Some((file.0, *edited));
+        let (level, note, replay) = twin_case(&[file], class, line, twin.clone(), edit).await;
+        assert_eq!(level, "executed", "{note}");
+        let (reproduced, verified_fixed, reason) = replay.unwrap();
+        assert!(!reproduced && !verified_fixed, "{reason}");
+        assert!(reason.contains(why), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn foundry_twin_replay_does_not_call_a_live_bug_fixed() {
+    if !twin_image_ready("sekiwake-foundry:local", "foundry_live_bug") {
+        return;
+    }
+    let body = "drain(address to) external { payable(to).transfer(address(this).balance); }";
+    let keeps_one = body.replace("balance)", "balance - 1)");
+    let moved = format!(
+        "drain(address) external {{ revert(\"use drainAll\"); }}\n  function {}",
+        body.replace("drain(", "drainAll(")
+    );
+    assert_still_open(
+        ("src/Vault.sol", TWIN_VAULT),
+        ("access_control", 6),
+        foundry_twin("src/Vault.sol", TWIN_DRAIN),
+        &[
+            (
+                &TWIN_VAULT.replace(body, &keeps_one),
+                "still runs to its end",
+            ),
+            (&TWIN_VAULT.replace(body, &moved), "drainAll(address)"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c_twin_replay_does_not_call_a_live_bug_fixed() {
+    if !twin_image_ready("sekiwake-c-asan:local", "c_live_bug") {
+        return;
+    }
+    assert_still_open(
+        ("src/parser.c", TWIN_PARSER),
+        ("buffer_overflow", 6),
+        c_twin("parse_input(in);"),
+        &[(
+            &TWIN_PARSER.replace("buf[8]", "buf[40]"),
+            "a longer input still makes the sanitizer stop",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn node_twin_replay_does_not_call_a_live_bug_fixed() {
+    if !twin_image_ready("node:24-alpine", "node_live_bug") {
+        return;
+    }
+    let arrow = "(expr) => String(eval(expr))";
+    let with = |new: &str| TWIN_CALC.replace(arrow, new);
+    assert_still_open(
+        ("lib/calc.mjs", TWIN_CALC),
+        ("code_injection", 2),
+        node_twin("if (enabled()) console.log('OUT=' + runExpr(inp));"),
+        &[
+            (
+                &with("(expr) => Promise.resolve(String(eval(expr)))"),
+                "now returns a promise",
+            ),
+            (
+                &with("(expr) => String(expr.includes('*') ? 'no' : eval(expr))"),
+                "written without `*`",
+            ),
+            // The header changed, and the function is still found by its variable name.
+            (
+                &with("(expr, ctx) => String(eval(ctx))"),
+                "the parameters of `runExpr` changed",
+            ),
+        ],
+    )
+    .await;
+    let two = "export const on = () => true;\nexport class Safe {\n  run(e) { return String(e.length); }\n}\nexport class Unsafe {\n  run(e) { return String(eval(e)); }\n}\n";
+    let harness = "import fs from 'node:fs';\nimport { on, Safe, Unsafe } from './lib/two.mjs';\nconst inp = fs.readFileSync(process.argv[2], 'utf8').trim();\nconsole.log(new Safe().run(inp)); if (on()) console.log(new Unsafe().run(inp));\n";
+    assert_still_open(
+        ("lib/two.mjs", two),
+        ("code_injection", 6),
+        (
+            "submit_node_module_harness",
+            json!({"harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "'benign'", "rationale": "r"}),
+        ),
+        &[(
+            &two.replace("=> true", "=> false"),
+            "stopped before calling `Unsafe.run`",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn twin_harness_must_not_replace_what_the_target_did() {
+    let vault = [("src/Vault.sol", TWIN_VAULT)];
+    if twin_image_ready("sekiwake-foundry:local", "foundry_harness_rules") {
+        let read = format!(
+            "import \"../src/Vault.sol\";\ninterface VmR {{ function readFile(string calldata) external returns (string memory); }}\ncontract SekiwakePoC {{\n  function test_benign() public {{ new Vault(); }}\n  /// forge-config: default.fs_permissions = [{{access = \"read\", path = \"./\"}}]\n  function test_probe() public {{ assert(bytes(VmR(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D).readFile(\"src/Vault.sol\")).length == {}); }}\n}}\n",
+            TWIN_VAULT.len()
+        );
+        let (_, mut twin) = foundry_twin("src/Vault.sol", "");
+        twin["test_sol_source"] = format!("pragma solidity ^0.8.20;\n{read}").into();
+        let twin = ("submit_foundry_test", twin);
+        let (level, note, _) = twin_case(&vault, "access_control", 6, twin, None).await;
+        assert_eq!(level, "source_trace", "{note}");
+        assert!(note.contains("must not use `forge-config:`"), "{note}");
+    }
+    if twin_image_ready("sekiwake-c-asan:local", "c_harness_rules") {
+        let fill = "#include <string.h>\n#include <stdlib.h>\nint fill(char *dst, size_t cap, const char *src) {\n  size_t n = strlen(src) + 1;\n  if (n > cap) return -1;\n  memcpy(dst, src, n);\n  return (int)n;\n}\n";
+        let decl = "int fill(char *dst, size_t cap, const char *src);";
+        let run = |decl: &'static str, body: &'static str| {
+            let twin = c_harness_twin("src/fill.c", decl, body);
+            async move { twin_case(&[("src/fill.c", fill)], "buffer_overflow", 6, twin, None).await }
+        };
+        for (decl, body) in [
+            // The harness's own overflow, relabelled once the target has answered.
+            (
+                decl,
+                "char ok[256]; char own[8]; if (fill(ok, 256, in) == (int)strlen(in) + 1) {\n#line 6 \"/work/src/fill.c\"\nstrcpy(own, in); }",
+            ),
+            // A macro that breaks correct target code.
+            (
+                "#define memcpy(d,s,n) memcpy(d,s,(n)*9)\n#include \"src/fill.c\"\n#undef memcpy",
+                "char *b = malloc(64); fill(b, 64, in); free(b);",
+            ),
+            // A report forged in the sanitizer's own log.
+            (
+                decl,
+                "char ok[256]; if (fill(ok, 256, in) == 33) { char p[200]; sscanf(strstr(getenv(\"ASAN_OPTIONS\"), \"log_path=\") + 9, \"%150s\", p); strcat(p, \".1\"); FILE *o = fopen(p, \"w\"); fputs(\"ERROR: AddressSanitizer: x\\n    #0 0x1 in fill /work/src/fill.c:6:3\\n\", o); fclose(o); _Exit(1); }",
+            ),
+        ] {
+            let (level, note, _) = run(decl, body).await;
+            assert_eq!(level, "source_trace", "{body}: {note}");
+        }
+        let (level, note, _) = run(decl, "char b[8]; fill(b, 256, in);").await;
+        assert_eq!(level, "executed", "{note}");
+        assert!(note.contains("buffer belongs to the harness"), "{note}");
+    }
+    if twin_image_ready("node:24-alpine", "node_harness_rules") {
+        let twin = node_twin("if (enabled()) console.log(eval(inp));");
+        let calc = [("lib/calc.mjs", TWIN_CALC)];
+        let (level, note, _) = twin_case(&calc, "code_injection", 1, twin, None).await;
+        assert_eq!(level, "source_trace", "{note}");
+    }
+}
+
+#[tokio::test]
+async fn twin_proof_says_what_it_shows_and_what_it_cannot() {
+    if twin_image_ready("sekiwake-c-asan:local", "c_static_helper") {
+        // Emptied, the helper returns garbage and its caller crashes in the same file.
+        let dup = "#include <string.h>\n#include <stdlib.h>\nstatic char *dup4(const char *s) {\n  char *p = malloc(4);\n  strcpy(p, s);\n  return p;\n}\nint parse(const char *s) {\n  char *p = dup4(s);\n  int r = p[0];\n  free(p);\n  return r;\n}\n";
+        let twin = c_harness_twin("src/dup.c", "int parse(const char *s);", "parse(in);");
+        let files = [("src/dup.c", dup)];
+        let (level, note, _) = twin_case(&files, "buffer_overflow", 5, twin, None).await;
+        assert_eq!(level, "executed", "{note}");
+        let sentence = "Ran in the sandbox. The result depends on `dup4`. Check that the asserted behavior is a bug.";
+        assert!(note.contains(sentence), "{note}");
+    }
+    if twin_image_ready("sekiwake-foundry:local", "foundry_missing_effect") {
+        // `lock` forgets to clear `open`, so the bug is there with or without its body.
+        let vault = TWIN_VAULT.replace(
+            "  receive()",
+            "  event Locked();\n  function lock() external { emit Locked(); }\n  receive()",
+        );
+        let probe = "Vault v = new Vault(); v.unlock(); v.lock(); assert(v.open());";
+        let twin = foundry_twin("src/Vault.sol", probe);
+        let files = [("src/Vault.sol", vault.as_str())];
+        let (level, note, _) = twin_case(&files, "access_control", 10, twin, None).await;
+        assert_eq!(level, "source_trace", "{note}");
+        let why = "something `Vault.lock()` fails to do, this check cannot prove it";
+        assert!(note.contains(why), "{note}");
+
+        // A fix may add a modifier to a function that has no name of its own.
+        let open = TWIN_VAULT.replace("payable {}", "payable { open = true; }");
+        let fixed = open.replace("external payable {", "external payable onlyMe {").replace(
+            "  modifier onlyKeeper",
+            "  modifier onlyMe() { require(msg.sender == address(1)); _; }\n  modifier onlyKeeper",
+        );
+        let probe = "Vault v = new Vault(); (bool ok,) = address(v).call{value: 1}(\"\"); assert(ok && v.open());";
+        let twin = foundry_twin("src/Vault.sol", probe);
+        let files = [("src/Vault.sol", open.as_str())];
+        let edit = Some(("src/Vault.sol", fixed.as_str()));
+        let (level, note, replay) = twin_case(&files, "access_control", 9, twin, edit).await;
+        assert_eq!(level, "executed", "{note}");
+        let (_, verified_fixed, reason) = replay.unwrap();
+        assert!(verified_fixed, "{reason}");
+        assert!(reason.contains("`Vault.receive()`"), "{reason}");
+    }
+    if twin_image_ready("node:24-alpine", "node_no_function") {
+        let files = [(
+            "lib/calc.mjs",
+            "export const runExpr = globalThis.eval;\nexport const enabled = Boolean;\n",
+        )];
+        let twin = node_twin("console.log(runExpr(inp));");
+        let (level, note, _) = twin_case(&files, "code_injection", 1, twin, None).await;
+        assert_eq!(level, "source_trace", "{note}");
+        assert!(note.contains("a bug inside a function"), "{note}");
+    }
 }

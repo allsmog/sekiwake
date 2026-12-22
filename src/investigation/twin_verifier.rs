@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,9 +12,7 @@ use strands::hooks::BeforeToolCallEvent;
 use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
-use crate::finding::{
-    FindingRecord, VerificationInput, apply_verification, list_findings, update_finding_status,
-};
+use crate::finding::{FindingRecord, VerificationInput, apply_verification, list_findings};
 use crate::governance::{
     AdmittedSandbox, TwinOutput, TwinSpec, admit_sandbox, build_tar_archive, confine_path,
     frame_untrusted, has_local_image, local_image_id, redact_secrets, run_twin,
@@ -65,12 +63,12 @@ Strict rules:
      `/work/_sekiwake_input.bin` (passed as `argv[1]` and on `stdin`) and invokes the target function \
      from the finding file. Pass needed repo-relative `.c`/`.h` files in `target_files_csv`. \
      `control_input` MUST exit 0 cleanly with no sanitizer error; `probe_input` MUST trigger ASan or UBSan \
-     with the top repository stack frame inside the finding file.
+     with the top repository stack frame inside the finding's own function.
    - `submit_c_project_test(build_preset, binary_path, args_before_input, probe_input, control_input, input_encoding, rationale)`: \
      For multi-file C/C++ repositories with `Rakefile`, `Makefile`, `CMakeLists.txt`, or `configure`. \
      Stages the whole repo offline, builds with ASan+UBSan using preset `rake`, `make`, `cmake`, or `configure_make`, \
      and runs `binary_path` with `control_input` vs `probe_input` (`input_encoding`: `text` or `hex` for binary inputs). \
-     `control_input` MUST exit 0 cleanly; `probe_input` MUST trigger ASan/UBSan with the top repository stack frame inside the finding file.
+     `control_input` MUST exit 0 cleanly; `probe_input` MUST trigger ASan/UBSan with the top repository stack frame inside the finding's own function.
    - `submit_foundry_test(test_sol_name, test_sol_source, rationale)`: \
      Write a Foundry test contract staged at `test/SekiwakePoC.t.sol` defining BOTH \
      `function test_benign() public` (benign control that passes) and `function test_probe() public` \
@@ -83,7 +81,8 @@ Strict rules:
      Put `{{A}}` and `{{B}}` in `probe_expr` so the vulnerable code computes `{{A}}*{{B}}`. Rust mints \
      random 4-digit primes AFTER submission and verifies `A*B` appears in probe stdout and NOT in control.
 4. After the probe works, Rust empties the finding's function and runs the probe again. The proof counts \
-   only if the probe then stops working, so the result must come from the target's code, not the harness.
+   only if the probe then stops working, so the result must come from the target's code, not the harness. \
+   This cannot prove a bug where the function fails to do something, or one outside any function: call `stop`.
 5. If compilation fails or a run returns NOT YET PROVED, inspect the returned diagnostics and adjust once or twice. \
    If the defect cannot be reproduced offline cleanly, call `stop` with the concrete blocker.";
 
@@ -932,7 +931,7 @@ impl TwinVerifierTools {
         let target = TwinTarget {
             file: self.finding.file_path.clone(),
             lines: (self.finding.line_start, self.finding.line_end),
-            functions: Vec::new(),
+            code: ProvenCode::default(),
         };
         let (admitted, repo_root) = (self.admitted.clone(), self.repo_root.clone());
         let (spec_bg, image_bg, files) = (spec.clone(), image.clone(), self.files.clone());
@@ -947,7 +946,7 @@ impl TwinVerifierTools {
 
         spec["reproduced"] = v.reproduced.into();
         spec["reason"] = v.reason.as_str().into();
-        spec["functions"] = v.functions.into();
+        spec["code"] = serde_json::json!(v.code);
         spec["image_id"] = local_image_id(&image).into();
         commit_twin_proof(
             &self.store,
@@ -1552,7 +1551,7 @@ pub fn judge_c_sanitizer_twin(
         );
     }
     let probe_san = has_sanitizer_diagnostic(probe);
-    let file_hit = sanitizer_top_file(&probe.stderr) == Some(repo_path(finding_file));
+    let file_hit = crash_site(&probe.stderr).is_some_and(|c| c.file == repo_path(finding_file));
     if probe.exit_code != 0 && probe_san && file_hit {
         (
             true,
@@ -1628,7 +1627,7 @@ pub fn run_offline_node_module_twin(
     let target = TwinTarget {
         file: finding.0.to_owned(),
         lines: (finding.1, finding.1),
-        functions: Vec::new(),
+        code: ProvenCode::default(),
     };
     let job = TwinJob {
         admitted,
@@ -1644,6 +1643,7 @@ pub fn run_offline_node_module_twin(
             control_input.to_owned(),
             expected_token.to_owned(),
         ),
+        variant: None,
     };
     let v = judge_twin_job(&job, &target, false)?;
     Ok((v.reproduced, v.reason, v.probe, v.control))
@@ -1658,34 +1658,64 @@ fn repo_path(raw: &str) -> String {
     paths.swap_remove(0)
 }
 
-/// Repository file of the first stack frame that is not sanitizer, libc, or system header code.
-fn sanitizer_top_file(report: &str) -> Option<String> {
+/// Where a sanitizer report points, leaving out sanitizer, libc, and system header code.
+#[derive(Default)]
+struct CrashSite {
+    file: String,
+    function: String,
+    /// The harness made the buffer that was overrun.
+    harness_buffer: bool,
+}
+
+fn crash_site(report: &str) -> Option<CrashSite> {
     let source_of = |at: &str| {
         let path = at.trim_end_matches(|c: char| c == ':' || c.is_ascii_digit());
         let ours = path.starts_with("/work/") || !path.starts_with(['/', '.', '(']);
         (ours && path.len() < at.len() && !path.is_empty()).then(|| repo_path(path))
     };
+    let frame = |line: &str| {
+        let (_, rest) = line.strip_prefix('#')?.split_once(" in ")?;
+        let (function, at) = rest.rsplit_once(' ')?;
+        Some((source_of(at)?, function.to_owned()))
+    };
     let mut lines = report
         .lines()
         .map(str::trim)
         .skip_while(|l| !l.contains("AddressSanitizer:") && !l.contains("runtime error:"))
-        .peekable();
-    let undefined_at = lines
-        .peek()
-        .and_then(|l| l.split_once(": runtime error:"))
-        .and_then(|(at, _)| source_of(at));
-    let mut in_stack = false;
-    for line in lines {
-        if line.starts_with('#') {
-            in_stack = true;
-            if let Some(file) = line.rsplit(' ').next().and_then(source_of) {
-                return Some(file);
-            }
-        } else if in_stack {
-            break;
-        }
-    }
-    undefined_at
+        .skip_while(|l| !l.starts_with('#'));
+    let stack: Vec<&str> = lines.by_ref().take_while(|l| l.starts_with('#')).collect();
+    let (file, function) = stack.iter().find_map(|l| frame(l))?;
+    // Next comes the buffer: the stack frame that holds it, where it was allocated, or a global.
+    let owner = lines.find_map(|l| {
+        let global = l.split_once("defined in '").and_then(|(_, at)| {
+            let at = at.split('\'').next().unwrap_or_default();
+            source_of(at).or_else(|| at.starts_with("/work/").then(|| repo_path(at)))
+        });
+        global.or_else(|| frame(l).map(|(file, _)| file))
+    });
+    Some(CrashSite {
+        file,
+        function,
+        harness_buffer: owner.is_some_and(|f| f == "_sekiwake_harness.c"),
+    })
+}
+
+/// The one of `code`'s functions that the report's top repository frame names, in `file`. A file
+/// name alone can be claimed by a `#line` in the harness, or by a caller of the finding's function.
+fn crashed_in(report: &str, file: &str, code: &ProvenCode) -> Option<String> {
+    let bare = |name: &str| {
+        let name = name.replace("(anonymous namespace)::", "");
+        let end = name.find(['(', '<']).unwrap_or(name.len());
+        name[..end].to_owned()
+    };
+    let site = crash_site(report).filter(|site| site.file == repo_path(file))?;
+    let crashed = bare(&site.function);
+    let mut keys = code.functions.keys();
+    keys.find(|key| {
+        let key = bare(key);
+        crashed == key || crashed.ends_with(&format!("::{key}"))
+    })
+    .cloned()
 }
 
 /// What forge itself reported for `test`; `None` when it did not run (compile error, failed
@@ -1703,12 +1733,26 @@ fn forge_result(out: &TwinOutput, test: &str) -> Option<bool> {
     }
 }
 
-/// Where a finding lives. `functions` names the code an earlier proof depended on, so a replay
-/// can find it again after the lines have moved.
+/// The code a proof depended on, saved with it so a replay can tell whether that code is still
+/// the same thing: each function with its parameters, and what callers of the file could reach.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProvenCode {
+    functions: BTreeMap<String, String>,
+    entry_points: BTreeSet<String>,
+}
+
+impl ProvenCode {
+    fn names(&self) -> String {
+        let names: Vec<&str> = self.functions.keys().map(String::as_str).collect();
+        names.join("`, `")
+    }
+}
+
+/// Where a finding lives. `code` is empty until a proof has named its functions.
 struct TwinTarget {
     file: String,
     lines: (i64, i64),
-    functions: Vec<String>,
+    code: ProvenCode,
 }
 
 struct TwinVerdict {
@@ -1717,7 +1761,7 @@ struct TwinVerdict {
     reason: String,
     probe: TwinOutput,
     control: TwinOutput,
-    functions: Vec<String>,
+    code: ProvenCode,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1725,13 +1769,17 @@ enum Alter {
     /// The finding's function does nothing. A real probe must stop working.
     Empty,
     /// The finding's function announces that it was called. A fix claim needs this. In Solidity
-    /// the announcement is a revert, placed ahead of any modifier.
+    /// the announcement is a revert, placed ahead of any modifier. In JavaScript it also says
+    /// when the result is a promise.
     Mark,
+    /// Solidity only: the function reverts with the marker after it ran to its end, so a trace
+    /// without the marker means the call was refused.
+    Finish,
 }
 
 struct AlteredCode {
     src: String,
-    functions: Vec<String>,
+    code: ProvenCode,
     /// Every altered function can only allow or revert, so emptying it cannot stop a probe that
     /// shows the check is too weak. Making it revert does.
     check_only: bool,
@@ -1739,28 +1787,82 @@ struct AlteredCode {
 
 type AstNode<'r> = Node<'r, StrDoc<SupportLang>>;
 
-fn function_key(src: &str, node: &AstNode<'_>) -> String {
-    if let Some(name) = node.field("name") {
-        return name.text().to_string();
-    }
-    let start = node.range().start;
-    let line = src[..start].rfind('\n').map_or(0, |i| i + 1);
-    let body = node.field("body").map_or(start, |b| b.range().start);
-    let header = src[line..body].trim();
-    match node.field("declarator") {
-        // C and C++: the word before the parameter list.
-        Some(d) => {
-            let text = d.text().to_string();
-            let name = text.split('(').next().unwrap_or_default();
-            name.trim_start_matches(['*', '&', ' ']).trim().to_owned()
-        }
-        None => header.to_owned(),
-    }
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Rewrites the finding's file so that the code it blames is emptied or marked. Uses the saved
-/// function names when there are any, otherwise the innermost function around the finding's
-/// lines, otherwise every function those lines touch, otherwise every function in the file.
+/// `Vault.drain(address)`, `Unsafe.run`, `n::K::go(const char *s)`, `runExpr`, and the
+/// function's parameters. Overloads differ in the name; elsewhere the parameters are separate, so
+/// a changed list is noticed without losing the function.
+fn function_key(src: &str, lang: SupportLang, node: &AstNode<'_>) -> (String, String) {
+    let text = |n: AstNode<'_>| squeeze(&n.text());
+    let start = node.range().start;
+    let header = &src[start..node.field("body").map_or(start, |b| b.range().start)];
+    let mut params = String::new();
+    let own = if let Some(declarator) = node.field("declarator") {
+        let whole = text(declarator);
+        let (name, rest) = whole.split_once('(').unwrap_or((&whole, ""));
+        let name = name.trim_start_matches(['*', '&', ' ']).trim();
+        if lang == SupportLang::Cpp {
+            format!("{name}({rest}")
+        } else {
+            params = rest.to_owned();
+            name.to_owned()
+        }
+    } else if lang == SupportLang::Solidity {
+        let name = node.field("name").map(text).unwrap_or_else(|| {
+            let end = header.find(|c: char| !c.is_ascii_alphabetic());
+            header[..end.unwrap_or(header.len())].to_owned()
+        });
+        let types = node.children().filter(|c| c.kind() == "parameter");
+        let types: Vec<String> = types.filter_map(|p| p.field("type")).map(text).collect();
+        format!("{name}({})", types.join(","))
+    } else {
+        let list = node.field("parameters").or_else(|| node.field("parameter"));
+        params = list.map(text).unwrap_or_default();
+        node.field("name").map(text).unwrap_or_else(|| {
+            // An unnamed function is known by what it is assigned or passed to.
+            let anchor = node.ancestors().find(|a| {
+                matches!(
+                    a.kind().as_ref(),
+                    "variable_declarator"
+                        | "assignment_expression"
+                        | "pair"
+                        | "field_definition"
+                        | "public_field_definition"
+                        | "export_statement"
+                        | "call_expression"
+                )
+            });
+            let before = anchor.map_or("", |a| &src[a.range().start..start]);
+            squeeze(before)
+                .trim_end_matches([' ', '=', ':', ',', '('])
+                .to_owned()
+        })
+    };
+    let mut path = vec![own];
+    path.extend(node.ancestors().filter_map(|a| {
+        let owner = matches!(
+            a.kind().as_ref(),
+            "contract_declaration"
+                | "library_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration"
+                | "class"
+                | "class_specifier"
+                | "struct_specifier"
+                | "namespace_definition"
+        );
+        a.field("name").filter(|_| owner).map(text)
+    }));
+    path.reverse();
+    let joint = if lang == SupportLang::Cpp { "::" } else { "." };
+    (path.join(joint), params)
+}
+
+/// Rewrites the finding's file so that the code it blames is altered. Uses the saved functions
+/// when there are any, otherwise the innermost function around the finding's lines, otherwise
+/// every function those lines touch, otherwise every function in the file.
 fn alter_finding_code(
     repo_root: &Path,
     target: &TwinTarget,
@@ -1796,9 +1898,20 @@ fn alter_finding_code(
             ) && n.field("body").is_some()
         })
         .collect();
+    if all.is_empty() {
+        return Err(format!(
+            "this check can only prove a bug inside a function, and {file} has none; call stop, and the finding stays source_trace"
+        ));
+    }
     let within = |a: &AstNode<'_>, b: &AstNode<'_>| {
         let (a, b) = (a.range(), b.range());
         a != b && b.start <= a.start && a.end <= b.end
+    };
+    let has_word = |n: &AstNode<'_>, any: &[&str]| {
+        let body = n.field("body").map_or(n.range().end, |b| b.range().start);
+        let header = &src[n.range().start..body];
+        let mut words = header.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        words.any(|w| any.contains(&w))
     };
     let (first, last) = (target.lines.0.max(1), target.lines.1.max(target.lines.0));
     let span = |n: &AstNode<'_>| {
@@ -1807,7 +1920,9 @@ fn alter_finding_code(
             n.end_pos().line() as i64 + 1,
         )
     };
-    let mut picked: Vec<AstNode<'_>> = if target.functions.is_empty() {
+    let key = |n: &AstNode<'_>| function_key(&src, lang, n);
+    let saved = &target.code.functions;
+    let mut picked: Vec<AstNode<'_>> = if saved.is_empty() {
         // A callback that merely starts on the finding's line is an argument, not the culprit.
         let around = all.iter().rfind(|n| {
             let (s, e) = span(n);
@@ -1829,10 +1944,8 @@ fn alter_finding_code(
             }
         }
     } else {
-        all.iter()
-            .filter(|n| target.functions.contains(&function_key(&src, n)))
-            .cloned()
-            .collect()
+        let known = all.iter().filter(|n| saved.contains_key(&key(n).0));
+        known.cloned().collect()
     };
     let nested: Vec<bool> = picked
         .iter()
@@ -1840,8 +1953,25 @@ fn alter_finding_code(
         .collect();
     let mut keep = nested.iter().map(|n| !n);
     picked.retain(|_| keep.next().unwrap_or(true));
-    if picked.is_empty() {
-        return Err(format!("the finding's function was not found in {file}"));
+    let code = ProvenCode {
+        functions: picked.iter().map(&key).collect(),
+        entry_points: all
+            .iter()
+            .filter(|n| match lang {
+                SupportLang::Solidity => {
+                    has_word(n, &["external", "public"]) && !has_word(n, &["view", "pure"])
+                }
+                SupportLang::C | SupportLang::Cpp => !has_word(n, &["static"]),
+                _ => !all.iter().any(|o| within(n, o)),
+            })
+            .map(|n| key(n).0)
+            .collect(),
+    };
+    if picked.is_empty() || code.functions.len() < saved.len() {
+        return Err(format!(
+            "`{}` is no longer all in {file}: it was renamed, moved, or given other parameters; run --twin-run again",
+            target.code.names()
+        ));
     }
 
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
@@ -1854,17 +1984,11 @@ fn alter_finding_code(
         let text = &src[range.clone()];
         let rest = text.strip_prefix('{');
         let header = &src[n.range().start..range.start];
-        let word = |w: &str| {
-            let mut words = header.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            words.any(|x| x == w)
-        };
         let is_modifier = n.kind() == "modifier_definition";
         check_only &= lang == SupportLang::Solidity
             && (is_modifier
-                || (!word("returns")
-                    && ["view", "pure", "internal", "private"]
-                        .iter()
-                        .any(|w| word(w))));
+                || (!has_word(n, &["returns"])
+                    && has_word(n, &["view", "pure", "internal", "private"])));
         let altered = match (lang, how, rest) {
             (SupportLang::Solidity, Alter::Empty, _) if is_modifier => "{ _; }".to_owned(),
             (SupportLang::Solidity, Alter::Mark, Some(rest)) => {
@@ -1874,6 +1998,27 @@ fn alter_finding_code(
                     edits.extend(guards.map(|c| (c.range(), String::new())));
                 }
                 format!("{{ if (true) {{ revert(\"{marker}\"); }}{rest}")
+            }
+            (SupportLang::Solidity, Alter::Finish, Some(_)) if is_modifier => {
+                let open = text.trim_end().trim_end_matches('}');
+                format!("{open} if (true) {{ revert(\"{marker}\"); }} }}")
+            }
+            (SupportLang::Solidity, Alter::Finish, _) => {
+                // As the outermost modifier it runs last, whatever way the body returned.
+                let name = format!("{marker}_{}", edits.len());
+                let mut depth = 0i32;
+                let params_end = header.char_indices().find_map(|(i, c)| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    (c == ')' && depth == 0).then_some(n.range().start + i + 1)
+                });
+                let at = params_end.ok_or_else(|| format!("cannot alter {file}"))?;
+                let start = n.range().start;
+                edits.push((at..at, format!(" {name}")));
+                edits.push((
+                    start..start,
+                    format!("modifier {name}() {{ _; if (true) {{ revert(\"{marker}\"); }} }}\n"),
+                ));
+                continue;
             }
             (SupportLang::C | SupportLang::Cpp, Alter::Mark, Some(rest)) => format!(
                 "{{ {{ static int skw_seen; if (!skw_seen) {{ skw_seen = 1; __builtin_printf(\"\\n{marker}\\n\"); }} }}{rest}"
@@ -1890,19 +2035,36 @@ fn alter_finding_code(
             }
             (SupportLang::JavaScript | SupportLang::TypeScript | SupportLang::Tsx, _, _) => {
                 let say = format!("process.stderr.write(\"\\n{marker}\\n\")");
+                let promised = format!("process.stderr.write(\"\\n{marker}async\\n\")");
+                let watch = |value: &str| {
+                    format!(
+                        "((r) => {{ if (r && typeof r.then === \"function\") {promised}; return r; }})({value})"
+                    )
+                };
                 match (how, rest) {
                     (Alter::Empty, Some(_)) => format!("{{ {say}; }}"),
-                    (Alter::Mark, Some(rest)) => format!("{{ {say};{rest}"),
                     (Alter::Empty, None) => format!("({say}, undefined)"),
-                    (Alter::Mark, None) => format!("({say}, ({text}))"),
+                    (_, Some(rest))
+                        if n.kind().starts_with("generator") || header.contains('*') =>
+                    {
+                        format!("{{ {say};{rest}")
+                    }
+                    (_, Some(rest)) if has_word(n, &["async"]) => {
+                        format!("{{ {say}; {promised};{rest}")
+                    }
+                    (_, Some(_)) => {
+                        format!(
+                            "{{ {say}; return {}; }}",
+                            watch(&format!("(() => {text})()"))
+                        )
+                    }
+                    (_, None) => format!("({say}, {})", watch(&format!("({text})"))),
                 }
             }
             _ => return Err(format!("cannot alter this kind of function in {file}")),
         };
         edits.push((range, altered));
     }
-    let mut functions: Vec<String> = picked.iter().map(|n| function_key(&src, n)).collect();
-    functions.dedup();
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut out = src.clone();
     for (range, text) in edits {
@@ -1910,9 +2072,74 @@ fn alter_finding_code(
     }
     Ok(AlteredCode {
         src: out,
-        functions,
+        code,
         check_only,
     })
+}
+
+/// Refuses a harness that could pass without the target. This is a filter for honest mistakes and
+/// obvious tricks, not a wall. Known limits, because a harness shares a process or a test runner
+/// with the target: a C harness that hides these words with token pasting or replaces a libc
+/// function at link time, or includes the target through a macro, a Node harness that works the product out by other means once the
+/// target has answered, and a Solidity test that compares the target's bytecode in some other way
+/// can still pass. So can any harness that calls real code and asserts something harmless, which
+/// is why every proof asks the reader to check the asserted behavior.
+fn harness_problem(recipe: &str, source: &str, file: &str) -> Option<String> {
+    let banned: &[&str] = match recipe {
+        "foundry" => &["forge-config:", ".code.length", ".codehash", "runtimeCode"],
+        "c_harness" => &[
+            "getenv",
+            "environ",
+            "envp",
+            "/proc",
+            "SAN_OPTIONS",
+            "log_path",
+            "__asan",
+            "__ubsan",
+            "__sanitizer",
+        ],
+        _ => &[],
+    };
+    // `environ` is a name in C, and also the start of an ordinary word in a comment.
+    let source = &source.replace("environment", "");
+    if let Some(word) = banned.iter().find(|w| source.contains(**w)) {
+        return Some(format!(
+            "the harness must not use `{word}`; show the bug through what the target does"
+        ));
+    }
+    if recipe == "module_http" {
+        let own_eval = source.match_indices("eval").any(|(i, _)| {
+            let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.');
+            !source[..i].ends_with(word) && source[i + 4..].trim_start().starts_with(['(', ')'])
+        });
+        return own_eval.then(|| {
+            "the harness must not call `eval` itself; the target must compute the result".to_owned()
+        });
+    }
+    if recipe == "c_harness" {
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let target_at = source.lines().position(|l| {
+            l.trim_start().starts_with('#') && l.contains("include") && l.contains(name)
+        });
+        for (i, line) in source.lines().enumerate() {
+            let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+            let relabels = directive.is_some_and(|d| {
+                d.starts_with("line") || d.starts_with(|c: char| c.is_ascii_digit())
+            });
+            if relabels {
+                return Some("the harness must not use `#line`".to_owned());
+            }
+            if target_at.is_some_and(|at| i < at)
+                && line.contains("define")
+                && !directive.is_some_and(|d| squeeze(d).starts_with("define main "))
+            {
+                return Some(format!(
+                    "the harness must not define macros before it includes {file}, because they change the target"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn string_list(spec: &serde_json::Value, key: &str) -> Vec<String> {
@@ -1935,6 +2162,9 @@ struct TwinJob<'a> {
     marker: String,
     /// Node only: probe input, control input, and the product that must appear.
     minted: (String, String, String),
+    /// The same probe in another form, tried before anything is called fixed: a much longer
+    /// input for C, a product without `*` for Node.
+    variant: Option<Vec<u8>>,
 }
 
 impl TwinJob<'_> {
@@ -1953,11 +2183,14 @@ impl TwinJob<'_> {
         files
     }
 
-    /// Returns `(control, probe)`. With altered code only the probe matters, so only it runs.
+    /// Returns `(control, probe)`. With altered code the control does not matter; the variant
+    /// runs in its place when there is one.
     fn run(&self, altered: Option<&str>) -> Result<(TwinOutput, TwinOutput), String> {
         let altered_file = altered.map(|src| (self.file, src.as_bytes()));
         if self.recipe == "c_project" {
             let enc = self.spec["input_encoding"].as_str().unwrap_or("text");
+            let control = decode_twin_input(self.text("control_input")?, enc)?;
+            let variant = self.variant.as_ref().filter(|_| altered.is_some());
             return run_c_project_twin_once(
                 self.admitted,
                 self.image,
@@ -1966,7 +2199,7 @@ impl TwinJob<'_> {
                 self.text("build_preset")?,
                 self.text("binary_path")?,
                 self.spec["args_before_input"].as_str().unwrap_or(""),
-                &decode_twin_input(self.text("control_input")?, enc)?,
+                variant.unwrap_or(&control),
                 &decode_twin_input(self.text("probe_input")?, enc)?,
                 altered_file,
                 &self.marker,
@@ -2002,7 +2235,7 @@ impl TwinJob<'_> {
                 overlays.push(("_sekiwake_harness.c", harness.as_bytes()));
                 let files = self.staged("target_files");
                 let sh = build_c_compile_and_run_sh(&files, harness, &self.marker);
-                let input = |text| Some(("_sekiwake_input.bin", text));
+                let input = |text: &'_ str| Some(("_sekiwake_input.bin", text.as_bytes().to_vec()));
                 (
                     files,
                     (1024, 128, 256, 30),
@@ -2016,7 +2249,7 @@ impl TwinJob<'_> {
                     self.text("harness_mjs")?.as_bytes(),
                 ));
                 let sh = "node /work/_sekiwake_harness.mjs /work/_sekiwake_input.txt".to_owned();
-                let input = |text| Some(("_sekiwake_input.txt", text));
+                let input = |text: &'_ str| Some(("_sekiwake_input.txt", text.as_bytes().to_vec()));
                 (
                     self.staged("closure_files"),
                     (512, 64, 64, 15),
@@ -2026,9 +2259,9 @@ impl TwinJob<'_> {
             }
         };
         overlays.extend(altered_file);
-        let run_side = |(input, sh): (Option<(&str, &str)>, String)| {
+        let run_side = |(input, sh): (Option<(&str, Vec<u8>)>, String)| {
             let mut all = overlays.clone();
-            all.extend(input.map(|(name, text)| (name, text.as_bytes())));
+            all.extend(input.iter().map(|(name, bytes)| (*name, bytes.as_slice())));
             let (tar, _) = build_tar_archive(self.repo_root, &files, &all)?;
             let spec = TwinSpec {
                 image: self.image,
@@ -2041,21 +2274,27 @@ impl TwinJob<'_> {
             run_twin(self.admitted, &spec, &tar)
         };
         if altered.is_some() {
+            let variant = match (self.variant.clone(), &control.0) {
+                (Some(bytes), Some((name, _))) => {
+                    Some(run_side((Some((*name, bytes)), control.1))?)
+                }
+                _ => None,
+            };
             let out = run_side(probe)?;
-            return Ok((out.clone(), out));
+            return Ok((variant.unwrap_or_else(|| out.clone()), out));
         }
         Ok((run_side(control)?, run_side(probe)?))
     }
 
     /// `Some(true)` when the probe still works on altered code, `Some(false)` when it stopped,
     /// `None` when the altered code did not build or run.
-    fn survives(&self, out: &TwinOutput) -> Option<bool> {
+    fn survives(&self, out: &TwinOutput, code: &ProvenCode) -> Option<bool> {
         match self.recipe {
             "foundry" => forge_result(out, "test_probe"),
             "module_http" => (!out.timed_out && has_line(out, &self.marker))
                 .then(|| out.stdout.contains(&self.minted.2)),
             _ => (!out.timed_out && !out.stdout.starts_with(BUILD_FAIL))
-                .then(|| sanitizer_top_file(&out.stderr) == Some(repo_path(self.file))),
+                .then(|| crashed_in(&out.stderr, self.file, code).is_some()),
         }
     }
 }
@@ -2081,6 +2320,23 @@ fn run_and_judge_twin(
         expr.replace("{{A}}", &a.to_string())
             .replace("{{B}}", &b.to_string())
     };
+    let recipe = spec["recipe"].as_str().unwrap_or_default();
+    let variant = match recipe {
+        "module_http" => {
+            let expr = spec["probe_expr"].as_str().unwrap_or_default();
+            let expr = expr.replace(" * ", "*");
+            expr.contains("{{A}}*{{B}}").then(|| {
+                let product = format!("Math.imul({a},{b})");
+                expr.replace("{{A}}*{{B}}", &product).into_bytes()
+            })
+        }
+        "c_harness" | "c_project" => {
+            let enc = spec["input_encoding"].as_str().unwrap_or("text");
+            let bytes = decode_twin_input(spec["probe_input"].as_str().unwrap_or_default(), enc)?;
+            (!bytes.is_empty()).then(|| bytes.repeat(4096_usize.div_ceil(bytes.len())))
+        }
+        _ => None,
+    };
     let job = TwinJob {
         admitted,
         image,
@@ -2088,13 +2344,14 @@ fn run_and_judge_twin(
         indexed,
         file: target.file.trim().trim_start_matches("./"),
         spec,
-        recipe: spec["recipe"].as_str().unwrap_or_default(),
+        recipe,
         marker: mint_marker(),
         minted: (
             fill("probe_expr"),
             fill("control_expr"),
             (a * b).to_string(),
         ),
+        variant,
     };
     judge_twin_job(&job, target, replay)
 }
@@ -2113,102 +2370,223 @@ fn judge_twin_job(
             );
         }
     }
-    let (control, probe) = job.run(None)?;
     let mut v = TwinVerdict {
         reproduced: false,
         verified_fixed: false,
         reason: String::new(),
-        probe,
-        control,
-        functions: Vec::new(),
+        probe: TwinOutput {
+            exit_code: -1,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        control: TwinOutput {
+            exit_code: -1,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        code: ProvenCode::default(),
     };
-    let alter = |target: &TwinTarget, how| {
-        alter_finding_code(job.repo_root, target, how, &job.marker)
-            .map_err(|e| format!("inconclusive: {e}"))
+    let source = match job.recipe {
+        "foundry" => job.text("test_sol_source")?,
+        "c_harness" => job.text("harness_c")?,
+        "module_http" => job.text("harness_mjs")?,
+        _ => "",
     };
+    if let Some(problem) = harness_problem(job.recipe, source, job.file) {
+        v.reason = format!("not run: {problem}");
+        return Ok(v);
+    }
+    (v.control, v.probe) = job.run(None)?;
     let (shown, looks_fixed, reason) = match job.recipe {
         "foundry" => judge_foundry_replay(&v.probe, &v.control),
         "module_http" => judge_node_module_replay(&v.probe, &v.control, &job.minted.2),
         _ => judge_c_sanitizer_replay(job.file, &v.probe, &v.control),
     };
-    v.reason = match shown {
-        true => {
-            // Saved names may be gone while the bug is not, so fall back to the lines.
-            let by_lines = TwinTarget {
-                file: target.file.clone(),
-                lines: target.lines,
-                functions: Vec::new(),
-            };
-            let code = alter(target, Alter::Empty).or_else(|_| alter(&by_lines, Alter::Empty));
-            match code {
-                Err(e) if job.recipe != "c_project" => e,
-                Err(_) => {
-                    v.reproduced = true;
-                    reason
-                }
-                Ok(code) => {
-                    let names = code.functions.join(", ");
-                    let mut survives = Some(false);
-                    if job.recipe != "c_project" {
-                        survives = job.survives(&job.run(Some(&code.src))?.1);
-                        // Emptied Solidity that does not compile, or a check whose absence helps
-                        // the probe, is judged by making the function revert instead.
-                        if job.recipe == "foundry"
-                            && (survives.is_none() || (survives == Some(true) && code.check_only))
-                        {
-                            let same = TwinTarget {
-                                functions: code.functions.clone(),
-                                ..by_lines
-                            };
-                            let code = alter(&same, Alter::Mark)?;
-                            survives = job.survives(&job.run(Some(&code.src))?.1);
-                        }
-                    }
-                    v.functions = code.functions;
-                    match survives {
-                        Some(false) => {
-                            v.reproduced = true;
-                            reason
-                        }
-                        Some(true) => format!(
-                            "inconclusive: the probe does not depend on {}: it still works after Rust emptied `{names}`; use that file and check what the function did",
-                            job.file
-                        ),
-                        None => format!(
-                            "inconclusive: could not check that the probe depends on `{names}` in {}; the altered code did not build, run, or get called",
-                            job.file
-                        ),
-                    }
-                }
-            }
-        }
-        false if replay && looks_fixed && target.functions.is_empty() => {
-            "inconclusive: the probe no longer shows the bug, but this older proof does not name the function it used; run --twin-run again to confirm a fix".to_owned()
-        }
-        false if replay && looks_fixed => match alter(target, Alter::Mark) {
-            Err(e) => e,
+    if shown {
+        v.reason = match depends_on_target(job, target, &v.probe)? {
             Ok(code) => {
-                let (_, out) = job.run(Some(&code.src))?;
-                let names = code.functions.join(", ");
-                let called = match job.recipe {
-                    // Forge must have run the test: a compile error also quotes the source.
-                    "foundry" => job.survives(&out).is_some() && out.stdout.contains(&job.marker),
-                    _ => has_line(&out, &job.marker),
+                v.reproduced = true;
+                let names = code.names();
+                let site = crash_site(&v.probe.stderr).unwrap_or_default();
+                v.code = code;
+                let mut advice = match job.recipe {
+                    "c_project" => format!(
+                        "Ran in the sandbox. The sanitizer stopped inside `{names}`. Check that real use can reach it with this input."
+                    ),
+                    _ => format!(
+                        "Ran in the sandbox. The result depends on `{names}`. Check that the asserted behavior is a bug."
+                    ),
                 };
-                v.verified_fixed = called;
-                if called {
-                    format!("{reason}; the probe still calls `{names}`")
-                } else {
-                    format!(
-                        "inconclusive: the probe no longer shows the bug, but it stopped before calling `{names}`"
-                    )
+                if job.recipe == "c_harness" && site.harness_buffer {
+                    advice.push_str(
+                        " The overrun buffer belongs to the harness: check that a real caller can pass one that small.",
+                    );
                 }
+                format!("{reason}. {advice}")
             }
-        },
-        false if looks_fixed => "inconclusive: the probe does not show the bug".to_owned(),
-        false => reason,
-    };
+            Err(why) => format!("inconclusive: {why}"),
+        };
+    } else if replay && looks_fixed {
+        v.reason = match still_reaches_target(job, target)? {
+            Ok(checked) => {
+                v.verified_fixed = true;
+                format!(
+                    "verified_fixed: the saved proof no longer works. Checked: the control still works, the probe still calls `{}`, and {checked}. The bug may still exist in another form, so review the change before you mark the finding fixed",
+                    target.code.names()
+                )
+            }
+            Err(why) => format!("inconclusive: the saved proof no longer works, but {why}"),
+        };
+    } else if looks_fixed {
+        v.reason = "inconclusive: the probe does not show the bug".to_owned();
+    } else {
+        v.reason = reason;
+    }
     Ok(v)
+}
+
+/// Second half of a proof: the probe must stop working once the finding's function is emptied.
+/// The inner error says why there is no proof.
+fn depends_on_target(
+    job: &TwinJob<'_>,
+    target: &TwinTarget,
+    probe: &TwinOutput,
+) -> Result<Result<ProvenCode, String>, String> {
+    let by_lines = |code: ProvenCode| TwinTarget {
+        file: target.file.clone(),
+        lines: target.lines,
+        code,
+    };
+    let alter = |t: &TwinTarget, how| alter_finding_code(job.repo_root, t, how, &job.marker);
+    // Saved functions may be gone while the bug is not, so fall back to the lines.
+    let altered = match alter(target, Alter::Empty)
+        .or_else(|_| alter(&by_lines(ProvenCode::default()), Alter::Empty))
+    {
+        Ok(altered) => altered,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut code = altered.code;
+    let names = code.names();
+    let is_c = matches!(job.recipe, "c_harness" | "c_project");
+    if is_c {
+        let Some(crashed) = crashed_in(&probe.stderr, job.file, &code) else {
+            let site = crash_site(&probe.stderr).unwrap_or_default();
+            return Ok(Err(format!(
+                "the sanitizer stopped in `{}`, not in the finding's function `{names}`",
+                site.function
+            )));
+        };
+        code.functions.retain(|key, _| *key == crashed);
+    }
+    // A repository build has no authored harness, and emptying a function can break a build that
+    // runs its own output, so there the crash site is the whole check.
+    if job.recipe == "c_project" {
+        return Ok(Ok(code));
+    }
+    let mut survives = job.survives(&job.run(Some(&altered.src))?.1, &code);
+    // Emptied Solidity that does not compile, or a check whose absence helps the probe, is judged
+    // by making the function revert instead.
+    if job.recipe == "foundry"
+        && (survives.is_none() || (survives == Some(true) && altered.check_only))
+    {
+        let reverting = alter(&by_lines(code.clone()), Alter::Mark)?;
+        survives = job.survives(&job.run(Some(&reverting.src))?.1, &code);
+    }
+    Ok(match survives {
+        Some(false) => Ok(code),
+        Some(true) => Err(format!(
+            "the probe does not depend on `{names}` in {}: it still works after Rust emptied it. Import that file and assert what the function did. If the bug is something `{names}` fails to do, this check cannot prove it: call stop, and the finding stays source_trace",
+            job.file
+        )),
+        None => Err(format!(
+            "could not check that the probe depends on `{names}` in {}: the altered code did not build, run, or get called",
+            job.file
+        )),
+    })
+}
+
+/// Whether a proof that stopped working stopped because the finding's function changed. Returns
+/// what was checked. The inner error says what makes it uncertain.
+fn still_reaches_target(
+    job: &TwinJob<'_>,
+    target: &TwinTarget,
+) -> Result<Result<&'static str, String>, String> {
+    if target.code.functions.is_empty() {
+        return Ok(Err(
+            "this older proof does not name the function it used; run --twin-run again".to_owned(),
+        ));
+    }
+    let marked = match alter_finding_code(job.repo_root, target, Alter::Mark, &job.marker) {
+        Ok(marked) => marked,
+        Err(why) => return Ok(Err(why)),
+    };
+    let names = target.code.names();
+    if marked.code.functions != target.code.functions {
+        return Ok(Err(format!(
+            "the parameters of `{names}` changed, so the old probe may not call it correctly; run --twin-run again"
+        )));
+    }
+    let known = &target.code.entry_points;
+    let added: Vec<&str> = (marked.code.entry_points.difference(known))
+        .map(String::as_str)
+        .collect();
+    if !added.is_empty() {
+        return Ok(Err(format!(
+            "{} has functions it did not have before (`{}`), and the bug may have moved there",
+            job.file,
+            added.join("`, `")
+        )));
+    }
+    let (variant, out) = job.run(Some(&marked.src))?;
+    // Output is cut at a limit, and a missing marker must not be read as an answer.
+    let cut_off = |o: &TwinOutput| o.stdout.len() > 100_000;
+    let called = match job.recipe {
+        // Forge must have run the test: a compile error also quotes the source.
+        "foundry" => job.survives(&out, &target.code).is_some() && out.stdout.contains(&job.marker),
+        _ => has_line(&out, &job.marker),
+    };
+    if !called {
+        return Ok(Err(format!("the probe stopped before calling `{names}`")));
+    }
+    Ok(match job.recipe {
+        "foundry" => {
+            let finish = alter_finding_code(job.repo_root, target, Alter::Finish, &job.marker)?;
+            let (_, out) = job.run(Some(&finish.src))?;
+            if job.survives(&out, &target.code).is_none() || cut_off(&out) {
+                Err(format!(
+                    "could not check whether `{names}` refuses the call"
+                ))
+            } else if out.stdout.contains(&job.marker) {
+                Err(format!(
+                    "`{names}` still runs to its end for the probe and only the final assertion changed"
+                ))
+            } else {
+                Ok("the call is now refused")
+            }
+        }
+        "module_http" => {
+            let waits = ["await", ".then"].iter().any(|w| {
+                let harness = job.spec["harness_mjs"].as_str().unwrap_or_default();
+                harness.contains(w)
+            });
+            if job.variant.is_some() && variant.stdout.contains(&job.minted.2) {
+                Err("the same product written without `*` still comes back, so the bug is still there".to_owned())
+            } else if !waits && has_line(&out, &format!("{}async", job.marker)) {
+                Err(format!(
+                    "`{names}` now returns a promise that the saved harness does not wait for"
+                ))
+            } else {
+                Ok("neither the saved input nor a variant of it returns the product")
+            }
+        }
+        _ if crashed_in(&variant.stderr, job.file, &target.code).is_some() => Err(
+            "a longer input still makes the sanitizer stop, so the bug may still be there"
+                .to_owned(),
+        ),
+        _ => Ok("the saved input and a longer one both run without a sanitizer report"),
+    })
 }
 
 fn has_line(out: &TwinOutput, line: &str) -> bool {
@@ -2383,7 +2761,7 @@ pub async fn replay_saved_twin_proof(
     let target = TwinTarget {
         file,
         lines,
-        functions: string_list(&spec_val, "functions"),
+        code: serde_json::from_value(spec_val["code"].clone()).unwrap_or_default(),
     };
     let (repo_owned, spec_bg, image_bg) =
         (repo_root.to_path_buf(), spec_val.clone(), image.clone());
@@ -2393,7 +2771,7 @@ pub async fn replay_saved_twin_proof(
         mut reason,
         probe: probe_out,
         control: ctrl_out,
-        functions,
+        code,
     } = tokio::task::spawn_blocking(move || {
         run_and_judge_twin(
             &admitted_tok,
@@ -2436,7 +2814,7 @@ pub async fn replay_saved_twin_proof(
         );
         obj.insert("reason".to_owned(), serde_json::json!(reason));
         if reproduced {
-            obj.insert("functions".to_owned(), serde_json::json!(functions));
+            obj.insert("code".to_owned(), serde_json::json!(code));
             obj.insert("image_id".to_owned(), serde_json::json!(image_id));
         }
     }
@@ -2460,10 +2838,6 @@ pub async fn replay_saved_twin_proof(
         reproduced,
         &notes,
     )?;
-    if verified_fixed {
-        update_finding_status(store, finding_id, "fixed")?;
-    }
-
     Ok(TwinReplayOutcome {
         finding_id,
         recipe,
@@ -2620,7 +2994,7 @@ mod replay_judge_tests {
                 "==1==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7f\n    #0 0xaa in strcpy (/work/_sekiwake_bin+0xaa) (BuildId: 1f)\n    #1 0xbb in f(char const*) {frame}\n    #2 0xcc in main /work/_sekiwake_harness.c:9:3\n\nfreed by thread T0 here:\n    #0 0xdd in g /work/src/parser.c:4:1\n"
             )
         };
-        let ubsan = "/work/src/parser.c:5:3: runtime error: index 9 out of bounds\n".to_owned();
+        let ubsan = "/work/src/parser.c:5:3: runtime error: index 9 out of bounds\n    #0 0xaa in f /work/src/parser.c:5:3\n".to_owned();
         for (stdout, stderr, want) in [
             ("", report("/work/lib/../src/parser.c:12:3"), true),
             ("", ubsan, true),
@@ -2655,15 +3029,16 @@ mod replay_judge_tests {
             let target = TwinTarget {
                 file: file.to_owned(),
                 lines: (line, line),
-                functions: Vec::new(),
+                code: ProvenCode::default(),
             };
             let code = alter_finding_code(&dir, &target, how, "MARK").unwrap();
-            (code.src, code.functions.join(","), code.check_only)
+            let names: Vec<String> = code.code.functions.into_keys().collect();
+            (code.src, names.join(" "), code.check_only)
         };
         let sol = "contract A {\n  constructor() { x = 1; }\n  modifier only() { require(ok); _; }\n  function f(uint a) external only returns (uint) { return a; }\n  function g() internal only { h(); }\n}\n";
         let (src, name, check) = alter("A.sol", sol, 4, Alter::Empty);
         assert_eq!(src, sol.replace("{ return a; }", "{}"));
-        assert_eq!((name.as_str(), check), ("f", false));
+        assert_eq!((name.as_str(), check), ("A.f(uint)", false));
         let (src, _, check) = alter("A.sol", sol, 3, Alter::Empty);
         assert!(src.contains("modifier only() { _; }") && check);
         let (src, _, check) = alter("A.sol", sol, 5, Alter::Mark);
@@ -2671,7 +3046,10 @@ mod replay_judge_tests {
         assert!(src.contains("{ if (true) { revert(\"MARK\"); } h(); }"));
         // A finding on the contract itself leaves the constructor alone.
         let (src, name, _) = alter("A.sol", sol, 6, Alter::Empty);
-        assert!(src.contains("x = 1") && name == "only,f,g", "{name}");
+        assert!(
+            src.contains("x = 1") && name == "A.f(uint) A.g() A.only()",
+            "{name}"
+        );
 
         let c = "static char *dup(char *s) {\n  return s;\n}\nint n(void) { return 1; }\n";
         let (src, name, _) = alter("a.c", c, 2, Alter::Empty);
@@ -2686,10 +3064,7 @@ mod replay_judge_tests {
         // The callback on the query's line is an argument; the route handler is to blame.
         let js = "app.get('/x', (req, res) => {\n  db.query('q' + req.q, (e, r) => {\n    res.json(r);\n  });\n});\n";
         let (src, name, _) = alter("a.js", js, 2, Alter::Empty);
-        assert!(
-            !src.contains("db.query") && name.starts_with("app.get('/x'"),
-            "{src}"
-        );
+        assert!(!src.contains("db.query") && name == "app.get('/x'", "{src}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
