@@ -54,6 +54,13 @@ Corrections made on 2026-12-21:
 | 2026-12-21 | `8cf3764` (Phase 1 `--url` live verifier + 3/3 fresh-nonce pure-Rust oracles + `$0` ProofSpec replay) | **3 of 8** (`15/40`, 7 executed proofs, 0 invalid) | **5 of 8** (`25/40`, 27 findings, 0 invalid) | 529 + live | ~10 min | ~$0.18 ($0.12 static + $0.05 live) |
 | 2026-12-21 | Fast live (`--no-sweep --no-variant-analysis --limit 45 --url`, `auth_sessions` replay) | **2 of 8** (`10/40`, 4 executed proofs, 0 invalid) | **2 of 8** (`10/40`, 16 findings, 0 invalid) | 2-round + live | **5.2 min** | **$0.09** ($0.06 static + $0.03 live) |
 | 2026-12-21 | `v0.1.0+` (pure-Rust HS256/`alg:none` JWT session minting + `cookie:<name>:<handle>` vault + RFC 7578 multipart CRLF) | **5 of 8** (`23/40` judge strict; **4 of 8** pure-Rust `executed` GT matches, 8 executed proofs, 0 invalid) | **5 of 8** (`25/40`, 27 findings, 0 invalid) | 529 + live | ~13.8 min | ~$0.22 ($0.12 static + $0.09 live). Verifies the same saved run as the `8cf3764` row, after support for the missed proof types was added |
+| 2026-12-21 | `164b7a1` (v0.2.0), 4 runs, source only, default limit of 60 | Not judged | GT files `10`, `8`, `4`, `5` of 17 (mean 6.8). Exact GT lines `6`, `4`, `4`, `5` (mean 4.8). 19 to 24 findings | Not recorded | 4.2 to 5.1 min | $0.12 to $0.14 a run |
+| 2026-12-21 | `bee84f1`, 4 runs, source only, default limit of 300 | Not judged | GT files `5`, `11`, `9`, `10` of 17 (mean 8.8). Exact GT lines `5`, `7`, `6`, `6` (mean 6.0). 19 to 29 findings | Not recorded | 4.4 to 5.9 min | $0.13 to $0.14 a run |
+
+The last two rows were run side by side with `claude-haiku-5-5`. The newer build
+matched two more files on average, but the ranges overlap, so four runs cannot show that it finds more. They
+do not show that it finds less. It read 51 to 69 of 283 code files in full, which
+is the first thing to improve.
 
 ### Multi-Domain Offline Digital Twin (`--twin-run`)
 
