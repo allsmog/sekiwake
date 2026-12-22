@@ -15,14 +15,13 @@ use crate::investigation::repo::{
     build_worker_projection, insert_fact, log_activity_with_usage, set_intent_state,
 };
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, read_spill_slice,
+    attach_activity_hooks, attach_fail_loop_guard, read_repo_lines, read_spill_slice,
     run_ast_search, run_text_search,
 };
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage};
 use crate::platform::Store;
 use crate::surface::{
-    AssetObservation, SymbolIndex, coverage_counts, mark_file_audited, record_asset,
-    untested_assets,
+    AssetObservation, SymbolIndex, coverage_counts, mark_lines_read, record_asset, untested_assets,
 };
 
 /// Wall-clock limit for one worker, so a stuck provider call cannot hold back the
@@ -116,7 +115,7 @@ impl WorkerTools {
         line_start: Option<u32>,
         line_end: Option<u32>,
     ) -> Result<String, ToolError> {
-        let out = read_repo_slice(
+        let (out, read) = read_repo_lines(
             &self.repo_root,
             &file_path,
             line_start,
@@ -124,7 +123,16 @@ impl WorkerTools {
             &self.nonce,
         )
         .map_err(ToolError::msg)?;
-        let _ = mark_file_audited(&self.store, self.target_id, self.intent_node_id, &file_path);
+        if let Some((path, first, last)) = read {
+            let _ = mark_lines_read(
+                &self.store,
+                self.target_id,
+                self.intent_node_id,
+                &path,
+                first,
+                last,
+            );
+        }
         self.sync_live_coverage();
         Ok(out)
     }

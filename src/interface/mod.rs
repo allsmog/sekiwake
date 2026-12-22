@@ -28,7 +28,7 @@ use crate::investigation::{
 };
 use crate::platform::{Store, default_data_dir};
 use crate::runtime::{DEFAULT_MODEL, build_live_model};
-use crate::surface::{index_repo, mark_file_audited};
+use crate::surface::{index_repo, mark_lines_read};
 
 pub use mcp::{handle_mcp_request, serve_mcp};
 pub use tui::run_tui;
@@ -564,9 +564,13 @@ pub async fn run_cli() -> Result<(), String> {
                 _ => None,
             };
             let diff_scope = if cli.diff.is_some() || cli.staged {
-                git_diff_changed_files(&repo, cli.diff.as_deref(), cli.staged)?
+                Some(git_diff_changed_files(
+                    &repo,
+                    cli.diff.as_deref(),
+                    cli.staged,
+                )?)
             } else {
-                Vec::new()
+                None
             };
             let goal = cli.goal.unwrap_or_else(|| default_goal(&repo));
             let bg_store = store.clone();
@@ -617,9 +621,13 @@ pub async fn run_cli() -> Result<(), String> {
     };
 
     let diff_scope = if cli.diff.is_some() || cli.staged {
-        git_diff_changed_files(&repo, cli.diff.as_deref(), cli.staged)?
+        Some(git_diff_changed_files(
+            &repo,
+            cli.diff.as_deref(),
+            cli.staged,
+        )?)
     } else {
-        Vec::new()
+        None
     };
 
     let store = Store::open(&data_dir)?;
@@ -690,13 +698,15 @@ pub async fn run_cli() -> Result<(), String> {
     .await?;
     print_warning(&summary);
 
+    if !summary.skipped.is_empty() {
+        eprintln!("not reviewed: {}", summary.skipped.join("; "));
+    }
     if cli.sarif {
         eprintln!(
-            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
+            "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
             summary.run_id,
             summary.indexed_files,
-            summary.coverage.entry_points_audited,
-            summary.coverage.entry_points_total,
+            summary.coverage,
             summary.findings.len(),
             summary.usage.input_tokens,
             summary.usage.output_tokens,
@@ -715,11 +725,10 @@ pub async fn run_cli() -> Result<(), String> {
 
     if cli.json {
         eprintln!(
-            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
+            "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
             summary.run_id,
             summary.indexed_files,
-            summary.coverage.entry_points_audited,
-            summary.coverage.entry_points_total,
+            summary.coverage,
             summary.findings.len(),
             summary.usage.input_tokens,
             summary.usage.output_tokens,
@@ -736,11 +745,10 @@ pub async fn run_cli() -> Result<(), String> {
     }
 
     println!(
-        "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
+        "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
         summary.run_id,
         summary.indexed_files,
-        summary.coverage.entry_points_audited,
-        summary.coverage.entry_points_total,
+        summary.coverage,
         summary.findings.len(),
         summary.usage.input_tokens,
         summary.usage.output_tokens,
@@ -1085,7 +1093,14 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
             Ok((rid, gid, i_http, i_c))
         })?;
 
-    mark_file_audited(&store, indexed.target_id, goal_id, "lib/auth.js")?;
+    mark_lines_read(
+        &store,
+        indexed.target_id,
+        goal_id,
+        "lib/auth.js",
+        1,
+        i64::MAX,
+    )?;
 
     // Finding 1: Critical SQLi with executed HTTP proof + redacted http_exchange + replayable ProofSpec.
     let f1 = record_finding(

@@ -12,7 +12,7 @@ const INIT_SQL: &str = include_str!("../../migrations/0001_init.sql");
 /// steps a database already has, so only ever append here. A CHECK list cannot be
 /// altered in place: its step has to rebuild the table (foreign keys are off meanwhile).
 const UPGRADES: &[fn(&Connection) -> rusqlite::Result<()>] =
-    &[add_run_cache_columns, add_run_cost_column];
+    &[add_run_cache_columns, add_run_cost_column, add_lines_read];
 
 /// `stop_reason` of a run whose process ended before the run finished.
 pub(crate) const INTERRUPTED_REASON: &str = "interrupted: the process ended before this run finished; token counts cover finished model calls only";
@@ -154,6 +154,21 @@ fn add_run_cache_columns(conn: &Connection) -> rusqlite::Result<()> {
 /// NULL means the cost is unknown: an older run, or a model with no verified price.
 fn add_run_cost_column(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("ALTER TABLE runs ADD COLUMN cost_usd REAL")
+}
+
+/// Line ranges of a module that a node was actually shown. Coverage is derived from these, so
+/// runs from before this table show no lines read.
+fn add_lines_read(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE lines_read (
+             node_id    INTEGER NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+             asset_id   INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+             line_start INTEGER NOT NULL,
+             line_end   INTEGER NOT NULL,
+             PRIMARY KEY (node_id, asset_id, line_start, line_end)
+         );
+         CREATE INDEX idx_lines_read_asset ON lines_read(asset_id);",
+    )
 }
 
 /// Settles runs whose process is gone. A live run renews `last_heartbeat_at` on its goal

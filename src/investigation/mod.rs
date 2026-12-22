@@ -28,8 +28,8 @@ use crate::governance::ScopedTarget;
 use crate::investigation::live_verifier::run_live_url_verification;
 use crate::investigation::planner::{run_planner_round, worker_progress};
 use crate::investigation::repo::{
-    RETRY_HINT, RunHeartbeat, close_open_run, finish_run, init_run_graph, log_step_error,
-    settle_run,
+    RETRY_HINT, RunHeartbeat, close_open_run, finish_run, init_run_graph, log_skipped,
+    log_step_error, settle_run, skipped_work,
 };
 use crate::investigation::sweep::run_extract_sweep;
 use crate::investigation::threat_model::run_threat_model;
@@ -139,6 +139,8 @@ pub struct RunSummary {
     /// What an incomplete run lost, in plain words. Show it to the user once.
     pub warning: Option<String>,
     pub findings: Vec<FindingRecord>,
+    /// One line per kind of work a cap or the diff scope left out.
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,18 +154,18 @@ pub(crate) struct IntentTask {
 /// Runs the domain-agnostic Planner + Parallel Workers security review loop
 /// on Strands, persisting all intents, facts, findings, anchors, and activity.
 pub async fn run_review(store: &Store, cfg: RunConfig) -> Result<RunSummary, String> {
-    run_review_with_diff(store, cfg, Vec::new()).await
+    run_review_with_diff(store, cfg, None).await
 }
 
 /// Runs the security review loop with an optional PR-diff / commit-range file scope.
-/// When `diff_scope` is non-empty, full-repository indexing and `SymbolIndex` remain
-/// intact (so `find_definition` and `find_callers` resolve across unchanged files),
-/// while `diff_scope` files are prioritized at the top of planner context and injected
-/// as a `PR-Diff Focus Scope` block.
+/// With a scope, full-repository indexing and `SymbolIndex` remain intact (so
+/// `find_definition` and `find_callers` resolve across unchanged files), the changed files
+/// lead the planner context, and the sweep and variant passes cover only the changed files
+/// and their direct callers and callees. An empty scope means nothing changed, so nothing runs.
 pub async fn run_review_with_diff(
     store: &Store,
     cfg: RunConfig,
-    diff_scope: Vec<String>,
+    diff_scope: Option<Vec<String>>,
 ) -> Result<RunSummary, String> {
     let live = cfg.live.clone();
     let mut started = None;
@@ -205,8 +207,8 @@ pub fn stop_run(
 
 async fn review(
     store: &Store,
-    cfg: RunConfig,
-    diff_scope: Vec<String>,
+    mut cfg: RunConfig,
+    diff_scope: Option<Vec<String>>,
     started: &mut Option<i64>,
 ) -> Result<RunSummary, String> {
     let planner_id = match &cfg.planner_model {
@@ -226,7 +228,7 @@ async fn review(
     );
     update_live(&cfg.live, |s| s.status = "indexing repository".to_owned());
     let indexed = index_repo(store, &cfg.repo_root)?;
-    let normalized_diff_scope = normalize_diff_scope(&diff_scope);
+    let normalized_diff_scope = normalize_diff_scope(diff_scope.as_deref().unwrap_or_default());
     let repo_rules: Option<Arc<String>> = load_repo_rules(&cfg.repo_root).map(Arc::new);
     let (run_id, goal_node_id) = init_run_graph(
         store,
@@ -242,6 +244,9 @@ async fn review(
     *started = Some(run_id);
     update_live(&cfg.live, |s| s.run_id = Some(run_id));
 
+    for what in &indexed.skipped {
+        log_skipped(store, run_id, goal_node_id, what);
+    }
     let initial_cov = coverage_counts(store, indexed.target_id, run_id)?;
     update_live(&cfg.live, |s| {
         s.status = "planning round 1".to_owned();
@@ -263,6 +268,18 @@ async fn review(
     let max_workers = cfg.max_parallel_workers.clamp(1, 8);
 
     let mut stop_reason = "completed".to_owned();
+    let mut max_rounds = max_rounds;
+    if diff_scope.is_some() && normalized_diff_scope.is_empty() {
+        let what = "everything: the diff adds or modifies no files";
+        log_skipped(store, run_id, goal_node_id, what);
+        stop_reason = "no_changed_files".to_owned();
+        max_rounds = 0;
+        cfg.threat_model = ThreatModelMode::None;
+        cfg.enable_sweep = false;
+        cfg.enable_variant_analysis = false;
+        cfg.live_url = None;
+        cfg.twin = None;
+    }
     let files = Arc::new(prioritize_diff_files(indexed.files, &normalized_diff_scope));
     let submodules = Arc::new(indexed.submodules);
     let symbols = Arc::new(SymbolIndex::build_with_submodules(
@@ -270,6 +287,18 @@ async fn review(
         &files,
         &submodules,
     ));
+
+    let scope = diff_scope.map(|_| symbols.diff_scope(&normalized_diff_scope));
+    if let Some(s) = &scope
+        && (cfg.enable_sweep || cfg.enable_variant_analysis)
+    {
+        let what = format!(
+            "files outside the diff, except {} direct caller or callee file(s) of {} changed file(s)",
+            s.neighbors.len(),
+            s.changed.len()
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
+    }
 
     if cfg.threat_model != ThreatModelMode::None {
         update_live(&cfg.live, |s| {
@@ -463,6 +492,7 @@ async fn review(
             indexed.target_id,
             goal_node_id,
             max_workers,
+            scope.as_ref(),
         )
         .await
         {
@@ -516,6 +546,7 @@ async fn review(
             indexed.target_id,
             goal_node_id,
             max_workers,
+            scope.as_ref(),
         )
         .await
         {
@@ -598,6 +629,7 @@ async fn review(
     }
     let findings = list_findings(store, run_id)?;
     let coverage = coverage_counts(store, indexed.target_id, run_id)?;
+    let skipped = skipped_work(store, run_id)?;
     update_live(&cfg.live, |s| {
         s.status = outcome.status.to_owned();
         s.warning = outcome.message.clone();
@@ -605,6 +637,10 @@ async fn review(
         s.findings = findings.clone();
         s.usage = total_usage;
         s.stop_reason = stop_reason.clone();
+        if !skipped.is_empty() {
+            s.recent_activity
+                .push(format!("[core] not reviewed: {}", skipped.join("; ")));
+        }
         s.done = true;
     });
 
@@ -618,6 +654,7 @@ async fn review(
         stop_reason,
         warning: outcome.message,
         findings,
+        skipped,
     })
 }
 
@@ -900,7 +937,7 @@ mod tests {
                 twin: None,
                 live: None,
             },
-            vec!["src/invoice.js".to_owned()],
+            Some(vec!["src/invoice.js".to_owned()]),
         )
         .await
         .unwrap();

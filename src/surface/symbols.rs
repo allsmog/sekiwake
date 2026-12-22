@@ -6,13 +6,15 @@ use ast_grep_core::{Language, Node, tree_sitter::StrDoc};
 use ast_grep_language::{LanguageExt, SupportLang};
 
 use crate::governance::confine_path;
-use crate::surface::{is_in_submodule, is_low_priority_path};
+use crate::surface::{DiffScope, is_in_submodule, is_low_priority_path};
 
 const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_DEF_RESULTS: usize = 6;
 const MAX_DEF_BODY_LINES: usize = 55;
 const MAX_CALLER_RESULTS: usize = 40;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+/// A name defined in more files than this is too ambiguous to link two files.
+const MAX_NEIGHBOR_DEF_FILES: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct SymbolDef {
@@ -272,6 +274,28 @@ impl SymbolIndex {
         idx
     }
 
+    /// Resolves the changed files' direct callers and callees by symbol name.
+    pub fn diff_scope(&self, changed: &[String]) -> DiffScope {
+        let changed: HashSet<String> = changed.iter().cloned().collect();
+        let mut neighbors = HashSet::new();
+        for (name, calls) in &self.calls_by_name {
+            let Some(defs) = self.defs_by_name.get(name) else {
+                continue;
+            };
+            let def_files: HashSet<&String> = defs.iter().map(|d| &d.file_path).collect();
+            if def_files.len() > MAX_NEIGHBOR_DEF_FILES {
+                continue;
+            }
+            if def_files.iter().any(|f| changed.contains(*f)) {
+                neighbors.extend(calls.iter().map(|c| c.file_path.clone()));
+            } else if calls.iter().any(|c| changed.contains(&c.file_path)) {
+                neighbors.extend(def_files.into_iter().cloned());
+            }
+        }
+        neighbors.retain(|f| !changed.contains(f));
+        DiffScope { changed, neighbors }
+    }
+
     pub fn file_score(&self, rel: &str) -> u64 {
         self.file_scores.get(rel).copied().unwrap_or(0)
     }
@@ -498,6 +522,11 @@ fn resolve_lang(rel: &str, repo_has_cpp: bool) -> Option<SupportLang> {
         return Some(SupportLang::Cpp);
     }
     SupportLang::from_path(rel)
+}
+
+/// True for paths in a language the symbol index parses (no markup or data formats).
+pub(crate) fn is_code_file(rel: &str) -> bool {
+    resolve_lang(rel, false).is_some()
 }
 
 fn is_minified_source(src: &str) -> bool {

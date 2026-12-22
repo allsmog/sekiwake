@@ -1,9 +1,7 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{OptionalExtension, params};
 use strands::{Agent, Error, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::governance::frame_untrusted;
@@ -20,7 +18,7 @@ use crate::investigation::tools_common::{
 };
 use crate::investigation::{IntentTask, LiveHandle, tell_user};
 use crate::platform::Store;
-use crate::surface::SymbolIndex;
+use crate::surface::{SymbolIndex, lines_read_total};
 
 pub(crate) const MAX_INTENTS_PER_ROUND: usize = 4;
 
@@ -271,7 +269,7 @@ fn format_diff_scope_block(nonce: &str, diff_scope: &[String]) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WorkerProgress {
     findings: i64,
-    lines_read: usize,
+    lines_read: i64,
     questions_settled: usize,
 }
 
@@ -280,6 +278,7 @@ pub(crate) fn worker_progress(
     target_id: i64,
     run_id: i64,
 ) -> Result<WorkerProgress, String> {
+    let lines_read = lines_read_total(store, target_id, run_id)?;
     store.with_conn(|conn| {
         let query = || -> rusqlite::Result<WorkerProgress> {
             let findings = conn.query_row(
@@ -287,36 +286,6 @@ pub(crate) fn worker_progress(
                 [run_id],
                 |r| r.get(0),
             )?;
-
-            let mut reads = conn.prepare(
-                "SELECT a.detail FROM activity a
-                     WHERE a.run_id = ?1 AND a.kind = 'tool_use' AND a.tool = 'read_file'
-                       AND a.worker <> 'planner'
-                       AND EXISTS (SELECT 1 FROM activity r
-                                   WHERE r.run_id = a.run_id AND r.node_id = a.node_id
-                                     AND r.kind = 'tool_result' AND r.is_error = 0
-                                     AND r.tool_use_id = a.tool_use_id)",
-            )?;
-            let mut file_len = conn.prepare(
-                "SELECT line_end FROM assets
-                     WHERE target_id = ?1 AND kind = 'module' AND file_path = ?2",
-            )?;
-            let mut lines = BTreeSet::new();
-            for raw in reads.query_map([run_id], |r| r.get::<_, String>(0))? {
-                let input: serde_json::Value = serde_json::from_str(&raw?).unwrap_or_default();
-                let path = input["file_path"].as_str().unwrap_or("").trim();
-                let path = path.trim_start_matches("./").replace('\\', "/");
-                let start = input["line_start"].as_i64().unwrap_or(1).max(1);
-                let mut end = input["line_end"].as_i64().unwrap_or(start + 199).max(start);
-                let known_len: Option<Option<i64>> = file_len
-                    .query_row(params![target_id, path], |r| r.get(0))
-                    .optional()?;
-                if let Some(len) = known_len.flatten().filter(|n| *n > 0) {
-                    end = end.min(len);
-                }
-                // A read returns at most 16 KiB, so a huge requested range is not huge.
-                lines.extend((start..=end.min(start + 9_999)).map(|n| (path.clone(), n)));
-            }
 
             let mut intents = conn.prepare(
                 "SELECT n.id, COALESCE(json_extract(n.payload, '$.summary'), ''),
@@ -338,7 +307,7 @@ pub(crate) fn worker_progress(
             }
             Ok(WorkerProgress {
                 findings,
-                lines_read: lines.len(),
+                lines_read,
                 questions_settled: settled.len(),
             })
         };

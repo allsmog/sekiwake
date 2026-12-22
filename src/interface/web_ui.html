@@ -627,7 +627,7 @@ function renderAll() {
     <div class="metric"><div class="k">Scan Status</div><div class="v"><span class="badge ${r.status==='completed'?'b-pass':r.status==='failed'?'b-fail':'b-medium'}">${esc(r.status)}</span></div><div class="sub">${esc(r.stop_reason || r.model)}</div></div>
     <div class="metric"><div class="k">Policy Gate (Decoupled)</div><div class="v"><span class="badge ${gate.cls}">${esc(gate.label)}</span></div><div class="sub">Recomputes live on triage</div></div>
     <div class="metric"><div class="k">Findings &amp; Proofs</div><div class="v">${activeCount} active <span style="font-size:13px;color:var(--muted)">/ ${fnds.length} total</span></div><div class="sub">${execCount} executed | ${fpCount} FP</div></div>
-    <div class="metric"><div class="k">Module Coverage</div><div class="v">${cov.modules_audited} / ${cov.modules_total}</div><div class="sub">Surfaces: ${cov.entry_points_audited}/${cov.entry_points_total}</div></div>
+    <div class="metric"><div class="k">Code Files Read In Full</div><div class="v">${cov.modules_audited} / ${cov.modules_total}</div><div class="sub">${cov.modules_in_part} in part | ${cov.lines_read}/${cov.lines_total} lines | Surfaces: ${cov.entry_points_audited}/${cov.entry_points_total}</div></div>
     <div class="metric"><div class="k">Estimated Spend</div><div class="v">${usd(r.est_cost_usd, 2)}</div><div class="sub">${(r.input_tokens/1000).toFixed(1)}k in | ${(r.output_tokens/1000).toFixed(1)}k out</div></div>
     <div class="metric"><div class="k">Prompt Cache Read</div><div class="v">${esc(cacheTxt)}</div><div class="sub">${r.cache_read_tokens === null ? 'pre-migration run' : `${((r.cache_read_tokens||0)/1000).toFixed(0)}k cached`}</div></div>
   `;

@@ -13,7 +13,7 @@ use sekiwake::finding::to_judge_findings;
 use sekiwake::governance::confine_path;
 use sekiwake::investigation::{
     BudgetTracker, DEFAULT_PARALLEL_WORKERS, RunBudget, RunConfig, ThreatModelMode, TokenUsage,
-    find_semantic_duplicate_intent, run_review,
+    find_semantic_duplicate_intent, run_review, run_review_with_diff,
 };
 use sekiwake::platform::Store;
 use sekiwake::runtime::{ProviderKind, fake_model, provider_for_model};
@@ -4964,7 +4964,8 @@ async fn planner_sees_exhausted_and_blocked_intents_as_unfinished() {
         json!({"reason": "no more"}),
     ));
     turns.push(MockTurn::content(["Done."]));
-    let (model, log) = sekiwake::runtime::fake_model_with_log(turns);
+    let model = fake_model(turns);
+    let log = model.clone();
     let mut cfg = outcome_config(repo, model);
     cfg.limit_turns = 30;
     run_review(&store, cfg).await.unwrap();
@@ -4990,8 +4991,7 @@ async fn closing_the_terminal_ui_records_stopped_runs_and_returns_errors() {
         let mut cfg = outcome_config(repo, model);
         cfg.live = Some(live.clone());
         let run_store = store.clone();
-        let review =
-            tokio::spawn(async move { run_review_with_diff(&run_store, cfg, Vec::new()).await });
+        let review = tokio::spawn(async move { run_review_with_diff(&run_store, cfg, None).await });
         (live, review)
     };
 
@@ -5535,6 +5535,346 @@ async fn next_plan_shows_which_directions_did_not_finish_and_why() {
             "missing {expected:?} in {next_plan}"
         );
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn coverage_config(
+    repo: &std::path::Path,
+    model: std::sync::Arc<dyn strands::models::Model>,
+) -> RunConfig {
+    RunConfig {
+        repo_root: repo.to_path_buf(),
+        goal: "Check coverage accounting".to_owned(),
+        model_id: "claude-haiku-5-5".to_owned(),
+        provider_name: "anthropic".to_owned(),
+        model,
+        planner_model: None,
+        threat_model: ThreatModelMode::None,
+        enable_sweep: false,
+        enable_variant_analysis: false,
+        max_parallel_workers: 1,
+        limit_turns: 12,
+        budget: RunBudget::default(),
+        live_url: None,
+        twin: None,
+        live: None,
+    }
+}
+
+fn tools_turn(calls: impl IntoIterator<Item = (&'static str, serde_json::Value)>) -> MockTurn {
+    MockTurn::content(calls.into_iter().enumerate().map(|(i, (name, input))| {
+        ContentBlock::from(ToolUseBlock::new(name, format!("{name}-{i}"), input))
+    }))
+}
+
+fn intent_turns(scope: &str) -> [MockTurn; 2] {
+    [
+        tools_turn([(
+            "add_intent",
+            json!({"summary": "Audit one file", "scope_paths": scope, "rationale": "Untrusted input"}),
+        )]),
+        MockTurn::text("Dispatched."),
+    ]
+}
+
+/// One worker that reads nothing, then a planner that hands over to the sweep.
+fn finish_turns() -> Vec<MockTurn> {
+    let mut turns = intent_turns("src").to_vec();
+    turns.extend([
+        MockTurn::text("Nothing found."),
+        tools_turn([("finish_review", json!({"reason": "hand off to sweep"}))]),
+        MockTurn::text("Done planning."),
+    ]);
+    turns
+}
+
+fn eval_finding(file: &str, line: u32) -> (&'static str, serde_json::Value) {
+    (
+        "record_finding",
+        json!({
+            "vuln_class": "code_injection", "name": "eval of query input", "severity": "critical",
+            "file_path": file, "line_start": line, "line_end": line,
+            "counterevidence": "Checked the handler; no validation before eval().",
+            "summary": "query input reaches eval()", "report_md": "Query input reaches eval()."
+        }),
+    )
+}
+
+fn eval_candidate(file: &str, line: usize) -> serde_json::Value {
+    json!({
+        "vuln_class": "code_injection", "name": "eval", "severity": "high", "file_path": file,
+        "line_start": line, "line_end": line, "summary": "input reaches eval", "guard_gap": "none"
+    })
+}
+
+const EMPTY_EXTRACT: &str = r#"{"handlers":[],"candidates":[]}"#;
+
+#[tokio::test]
+async fn partly_read_file_keeps_unread_lines_uncovered_and_the_sweep_reads_them() {
+    let root = temp_dir("partial-read");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let mut lines = vec!["//".to_owned(); 600];
+    lines[9] = "app.get('/early', (req, res) => res.json({}));".to_owned();
+    lines[499] = "app.get('/late', (req, res) => eval(req.query.x));".to_owned();
+    fs::write(repo.join("src/big.js"), lines.join("\n")).unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let route = |name: &str, line: u32| {
+        (
+            "record_asset",
+            json!({"kind": "entry_point", "name": name, "file_path": "src/big.js", "line_start": line}),
+        )
+    };
+    let worker = tools_turn([
+        route("early", 10),
+        route("late", 500),
+        (
+            "read_file",
+            json!({"file_path": "./src/big.js", "line_start": 1, "line_end": 50}),
+        ),
+        (
+            "read_file",
+            json!({"file_path": "src/big.js", "line_start": 1, "line_end": 50}),
+        ),
+    ]);
+
+    // Without the sweep, only lines 1-50 and the route inside them count as read.
+    let mut turns = intent_turns("src/big.js").to_vec();
+    turns.extend([worker.clone(), MockTurn::text("Done.")]);
+    let summary = run_review(&store, coverage_config(&repo, fake_model(turns.clone())))
+        .await
+        .unwrap();
+    assert_eq!(summary.coverage.entry_points_total, 2);
+    assert_eq!(summary.coverage.entry_points_audited, 1);
+    let cov = serde_json::to_value(&summary.coverage).unwrap();
+    assert_eq!(cov["modules_audited"], 0);
+    assert_eq!(cov["modules_in_part"], 1);
+    assert_eq!(
+        (&cov["lines_read"], &cov["lines_total"]),
+        (&json!(50), &json!(600))
+    );
+
+    assert_eq!(
+        summary.coverage.to_string(),
+        "read: 0/1 code files in full, 1 in part (50/600 lines) | recorded surfaces read: 1/2"
+    );
+
+    // With the sweep, the unread rest is sent and the real bug at line 500 is still reported.
+    turns.extend([
+        MockTurn::text(
+            json!({"handlers": [], "candidates": [eval_candidate("src/big.js", 500)]}).to_string(),
+        ),
+        tools_turn([eval_finding("src/big.js", 500)]),
+        MockTurn::text("Verified."),
+    ]);
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    let summary = run_review(&store, cfg).await.unwrap();
+    assert_eq!(summary.findings.len(), 1);
+    assert_eq!(summary.findings[0].line_start, 500);
+    let sweep_request = format!("{:?}", model.requests()[4]);
+    assert!(sweep_request.contains("500: app.get('/late'"));
+    assert!(!sweep_request.contains("10: app.get('/early'"));
+    let cov = serde_json::to_value(&summary.coverage).unwrap();
+    assert_eq!(cov["modules_audited"], 1);
+    assert_eq!(cov["entry_points_audited"], 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn sweep_sends_a_large_file_in_slices_and_counts_only_sent_lines() {
+    let root = temp_dir("sweep-slices");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let body: String = (1..=1500)
+        .map(|i| format!("function handler{i}(req) {{ return {i}; }}\n"))
+        .collect();
+    fs::write(repo.join("src/big.js"), body).unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+
+    for failed_batch in [false, true] {
+        let mut turns = finish_turns();
+        if failed_batch {
+            turns.push(MockTurn::text("not json"));
+        }
+        turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 20));
+        let model = fake_model(turns);
+        let mut cfg = coverage_config(&repo, model.clone());
+        cfg.enable_sweep = true;
+        cfg.limit_turns = 300;
+        let summary = run_review(&store, cfg).await.unwrap();
+        let sent = format!("{:?}", &model.requests()[5..]);
+        for i in [1, 400, 900, 1500] {
+            let row = format!("{i}: function handler{i}(");
+            assert_eq!(sent.matches(&row).count(), 1, "line {i} is sent once");
+        }
+        let cov = serde_json::to_value(&summary.coverage).unwrap();
+        let read = cov["lines_read"].as_u64().unwrap();
+        if failed_batch {
+            assert!(
+                read > 0 && read < 1500,
+                "a failed batch stays unread: {read}"
+            );
+            assert_eq!(summary.coverage.modules_audited, 0);
+        } else {
+            assert_eq!(read, 1500);
+            assert_eq!(summary.coverage.modules_audited, 1);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn refused_reads_and_gaps_are_not_reported_as_read() {
+    let root = temp_dir("refused-read");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/hub.js"), "let a = 1;\n".repeat(800)).unwrap();
+    // limit_turns=12 allows 6 reads, so the seventh (701-800) is refused. 201-300 is never asked for.
+    let mut turns = intent_turns("src/hub.js").to_vec();
+    turns.push(tools_turn([1, 101, 301, 401, 501, 601, 701].map(|start| {
+        (
+            "read_file",
+            json!({"file_path": "src/hub.js", "line_start": start, "line_end": start + 99}),
+        )
+    })));
+    turns.push(MockTurn::text("Done."));
+    let store = Store::open(&root.join("data")).unwrap();
+    let summary = run_review(&store, coverage_config(&repo, fake_model(turns)))
+        .await
+        .unwrap();
+    let hubs = hub_files_summary(&store, 1, summary.run_id).unwrap();
+    assert!(
+        hubs.contains("read 1-200, 301-700; unread 201-300, 701-800"),
+        "got: {hubs}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn work_dropped_by_a_cap_is_stored_and_reported() {
+    let root = temp_dir("skipped-work");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 0..50 {
+        fs::write(
+            repo.join(format!("src/f{i}.js")),
+            format!("function f{i}(q) {{\n  return eval(q);\n}}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(repo.join("src/huge.js"), "let a = 1;\n".repeat(50_000)).unwrap();
+    let candidates: Vec<_> = (0..44)
+        .map(|i| eval_candidate(&format!("src/f{i}.js"), 2))
+        .collect();
+    let mut turns = finish_turns();
+    turns.push(MockTurn::text(
+        json!({"handlers": [], "candidates": candidates}).to_string(),
+    ));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 25));
+    let store = Store::open(&root.join("data")).unwrap();
+    let mut cfg = coverage_config(&repo, fake_model(turns));
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let summary = run_review(&store, cfg).await.unwrap();
+
+    let stored: Vec<String> = store
+        .with_conn(|conn| {
+            let mut st = conn
+                .prepare("SELECT detail FROM activity WHERE run_id = ?1 AND kind = 'skipped' ORDER BY id")
+                .unwrap();
+            let rows = st.query_map([summary.run_id], |r| r.get(0)).unwrap();
+            Ok(rows.flatten().collect())
+        })
+        .unwrap();
+    assert_eq!(stored.len(), 3, "got: {stored:?}");
+    assert!(stored[0].contains("1 code file(s) over 512 KB"));
+    assert!(stored[1].contains("2 file(s) not sent"));
+    assert!(stored[2].contains("4 candidate(s)"));
+    assert_eq!(
+        serde_json::to_value(&summary).unwrap()["skipped"],
+        json!(stored)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn diff_scope_limits_sweep_and_variants_to_changed_files_and_neighbors() {
+    let root = temp_dir("diff-scope");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for (name, body) in [
+        (
+            "changed",
+            "function handle(q) {\n  return eval(lookup(q));\n}\n",
+        ),
+        (
+            "callee",
+            "function lookup(q) {\n  return calleeBody[q];\n}\n",
+        ),
+        (
+            "caller",
+            "function route(req) {\n  return handle(req.callerBody);\n}\n",
+        ),
+        (
+            "other",
+            "function other(q) {\n  return eval(q.otherBody);\n}\n",
+        ),
+    ] {
+        fs::write(repo.join(format!("src/{name}.js")), body).unwrap();
+    }
+    let mut turns = finish_turns();
+    turns.extend([
+        MockTurn::text(
+            json!({"handlers": [], "candidates": [eval_candidate("src/changed.js", 2)]})
+                .to_string(),
+        ),
+        tools_turn([eval_finding("src/changed.js", 2)]),
+        MockTurn::text("Verified."),
+        MockTurn::text(
+            r#"{"patterns":[{"lang":"js","pattern":"eval($X)","vuln_class":"code_injection","rationale":"eval"}]}"#,
+        ),
+        tools_turn([eval_finding("src/other.js", 2)]),
+        MockTurn::text("Verified."),
+    ]);
+    let store = Store::open(&root.join("data")).unwrap();
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    cfg.enable_variant_analysis = true;
+    let summary = run_review_with_diff(&store, cfg, Some(vec!["src/changed.js".to_owned()]))
+        .await
+        .unwrap();
+
+    let sweep_request = format!("{:?}", model.requests()[5]);
+    for body in ["eval(lookup(q))", "calleeBody", "callerBody"] {
+        assert!(sweep_request.contains(body), "sweep must include {body}");
+    }
+    assert!(!sweep_request.contains("otherBody"));
+    assert_eq!(
+        summary.findings.len(),
+        1,
+        "the variant in other.js is out of scope"
+    );
+    assert_eq!(summary.findings[0].file_path, "src/changed.js");
+
+    // A diff with no changed files reviews nothing instead of paying for the whole repository.
+    let model = fake_model(finish_turns());
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let summary = run_review_with_diff(&store, cfg, Some(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(model.call_count(), 0);
+    assert_eq!(summary.stop_reason, "no_changed_files");
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -4,6 +4,7 @@ use std::path::Path;
 use ignore::WalkBuilder;
 
 use crate::platform::Store;
+use crate::surface::symbols::is_code_file;
 use crate::surface::{IndexedRepo, repo};
 
 const MAX_INDEXED_FILES: usize = 10_000;
@@ -32,6 +33,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
 
     let submodules = discover_submodule_prefixes(&canonical);
     let mut entries: Vec<(String, i64, bool)> = Vec::new();
+    let mut oversized = 0usize;
     let walker = WalkBuilder::new(&canonical)
         .hidden(false)
         .git_ignore(true)
@@ -54,6 +56,13 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         if is_file && let Ok(rel) = entry.path().strip_prefix(&canonical) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let line_count = count_text_lines(entry.path());
+            if is_code_file(&rel_str)
+                && entry
+                    .metadata()
+                    .is_ok_and(|m| m.len() > MAX_TEXT_FILE_BYTES)
+            {
+                oversized += 1;
+            }
             // Prioritize readable non-empty source/text files ahead of binary/minified/test/submodule paths.
             let is_low_priority = line_count == 0
                 || is_low_priority_path(&rel_str)
@@ -70,7 +79,18 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
             .then_with(|| a.0.matches('/').count().cmp(&b.0.matches('/').count()))
             .then_with(|| a.0.cmp(&b.0))
     });
+    let mut skipped = Vec::new();
+    if oversized > 0 {
+        skipped.push(format!(
+            "{oversized} code file(s) over {} KB",
+            MAX_TEXT_FILE_BYTES / 1024
+        ));
+    }
     if entries.len() > MAX_INDEXED_FILES {
+        skipped.push(format!(
+            "{} file(s) past the {MAX_INDEXED_FILES}-file index limit",
+            entries.len() - MAX_INDEXED_FILES
+        ));
         entries.truncate(MAX_INDEXED_FILES);
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -85,6 +105,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         repo_asset_id,
         files,
         submodules,
+        skipped,
     })
 }
 

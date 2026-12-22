@@ -292,8 +292,10 @@ fn draw(frame: &mut Frame, target: &str, model: &str, state: &LiveState, view: T
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            " | calls:{} | surfaces:{}/{} | ",
+            " | calls:{} | files read:{}/{} | surfaces:{}/{} | ",
             state.tool_calls,
+            state.coverage.modules_audited,
+            state.coverage.modules_total,
             state.coverage.entry_points_audited,
             state.coverage.entry_points_total,
         )),

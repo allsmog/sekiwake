@@ -15,7 +15,8 @@ use crate::investigation::verifier::verify_candidates;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
 use crate::surface::{
-    CodeqlSinkSpec, SymbolIndex, ast_search, is_low_priority_path, run_codeql_taint_sinks,
+    CodeqlSinkSpec, DiffScope, SymbolIndex, ast_search, is_low_priority_path,
+    run_codeql_taint_sinks,
 };
 
 const MAX_VARIANT_PATTERNS: usize = 12;
@@ -88,6 +89,7 @@ pub(crate) async fn run_variant_analysis(
     target_id: i64,
     goal_node_id: i64,
     max_workers: usize,
+    scope: Option<&DiffScope>,
 ) -> Result<TokenUsage, String> {
     let existing = list_findings(store, run_id)?;
     if existing.is_empty() {
@@ -178,7 +180,9 @@ pub(crate) async fn run_variant_analysis(
             MAX_VARIANT_CANDIDATES,
         ) {
             for qh in ql_hits {
-                if is_low_priority_path(&qh.hit.file_path) {
+                if is_low_priority_path(&qh.hit.file_path)
+                    || scope.is_some_and(|s| !s.contains(&qh.hit.file_path))
+                {
                     continue;
                 }
                 if already_reported(&existing, &qh.hit.file_path, qh.hit.line_start as i64) {
@@ -216,6 +220,11 @@ pub(crate) async fn run_variant_analysis(
     }
 
     // 2. Run structural ast-grep patterns for non-taint defects.
+    let search_files: Vec<String> = files
+        .iter()
+        .filter(|f| scope.is_none_or(|s| s.contains(f)))
+        .cloned()
+        .collect();
     for pat in plan.patterns.into_iter().take(MAX_VARIANT_PATTERNS) {
         let pat_str = pat.pattern.trim();
         let lang = pat.lang.trim();
@@ -224,7 +233,7 @@ pub(crate) async fn run_variant_analysis(
         }
         let Ok(hits) = ast_search(
             repo_root,
-            files,
+            &search_files,
             lang,
             pat_str,
             pat.path_prefix.as_deref(),

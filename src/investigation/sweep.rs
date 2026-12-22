@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,13 +9,18 @@ use tokio::sync::Semaphore;
 
 use crate::governance::{confine_path, frame_untrusted};
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::repo::{build_graph_overview, log_activity_with_usage, log_step_error};
+use crate::investigation::repo::{
+    build_graph_overview, log_activity_with_usage, log_skipped, log_step_error,
+};
 use crate::investigation::tools_common::extract_usage;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
-use crate::surface::{SymbolIndex, mark_file_audited, unread_code_files};
+use crate::surface::{
+    DiffScope, SymbolDef, SymbolIndex, UnreadFile, mark_lines_read, unread_code_files,
+};
 
-const SWEEP_MAX_FILES: usize = 48;
+/// Slices sent per run. A file larger than one slice can use several of them.
+const SWEEP_MAX_SLICES: usize = 48;
 const MAX_BATCH_FILES: usize = 5;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
 const MAX_FILE_SLICE_BYTES: usize = 8 * 1024;
@@ -131,15 +136,17 @@ pub(crate) async fn run_extract_sweep(
     target_id: i64,
     goal_node_id: i64,
     max_workers: usize,
+    scope: Option<&DiffScope>,
 ) -> Result<SweepOutcome, String> {
-    let unread = unread_code_files(
-        store,
-        target_id,
-        run_id,
-        symbols,
-        submodules,
-        SWEEP_MAX_FILES,
-    )?;
+    let list = |only| unread_code_files(store, target_id, run_id, symbols, submodules, only);
+    let unread = match scope {
+        None => list(None)?,
+        Some(s) => {
+            let mut files = list(Some(&s.changed))?;
+            files.extend(list(Some(&s.neighbors))?);
+            files
+        }
+    };
     if unread.is_empty() {
         return Ok(SweepOutcome {
             candidates: Vec::new(),
@@ -148,8 +155,20 @@ pub(crate) async fn run_extract_sweep(
     }
 
     let context_card = build_context_card(store, target_id, run_id, symbols, submodules)?;
-    let batches = pack_file_batches(repo_root, &unread, symbols, nonce);
-    let total_files: usize = batches.iter().map(|b| b.files.len()).sum();
+    let (batches, unsent) = pack_file_batches(repo_root, unread, symbols, nonce);
+    let swept: HashSet<&String> = batches
+        .iter()
+        .flat_map(|b| b.files.iter().map(|(path, _)| path))
+        .collect();
+    let total_files = swept.len();
+    if !unsent.is_empty() {
+        let in_part = unsent.iter().filter(|(p, _)| swept.contains(p)).count();
+        let what = format!(
+            "{} file(s) not sent and {in_part} sent in part at the {SWEEP_MAX_SLICES}-slice sweep limit",
+            unsent.len() - in_part
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
+    }
 
     update_live(live, |s| {
         s.status = format!(
@@ -172,15 +191,19 @@ pub(crate) async fn run_extract_sweep(
             let (res, batch_usage) = run_single_shot_extract(b_model, &b_card, &batch.framed_body)
                 .await
                 .inspect_err(|e| log_step_error(&b_store, run_id, goal_node_id, "sweep", e))?;
-            // Durable queue: mark files audited ONLY when extraction succeeded and parsed cleanly.
+            // Durable queue: count lines as read ONLY when extraction succeeded and parsed cleanly.
             if res.is_ok() {
-                for fp in &batch.files {
-                    let _ = mark_file_audited(&b_store, target_id, goal_node_id, fp);
+                for (fp, sent) in &batch.files {
+                    for &(from, to) in sent {
+                        let _ = mark_lines_read(&b_store, target_id, goal_node_id, fp, from, to);
+                    }
                 }
             }
+            let names: Vec<&str> = batch.files.iter().map(|(p, _)| p.as_str()).collect();
+            let names = names.join(", ");
             let detail = match &res {
-                Ok(_) => batch.files.join(", "),
-                Err(err) => format!("{err}; not swept: {}", batch.files.join(", ")),
+                Ok(_) => names,
+                Err(err) => format!("{err}; not swept: {names}"),
             };
             let _ = log_activity_with_usage(
                 &b_store,
@@ -245,80 +268,54 @@ pub(crate) async fn run_extract_sweep(
 }
 
 struct FileBatch {
-    files: Vec<String>,
+    /// Each file with the line ranges that are in `framed_body`.
+    files: Vec<UnreadFile>,
     framed_body: String,
 }
 
+/// Packs unread lines into batches, one slice per file in rank order. Files with lines left
+/// over go to the back of the queue for another slice, until the slice limit. Returns the
+/// batches and whatever did not fit.
 fn pack_file_batches(
     repo_root: &Path,
-    unread: &[(String, i64)],
+    unread: Vec<UnreadFile>,
     symbols: &SymbolIndex,
     nonce: &str,
-) -> Vec<FileBatch> {
+) -> (Vec<FileBatch>, VecDeque<UnreadFile>) {
+    let mut queue: VecDeque<UnreadFile> = unread.into();
+    let mut slices = 0;
     let mut batches = Vec::new();
     let mut cur_files = Vec::new();
     let mut cur_body = String::new();
 
-    for (rel, _) in unread {
-        let Ok(abs) = confine_path(repo_root, rel) else {
+    while slices < SWEEP_MAX_SLICES
+        && let Some((rel, ranges)) = queue.pop_front()
+    {
+        let Ok(abs) = confine_path(repo_root, &rel) else {
             continue;
         };
         let Ok(raw) = fs::read_to_string(&abs) else {
             continue;
         };
         let all_lines: Vec<&str> = raw.lines().collect();
-        if all_lines.is_empty() {
+        let unread: Vec<usize> = ranges
+            .iter()
+            .flat_map(|&(from, to)| from as usize..=(to as usize).min(all_lines.len()))
+            .collect();
+        if unread.is_empty() {
             continue;
         }
-        // Start from the first parsed function/method/export definition (skipping license/imports/NatSpec)
-        // when the file is large, so real function bodies reach the extractor.
-        let defs = symbols.defs_in_file(rel);
-        let first_fn_line = defs
-            .iter()
-            .find(|d| matches!(d.kind.as_str(), "fn" | "method" | "export"))
-            .map(|d| d.line_start.saturating_sub(2).max(1))
-            .unwrap_or(1);
-        let start_line = if raw.len() > MAX_FILE_SLICE_BYTES && first_fn_line > 20 {
-            first_fn_line
-        } else {
-            1
-        };
-
-        let mut numbered = String::new();
-        let mut last_line = start_line;
-        for (idx, line) in all_lines.iter().enumerate().skip(start_line - 1) {
-            use std::fmt::Write as _;
-            let _ = writeln!(&mut numbered, "{}: {line}", idx + 1);
-            last_line = idx + 1;
-            if numbered.len() >= MAX_FILE_SLICE_BYTES {
-                break;
-            }
+        slices += 1;
+        let (numbered, sent) =
+            slice_unread(&all_lines, &unread, raw.len(), symbols.defs_in_file(&rel));
+        let rest: Vec<usize> = unread
+            .into_iter()
+            .filter(|n| sent.binary_search(n).is_err())
+            .collect();
+        if !rest.is_empty() {
+            queue.push_back((rel.clone(), to_ranges(&rest)));
         }
-        // For large files/contracts (>250 lines) truncated early, append a second function-body
-        // window starting at the midpoint function so late functions are not invisible to sweep.
-        if last_line + 40 < all_lines.len()
-            && let Some(mid_def) = defs.iter().find(|d| {
-                matches!(d.kind.as_str(), "fn" | "method" | "export")
-                    && d.line_start > last_line + 20
-            })
-        {
-            numbered.push_str("... [jumping to later functions] ...\n");
-            let mut second_bytes = 0usize;
-            for (idx, line) in all_lines
-                .iter()
-                .enumerate()
-                .skip(mid_def.line_start.saturating_sub(1))
-            {
-                let row = format!("{}: {line}\n", idx + 1);
-                second_bytes += row.len();
-                numbered.push_str(&row);
-                if second_bytes >= MAX_FILE_SLICE_BYTES / 2 {
-                    numbered.push_str("[truncated]\n");
-                    break;
-                }
-            }
-        }
-        let framed = frame_untrusted(nonce, rel, &numbered);
+        let framed = frame_untrusted(nonce, &rel, &numbered);
         if !cur_files.is_empty()
             && (cur_files.len() >= MAX_BATCH_FILES
                 || cur_body.len() + framed.len() > MAX_BATCH_BYTES)
@@ -328,7 +325,7 @@ fn pack_file_batches(
                 framed_body: std::mem::take(&mut cur_body),
             });
         }
-        cur_files.push(rel.clone());
+        cur_files.push((rel, to_ranges(&sent)));
         cur_body.push_str(&framed);
         cur_body.push('\n');
     }
@@ -338,7 +335,83 @@ fn pack_file_batches(
             framed_body: cur_body,
         });
     }
-    batches
+    (batches, queue)
+}
+
+/// Numbers up to one slice of a file's unread lines and returns the text with the lines in it.
+fn slice_unread(
+    all_lines: &[&str],
+    unread: &[usize],
+    file_bytes: usize,
+    defs: &[SymbolDef],
+) -> (String, Vec<usize>) {
+    let is_fn = |d: &&SymbolDef| matches!(d.kind.as_str(), "fn" | "method" | "export");
+    // The first slice of a large file starts at its first function, skipping license and imports.
+    let first_fn_line = defs
+        .iter()
+        .find(is_fn)
+        .map_or(1, |d| d.line_start.saturating_sub(2).max(1));
+    let start_line = if unread.len() == all_lines.len()
+        && file_bytes > MAX_FILE_SLICE_BYTES
+        && first_fn_line > 20
+    {
+        first_fn_line
+    } else {
+        1
+    };
+
+    let mut text = String::new();
+    let mut sent: Vec<usize> = Vec::new();
+    let push_from = |text: &mut String, sent: &mut Vec<usize>, from: usize, cap: usize| {
+        let mut bytes = 0;
+        let mut prev = None;
+        for &n in unread.iter().filter(|n| **n >= from) {
+            if prev.is_some_and(|p| p + 1 != n) {
+                text.push_str("... [lines already reviewed] ...\n");
+            }
+            prev = Some(n);
+            let row = format!("{n}: {}\n", all_lines[n - 1]);
+            bytes += row.len();
+            text.push_str(&row);
+            sent.push(n);
+            if bytes >= cap {
+                return true;
+            }
+        }
+        false
+    };
+    push_from(&mut text, &mut sent, start_line, MAX_FILE_SLICE_BYTES);
+    // When the file goes on, add a second window at a later function so one slice shows both.
+    let last_line = sent.last().copied().unwrap_or(0);
+    if last_line + 40 < all_lines.len()
+        && let Some(later) = defs.iter().find(|d| {
+            is_fn(d) && d.line_start > last_line + 20 && unread.binary_search(&d.line_start).is_ok()
+        })
+    {
+        text.push_str("... [jumping to later functions] ...\n");
+        if push_from(
+            &mut text,
+            &mut sent,
+            later.line_start,
+            MAX_FILE_SLICE_BYTES / 2,
+        ) {
+            text.push_str("[truncated]\n");
+        }
+    }
+    (text, sent)
+}
+
+/// Collapses ascending line numbers into inclusive ranges.
+fn to_ranges(lines: &[usize]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for &n in lines {
+        let n = n as i64;
+        match out.last_mut() {
+            Some((_, end)) if *end + 1 == n => *end = n,
+            _ => out.push((n, n)),
+        }
+    }
+    out
 }
 
 fn build_context_card(

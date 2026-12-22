@@ -1162,7 +1162,7 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                             EXISTS(
                                 SELECT 1 FROM exploration_anchors ea
                                 JOIN exploration_nodes n ON n.id = ea.node_id
-                                WHERE ea.asset_id = a.id AND n.run_id = ?2
+                                WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
                             ) AS audited
                      FROM assets a
                      WHERE a.target_id = ?1 AND a.kind = 'module'

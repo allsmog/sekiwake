@@ -753,6 +753,28 @@ pub(crate) fn log_activity(
     )
 }
 
+/// Stores one line about work a cap or the diff scope left out of this run.
+pub(crate) fn log_skipped(store: &Store, run_id: i64, node_id: i64, what: &str) {
+    let _ = log_activity(
+        store, run_id, node_id, "core", "skipped", "", "", false, what,
+    );
+}
+
+pub(crate) fn skipped_work(store: &Store, run_id: i64) -> Result<Vec<String>, String> {
+    store.with_conn(|conn| {
+        let mut st = conn
+            .prepare(
+                "SELECT detail FROM activity WHERE run_id = ?1 AND kind = 'skipped' ORDER BY id",
+            )
+            .map_err(|e| format!("query skipped work failed: {e}"))?;
+        let rows = st
+            .query_map([run_id], |r| r.get(0))
+            .map_err(|e| format!("map skipped work failed: {e}"))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| format!("decode skipped work failed: {e}"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn log_activity_with_usage(
     store: &Store,

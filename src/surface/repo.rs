@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::platform::Store;
-use crate::surface::{AssetObservation, CoverageCounts, UntestedAsset};
+use crate::surface::symbols::is_code_file;
+use crate::surface::{AssetObservation, CoverageCounts, UntestedAsset, is_low_priority_path};
 
 pub(crate) fn upsert_repo_modules(
     store: &Store,
@@ -118,40 +119,148 @@ pub fn record_asset(store: &Store, obs: AssetObservation<'_>) -> Result<i64, Str
             )
             .map_err(|e| format!("select asset id failed: {e}"))?;
 
-        // If this file's module asset was already read in this run, anchor the
-        // newly recorded child asset to the same exploration node automatically.
+        // If this asset's line was already read in this run, anchor the newly
+        // recorded asset to the node that read it.
         let _ = conn.execute(
             "INSERT OR IGNORE INTO exploration_anchors(node_id, asset_id)
-             SELECT ea.node_id, ?1
-             FROM exploration_anchors ea
-             JOIN exploration_nodes n ON n.id = ea.node_id
-             JOIN assets m ON m.id = ea.asset_id
-             WHERE n.run_id = ?2 AND m.target_id = ?3 AND m.kind = 'module' AND m.canonical_key = ?4",
-            params![asset_id, obs.run_id, obs.target_id, file_path],
+             SELECT lr.node_id, ?1
+             FROM lines_read lr
+             JOIN exploration_nodes n ON n.id = lr.node_id
+             JOIN assets m ON m.id = lr.asset_id
+             WHERE n.run_id = ?2 AND m.target_id = ?3 AND m.canonical_key = ?4
+               AND ?5 BETWEEN lr.line_start AND lr.line_end",
+            params![asset_id, obs.run_id, obs.target_id, file_path, line],
         );
         Ok(asset_id)
     })
 }
 
-/// Anchors the module asset and any entry points inside `file_path` to the
-/// run's active node so coverage tracks which surfaces have been inspected.
-pub fn mark_file_audited(
+/// Records that `node_id` was shown lines `line_start..=line_end` of `file_path`.
+/// Entry points on those lines become covered; the module itself is covered only once
+/// the run has read all of its lines.
+pub fn mark_lines_read(
     store: &Store,
     target_id: i64,
     node_id: i64,
     file_path: &str,
+    line_start: i64,
+    line_end: i64,
 ) -> Result<(), String> {
     let norm = file_path.trim().trim_start_matches('/');
     store.with_conn(|conn| {
+        let module: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, COALESCE(line_end, 0) FROM assets
+                 WHERE target_id = ?1 AND kind = 'module' AND canonical_key = ?2",
+                params![target_id, norm],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("lookup read file failed: {e}"))?;
+        let Some((asset_id, total)) = module else {
+            return Ok(());
+        };
+        let line_end = if total > 0 {
+            line_end.min(total)
+        } else {
+            line_end
+        };
+        if line_start > line_end {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO lines_read(node_id, asset_id, line_start, line_end)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![node_id, asset_id, line_start, line_end],
+        )
+        .map_err(|e| format!("record lines read failed: {e}"))?;
         conn.execute(
             "INSERT OR IGNORE INTO exploration_anchors(node_id, asset_id)
              SELECT ?1, id FROM assets
-             WHERE target_id = ?2 AND file_path = ?3 AND kind IN ('module', 'entry_point')",
-            params![node_id, target_id, norm],
+             WHERE target_id = ?2 AND file_path = ?3 AND kind = 'entry_point'
+               AND COALESCE(line_start, 1) BETWEEN ?4 AND ?5",
+            params![node_id, target_id, norm, line_start, line_end],
         )
-        .map_err(|e| format!("anchor audited file failed: {e}"))?;
+        .map_err(|e| format!("anchor read entry points failed: {e}"))?;
+
+        let run_id: i64 = conn
+            .query_row(
+                "SELECT run_id FROM exploration_nodes WHERE id = ?1",
+                [node_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("lookup reading node failed: {e}"))?;
+        let read = lines_read_by_file(conn, target_id, run_id)?;
+        if total > 0 && unread_ranges(read.get(norm), total).is_empty() {
+            conn.execute(
+                "INSERT OR IGNORE INTO exploration_anchors(node_id, asset_id) VALUES (?1, ?2)",
+                params![node_id, asset_id],
+            )
+            .map_err(|e| format!("anchor read file failed: {e}"))?;
+        }
         Ok(())
     })
+}
+
+/// Ranges read in `run_id`, by file, ordered by first line.
+fn lines_read_by_file(
+    conn: &Connection,
+    target_id: i64,
+    run_id: i64,
+) -> Result<HashMap<String, Vec<(i64, i64)>>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.file_path, lr.line_start, lr.line_end
+             FROM lines_read lr
+             JOIN exploration_nodes n ON n.id = lr.node_id
+             JOIN assets a ON a.id = lr.asset_id
+             WHERE n.run_id = ?1 AND a.target_id = ?2
+             ORDER BY lr.line_start",
+        )
+        .map_err(|e| format!("query lines read failed: {e}"))?;
+    let rows = stmt
+        .query_map(params![run_id, target_id], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
+        })
+        .map_err(|e| format!("map lines read failed: {e}"))?;
+    let mut out: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for row in rows {
+        let (path, range) = row.map_err(|e| format!("decode lines read failed: {e}"))?;
+        out.entry(path).or_default().push(range);
+    }
+    Ok(out)
+}
+
+/// Distinct lines read in `run_id`, over every file.
+pub fn lines_read_total(store: &Store, target_id: i64, run_id: i64) -> Result<i64, String> {
+    store.with_conn(|conn| {
+        let read = lines_read_by_file(conn, target_id, run_id)?;
+        let distinct = |ranges: &Vec<(i64, i64)>| {
+            let last = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+            last - count_lines(&unread_ranges(Some(ranges), last))
+        };
+        Ok(read.values().map(distinct).sum())
+    })
+}
+
+/// The parts of `1..=total` that `read` (ordered by first line) does not cover.
+fn unread_ranges(read: Option<&Vec<(i64, i64)>>, total: i64) -> Vec<(i64, i64)> {
+    let mut gaps = Vec::new();
+    let mut next = 1;
+    for &(start, end) in read.into_iter().flatten() {
+        if start > next && next <= total {
+            gaps.push((next, (start - 1).min(total)));
+        }
+        next = next.max(end + 1);
+    }
+    if next <= total {
+        gaps.push((next, total));
+    }
+    gaps
+}
+
+fn count_lines(ranges: &[(i64, i64)]) -> i64 {
+    ranges.iter().map(|(s, e)| e - s + 1).sum()
 }
 
 pub fn untested_assets(
@@ -178,7 +287,7 @@ pub fn untested_assets(
                        SELECT 1
                        FROM exploration_anchors ea
                        JOIN exploration_nodes n ON n.id = ea.node_id
-                       WHERE ea.asset_id = a.id AND n.run_id = ?3
+                       WHERE ea.asset_id = a.id AND n.run_id = ?3 AND n.kind <> 'finding'
                    )
                  ORDER BY a.file_path ASC, COALESCE(a.line_start, 0) ASC
                  LIMIT ?4",
@@ -205,38 +314,70 @@ pub fn untested_assets(
     })
 }
 
+/// The one source for every coverage number the user sees. Counts code files outside
+/// tests, or every readable file when the repository has none in a known language.
 pub fn coverage_counts(
     store: &Store,
     target_id: i64,
     run_id: i64,
 ) -> Result<CoverageCounts, String> {
     store.with_conn(|conn| {
-        let count = |kind: &str, audited: bool| -> Result<usize, String> {
-            let sql = if audited {
-                "SELECT COUNT(DISTINCT a.id)
-                 FROM assets a
-                 JOIN exploration_anchors ea ON ea.asset_id = a.id
-                 JOIN exploration_nodes n ON n.id = ea.node_id
-                 WHERE a.target_id = ?1 AND a.kind = ?2 AND n.run_id = ?3"
-            } else {
-                "SELECT COUNT(*) FROM assets WHERE target_id = ?1 AND kind = ?2"
-            };
-            let val: i64 = if audited {
-                conn.query_row(sql, params![target_id, kind, run_id], |r| r.get(0))
-            } else {
-                conn.query_row(sql, params![target_id, kind], |r| r.get(0))
-            }
+        let (entry_points_total, entry_points_audited): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(EXISTS(
+                     SELECT 1 FROM exploration_anchors ea
+                     JOIN exploration_nodes n ON n.id = ea.node_id
+                     WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
+                 )), 0)
+                 FROM assets a WHERE a.target_id = ?1 AND a.kind = 'entry_point'",
+                params![target_id, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(|e| format!("coverage query failed: {e}"))?;
-            Ok(val.max(0) as usize)
+        let mut files = readable_modules(conn, target_id)?;
+        files.retain(|(path, _)| !is_low_priority_path(path));
+        if files.iter().any(|(path, _)| is_code_file(path)) {
+            files.retain(|(path, _)| is_code_file(path));
+        }
+        let read = lines_read_by_file(conn, target_id, run_id)?;
+        let mut counts = CoverageCounts {
+            entry_points_audited: entry_points_audited as usize,
+            entry_points_total: entry_points_total as usize,
+            modules_total: files.len(),
+            ..CoverageCounts::default()
         };
-        Ok(CoverageCounts {
-            entry_points_audited: count("entry_point", true)?,
-            entry_points_total: count("entry_point", false)?,
-            modules_audited: count("module", true)?,
-            modules_total: count("module", false)?,
-        })
+        for (path, total) in files {
+            let unread = count_lines(&unread_ranges(read.get(&path), total));
+            counts.lines_total += total as usize;
+            counts.lines_read += (total - unread) as usize;
+            if unread == 0 {
+                counts.modules_audited += 1;
+            } else if unread < total {
+                counts.modules_in_part += 1;
+            }
+        }
+        Ok(counts)
     })
 }
+
+/// Indexed text files and their line counts, longest first.
+fn readable_modules(conn: &Connection, target_id: i64) -> Result<Vec<(String, i64)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_path, line_end FROM assets
+             WHERE target_id = ?1 AND kind = 'module' AND COALESCE(line_end, 0) > 0
+             ORDER BY line_end DESC, file_path ASC",
+        )
+        .map_err(|e| format!("query modules failed: {e}"))?;
+    let rows = stmt
+        .query_map([target_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("map modules failed: {e}"))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|e| format!("decode modules failed: {e}"))
+}
+
+/// A file path and its unread line ranges.
+pub type UnreadFile = (String, Vec<(i64, i64)>);
 
 struct DirStat {
     audited: usize,
@@ -260,7 +401,7 @@ pub fn dir_coverage_summary_ranked(
                             SELECT 1
                             FROM exploration_anchors ea
                             JOIN exploration_nodes n ON n.id = ea.node_id
-                            WHERE ea.asset_id = a.id AND n.run_id = ?2
+                            WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
                         ) AS audited
                  FROM assets a
                  WHERE a.target_id = ?1 AND a.kind = 'module'",
@@ -356,35 +497,7 @@ pub fn hub_files_summary_ranked(
     submodules: &[String],
 ) -> Result<String, String> {
     store.with_conn(|conn| {
-        let mut read_ranges: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT detail FROM activity
-                     WHERE run_id = ?1 AND kind = 'tool_use' AND tool = 'read_file'",
-                )
-                .map_err(|e| format!("query read_file activity failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| r.get::<_, String>(0))
-                .map_err(|e| format!("map read_file activity failed: {e}"))?;
-            for raw in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && let Some(fp) = v.get("file_path").and_then(|s| s.as_str())
-                {
-                    let norm = fp.trim().trim_start_matches("./").replace('\\', "/");
-                    let start = v
-                        .get("line_start")
-                        .and_then(serde_json::Value::as_i64)
-                        .unwrap_or(1)
-                        .max(1);
-                    let end = v
-                        .get("line_end")
-                        .and_then(serde_json::Value::as_i64)
-                        .unwrap_or(start + 199);
-                    read_ranges.entry(norm).or_default().push((start, end));
-                }
-            }
-        }
+        let read_ranges = lines_read_by_file(conn, target_id, run_id)?;
 
         let mut st = conn
             .prepare(
@@ -436,20 +549,18 @@ pub fn hub_files_summary_ranked(
             let summary = match read_ranges.get(&path) {
                 None => format!("- {path} ({total_lines} lines; unread)"),
                 Some(ranges) => {
-                    let max_end = ranges
-                        .iter()
-                        .map(|(_, e)| *e)
-                        .max()
-                        .unwrap_or(0)
-                        .min(total_lines);
-                    let min_start = ranges.iter().map(|(s, _)| *s).min().unwrap_or(1);
-                    if max_end < total_lines {
-                        format!(
-                            "- {path} ({total_lines} lines; read ~{min_start}-{max_end}; unread tail {}-{total_lines})",
-                            max_end + 1
-                        )
-                    } else {
-                        format!("- {path} ({total_lines} lines; read through {max_end})")
+                    let unread = unread_ranges(Some(ranges), total_lines);
+                    match unread.as_slice() {
+                        [] => format!("- {path} ({total_lines} lines; read through {total_lines})"),
+                        [(from, to)] if *from > 1 && *to == total_lines => format!(
+                            "- {path} ({total_lines} lines; read ~1-{}; unread tail {from}-{to})",
+                            from - 1
+                        ),
+                        gaps => format!(
+                            "- {path} ({total_lines} lines; read {}; unread {})",
+                            format_ranges(&unread_ranges(Some(&unread), total_lines)),
+                            format_ranges(gaps)
+                        ),
                     }
                 }
             };
@@ -462,49 +573,43 @@ pub fn hub_files_summary_ranked(
     })
 }
 
-/// Returns unread primary code files (`line_end > 0`, excluding tests and git submodules)
-/// ranked by symbol-derived structural score (definitions, calls, fan-in, uncalled entry points)
-/// and interleaved across directories so sweep passes focus on real source code across layers.
+fn format_ranges(ranges: &[(i64, i64)]) -> String {
+    let shown: Vec<String> = ranges
+        .iter()
+        .take(6)
+        .map(|(s, e)| format!("{s}-{e}"))
+        .collect();
+    let more = if ranges.len() > 6 { ", ..." } else { "" };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// Returns primary code files with unread lines, and those lines' ranges (excluding tests and
+/// git submodules, and files outside `only` when set). A partly read file's score is scaled by
+/// its unread share. Files are ranked by symbol-derived structural score (definitions, calls,
+/// fan-in, uncalled entry points) and interleaved across directories so sweep passes focus on
+/// real source code across layers.
 pub fn unread_code_files(
     store: &Store,
     target_id: i64,
     run_id: i64,
     symbols: &crate::surface::SymbolIndex,
     submodules: &[String],
-    limit: usize,
-) -> Result<Vec<(String, i64)>, String> {
+    only: Option<&HashSet<String>>,
+) -> Result<Vec<UnreadFile>, String> {
     store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT a.file_path, COALESCE(a.line_end, 0)
-                 FROM assets a
-                 WHERE a.target_id = ?1
-                   AND a.kind = 'module'
-                   AND COALESCE(a.line_end, 0) > 0
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM exploration_anchors ea
-                       JOIN exploration_nodes n ON n.id = ea.node_id
-                       WHERE ea.asset_id = a.id AND n.run_id = ?2
-                   )
-                 ORDER BY a.line_end DESC, a.file_path ASC",
-            )
-            .map_err(|e| format!("query unread code files failed: {e}"))?;
-        let rows = stmt
-            .query_map(params![target_id, run_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })
-            .map_err(|e| format!("map unread code files failed: {e}"))?;
-
-        let mut all: Vec<(String, i64, u64)> = rows
-            .flatten()
+        let read = lines_read_by_file(conn, target_id, run_id)?;
+        let mut all: Vec<(UnreadFile, i64, u64)> = readable_modules(conn, target_id)?
+            .into_iter()
             .filter(|(path, _)| {
-                !crate::surface::is_low_priority_path(path)
-                    && !crate::surface::is_in_submodule(path, submodules)
+                !is_low_priority_path(path) && !crate::surface::is_in_submodule(path, submodules)
             })
             .map(|(path, lines)| {
-                let score = symbols.file_score(&path);
-                (path, lines, score)
+                let unread = unread_ranges(read.get(&path), lines);
+                let score = match symbols.file_score(&path) {
+                    0 => 0,
+                    s => (s * count_lines(&unread) as u64 / lines as u64).max(1),
+                };
+                ((path, unread), lines, score)
             })
             .collect();
 
@@ -514,30 +619,34 @@ pub fn unread_code_files(
             all.retain(|(_, _, sc)| *sc > 0);
         }
 
+        all.retain(|((path, unread), _, _)| {
+            !unread.is_empty() && only.is_none_or(|set| set.contains(path))
+        });
+
         // Interleave across top-level directories ordered by highest structural score so
         // high-signal modules come first without one folder crowding out sibling layers.
-        let mut by_dir: BTreeMap<String, Vec<(String, i64, u64)>> = BTreeMap::new();
+        let mut by_dir: BTreeMap<String, Vec<(UnreadFile, i64, u64)>> = BTreeMap::new();
         for item in all {
-            let dir = match item.0.split_once('/') {
+            let dir = match item.0.0.split_once('/') {
                 Some((d, _)) => d.to_owned(),
                 None => ".".to_owned(),
             };
             by_dir.entry(dir).or_default().push(item);
         }
 
-        let mut dir_queues: Vec<(u64, std::collections::VecDeque<(String, i64)>)> = by_dir
+        let mut dir_queues: Vec<(u64, std::collections::VecDeque<UnreadFile>)> = by_dir
             .into_values()
             .map(|mut list| {
                 list.sort_by(|a, b| {
                     b.2.cmp(&a.2)
-                        .then_with(|| a.0.matches('/').count().cmp(&b.0.matches('/').count()))
+                        .then_with(|| a.0.0.matches('/').count().cmp(&b.0.0.matches('/').count()))
                         .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.0.0.cmp(&b.0.0))
                 });
                 let max_score = list.first().map(|x| x.2).unwrap_or(0);
                 let q = list
                     .into_iter()
-                    .map(|(p, l, _)| (p, l))
+                    .map(|(file, _, _)| file)
                     .collect::<std::collections::VecDeque<_>>();
                 (max_score, q)
             })
@@ -545,15 +654,12 @@ pub fn unread_code_files(
         dir_queues.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         let mut out = Vec::new();
-        while out.len() < limit {
+        loop {
             let mut progressed = false;
             for (_, q) in &mut dir_queues {
                 if let Some(item) = q.pop_front() {
                     out.push(item);
                     progressed = true;
-                    if out.len() >= limit {
-                        break;
-                    }
                 }
             }
             if !progressed {

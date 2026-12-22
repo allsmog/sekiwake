@@ -168,6 +168,18 @@ pub(crate) fn read_repo_slice(
     line_end: Option<u32>,
     nonce: &str,
 ) -> Result<String, String> {
+    read_repo_lines(repo_root, file_path, line_start, line_end, nonce).map(|(text, _)| text)
+}
+
+/// `read_repo_slice`, plus the lines it returned after truncation as `(path, first, last)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_repo_lines(
+    repo_root: &Path,
+    file_path: &str,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    nonce: &str,
+) -> Result<(String, Option<(String, i64, i64)>), String> {
     let abs = confine_path(repo_root, file_path)?;
     let content = fs::read_to_string(&abs).map_err(|e| format!("cannot read {file_path}: {e}"))?;
     let lines: Vec<&str> = content.lines().collect();
@@ -178,17 +190,26 @@ pub(crate) fn read_repo_slice(
         .max(start)
         .min(lines.len());
     let mut out = String::new();
+    let mut last = 0;
     if start <= lines.len() && start <= end {
         for (idx, line) in lines[start - 1..end].iter().enumerate() {
             use std::fmt::Write as _;
             let _ = writeln!(&mut out, "{}: {line}", start + idx);
+            last = start + idx;
             if out.len() >= MAX_READ_BYTES {
                 out.push_str("\n[truncated]");
                 break;
             }
         }
     }
-    Ok(frame_untrusted(nonce, file_path, &out))
+    let rel = repo_root
+        .canonicalize()
+        .ok()
+        .and_then(|root| Some(abs.strip_prefix(root).ok()?.to_string_lossy().into_owned()));
+    let read = rel
+        .filter(|_| last > 0)
+        .map(|rel| (rel.replace('\\', "/"), start as i64, last as i64));
+    Ok((frame_untrusted(nonce, file_path, &out), read))
 }
 
 pub(crate) fn read_spill_slice(

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::repo::{insert_intent, log_step_error};
+use crate::investigation::repo::{insert_intent, log_skipped, log_step_error};
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::worker::run_worker;
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage, update_live};
@@ -57,6 +57,14 @@ pub(crate) async fn verify_candidates(
             .then_with(|| a.file_path.cmp(&b.file_path))
             .then_with(|| a.line_start.cmp(&b.line_start))
     });
+    let limit = MAX_CANDIDATES_PER_VERIFIER * MAX_VERIFIER_BATCHES;
+    if ordered.len() > limit {
+        let what = format!(
+            "{} candidate(s) from the {batch_prefix} pass past the {limit}-candidate limit, lowest severity first",
+            ordered.len() - limit
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
+    }
     let chunks: Vec<Vec<CandidateBug>> = ordered
         .chunks(MAX_CANDIDATES_PER_VERIFIER)
         .take(MAX_VERIFIER_BATCHES)

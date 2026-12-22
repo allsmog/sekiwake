@@ -4,6 +4,9 @@ mod indexer;
 mod repo;
 mod symbols;
 
+use std::collections::HashSet;
+use std::fmt;
+
 use serde::Serialize;
 
 pub use ast::ast_search;
@@ -13,8 +16,9 @@ pub use codeql::{
 };
 pub use indexer::{discover_submodule_prefixes, index_repo, is_in_submodule, is_low_priority_path};
 pub use repo::{
-    coverage_counts, dir_coverage_summary_ranked, hub_files_summary, hub_files_summary_ranked,
-    mark_file_audited, record_asset, unread_code_files, untested_assets,
+    UnreadFile, coverage_counts, dir_coverage_summary_ranked, hub_files_summary,
+    hub_files_summary_ranked, lines_read_total, mark_lines_read, record_asset, unread_code_files,
+    untested_assets,
 };
 pub use symbols::{FileFeatureStats, SymbolCall, SymbolDef, SymbolIndex};
 
@@ -24,14 +28,50 @@ pub struct IndexedRepo {
     pub repo_asset_id: i64,
     pub files: Vec<String>,
     pub submodules: Vec<String>,
+    /// One line per kind of file the index left out because of a cap.
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CoverageCounts {
     pub entry_points_audited: usize,
     pub entry_points_total: usize,
+    /// Code files with every line read, and with only some lines read.
     pub modules_audited: usize,
+    pub modules_in_part: usize,
     pub modules_total: usize,
+    pub lines_read: usize,
+    pub lines_total: usize,
+}
+
+impl fmt::Display for CoverageCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "read: {}/{} code files in full, {} in part ({}/{} lines) | recorded surfaces read: {}/{}",
+            self.modules_audited,
+            self.modules_total,
+            self.modules_in_part,
+            self.lines_read,
+            self.lines_total,
+            self.entry_points_audited,
+            self.entry_points_total
+        )
+    }
+}
+
+/// Files a `--diff` review covers: the changed files, plus the files that call into
+/// them or that they call.
+#[derive(Debug, Clone, Default)]
+pub struct DiffScope {
+    pub changed: HashSet<String>,
+    pub neighbors: HashSet<String>,
+}
+
+impl DiffScope {
+    pub fn contains(&self, path: &str) -> bool {
+        self.changed.contains(path) || self.neighbors.contains(path)
+    }
 }
 
 #[derive(Debug, Clone)]
