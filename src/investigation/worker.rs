@@ -1,28 +1,32 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use strands::hooks::BeforeToolCallEvent;
-use strands::models::Model;
-use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
+use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
 
 use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::frame_untrusted;
-use crate::investigation::playbooks::{format_repo_rules_block, get_playbook, load_repo_rules};
+use crate::investigation::budget::MeteredModel;
+use crate::investigation::playbooks::get_playbook;
 use crate::investigation::prompts::{SETTLEMENT_WRAPUP_PROMPT, WORKER_SYSTEM_PROMPT};
 use crate::investigation::repo::{
-    build_worker_projection, insert_fact, log_activity, log_activity_with_usage, set_intent_state,
+    build_worker_projection, insert_fact, log_activity_with_usage, set_intent_state,
 };
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice,
-    read_spill_slice, run_ast_search, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, indexed_path, read_repo_lines, read_spill_slice,
+    run_ast_search, run_text_search,
 };
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage};
 use crate::platform::Store;
 use crate::surface::{
-    AssetObservation, SymbolIndex, coverage_counts, mark_file_audited, record_asset,
-    untested_assets,
+    AssetObservation, SymbolIndex, coverage_counts, mark_lines_read, record_asset, untested_assets,
 };
+
+/// Wall-clock limit for one worker, so a stuck provider call cannot hold back the
+/// rest of the run. Unit tests use a short one.
+const WORKER_TIME_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
 
 struct WorkerTools {
     store: Store,
@@ -111,15 +115,25 @@ impl WorkerTools {
         line_start: Option<u32>,
         line_end: Option<u32>,
     ) -> Result<String, ToolError> {
-        let out = read_repo_slice(
+        let (out, read) = read_repo_lines(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
             &self.nonce,
         )
         .map_err(ToolError::msg)?;
-        let _ = mark_file_audited(&self.store, self.target_id, self.intent_node_id, &file_path);
+        if let Some((path, first, last)) = read {
+            let _ = mark_lines_read(
+                &self.store,
+                self.target_id,
+                self.intent_node_id,
+                &path,
+                first,
+                last,
+            );
+        }
         self.sync_live_coverage();
         Ok(out)
     }
@@ -307,6 +321,8 @@ impl WorkerTools {
         report_md: String,
         force_register: Option<bool>,
     ) -> Result<String, ToolError> {
+        // The finding snapshots its lines into the evidence store.
+        indexed_path(&self.repo_root, &self.files, &file_path).map_err(ToolError::msg)?;
         let saved = record_finding(
             &self.store,
             NewFinding {
@@ -360,44 +376,9 @@ impl WorkerTools {
 pub(crate) async fn run_worker(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
-    nonce: &str,
-    live: &Option<LiveHandle>,
-    run_id: i64,
-    target_id: i64,
-    intent: IntentTask,
-    worker_name: &str,
-    max_turns: u64,
-) -> Result<TokenUsage, String> {
-    let rules = load_repo_rules(repo_root);
-    run_worker_with_rules(
-        store,
-        repo_root,
-        model,
-        files,
-        symbols,
-        rules.as_deref(),
-        nonce,
-        live,
-        run_id,
-        target_id,
-        intent,
-        worker_name,
-        max_turns,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_worker_with_rules(
-    store: &Store,
-    repo_root: &Path,
-    model: Arc<dyn Model>,
-    files: &[String],
-    symbols: Arc<SymbolIndex>,
-    repo_rules: Option<&str>,
     nonce: &str,
     live: &Option<LiveHandle>,
     run_id: i64,
@@ -422,12 +403,13 @@ pub(crate) async fn run_worker_with_rules(
     });
 
     let mut agent = Agent::builder()
-        .model(model)
+        .model(model.model())
         .printer(false)
         .system_prompt(WORKER_SYSTEM_PROMPT)
         .tools(worker_tools.tools())
         .build()
         .map_err(|e| format!("cannot build worker agent: {e}"))?;
+    let meter = model.attach(&mut agent);
     attach_activity_hooks(&mut agent, store, live, run_id, intent.node_id, worker_name);
     attach_fail_loop_guard(&mut agent);
 
@@ -452,12 +434,15 @@ pub(crate) async fn run_worker_with_rules(
     let proj_block = if projection.is_empty() {
         String::new()
     } else {
-        format!("\n\n{projection}")
+        format!(
+            "\n\nDo not duplicate the findings recorded below or re-test verified guards.\n{}",
+            frame_untrusted(nonce, "prior_context", &projection)
+        )
     };
-    let rules_block = format_repo_rules_block(nonce, repo_rules);
+    let scope = frame_untrusted(nonce, "scope_paths", &intent.scope_paths);
     let prompt = format!(
-        "Intent #{}: {}\nScope paths: {}\nRationale: {}{rules_block}{proj_block}\n\nInvestigate this intent thoroughly (you have {max_read_calls} read/search calls before write-back), falsify before reporting, record each verified finding (with counterevidence) immediately as you confirm it, and record guard_verified facts (naming any untested_dimensions) for defenses that hold.",
-        intent.node_id, intent.summary, intent.scope_paths, intent.rationale
+        "Intent #{}: {}\nScope paths:\n{scope}\nRationale: {}{proj_block}\n\nInvestigate this intent thoroughly (you have {max_read_calls} read/search calls before write-back), falsify before reporting, record each verified finding (with counterevidence) immediately as you confirm it, and record guard_verified facts (naming any untested_dimensions) for defenses that hold.",
+        intent.node_id, intent.summary, intent.rationale
     );
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {
@@ -466,13 +451,40 @@ pub(crate) async fn run_worker_with_rules(
         }),
         ..Default::default()
     };
-    let res = agent.invoke_with(prompt, opts).await;
+    let res = tokio::time::timeout(WORKER_TIME_LIMIT, agent.invoke_with(prompt, opts)).await;
     let _ = agent.shutdown().await;
+    // Findings and facts are written as they are recorded, so stopping here keeps them.
+    let Ok(res) = res else {
+        let usage = meter.usage();
+        let msg = format!("time limit reached after {}s", WORKER_TIME_LIMIT.as_secs());
+        let _ = log_activity_with_usage(
+            store,
+            run_id,
+            intent.node_id,
+            worker_name,
+            "worker_stop",
+            "time_limit",
+            "",
+            true,
+            &msg,
+            usage,
+        );
+        let _ = set_intent_state(store, intent.node_id, "exhausted", worker_name);
+        return Ok(usage);
+    };
 
     match res {
         Ok(r) => {
-            let usage = extract_usage(&r);
+            let usage = meter.usage();
             let reason = r.stop_reason();
+            let final_state = match reason {
+                _ if meter.cut_off() => "exhausted",
+                StopReason::EndTurn | StopReason::StopSequence => "done",
+                StopReason::Refusal
+                | StopReason::ContentFiltered
+                | StopReason::GuardrailIntervened => "blocked",
+                _ => "exhausted",
+            };
             let _ = log_activity_with_usage(
                 store,
                 run_id,
@@ -481,21 +493,16 @@ pub(crate) async fn run_worker_with_rules(
                 "worker_stop",
                 "",
                 "",
-                false,
+                final_state == "blocked",
                 &format!("{reason:?}"),
                 usage,
             );
-            let final_state = if format!("{reason:?}").contains("Limit") {
-                "exhausted"
-            } else {
-                "done"
-            };
             let _ = set_intent_state(store, intent.node_id, final_state, worker_name);
             Ok(usage)
         }
         Err(err) => {
             let msg = err.to_string();
-            let _ = log_activity(
+            let _ = log_activity_with_usage(
                 store,
                 run_id,
                 intent.node_id,
@@ -505,8 +512,9 @@ pub(crate) async fn run_worker_with_rules(
                 "",
                 true,
                 &msg,
+                meter.usage(),
             );
-            let _ = set_intent_state(store, intent.node_id, "exhausted", worker_name);
+            let _ = set_intent_state(store, intent.node_id, "blocked", worker_name);
             Err(format!("{worker_name} (intent #{}): {msg}", intent.node_id))
         }
     }

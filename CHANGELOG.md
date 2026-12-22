@@ -2,6 +2,73 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
+## v0.3.0
+
+Released on 2026-12-21.
+
+Sekiwake is now a command line tool with short commands and a new terminal
+view. Proofs and fix checks are stricter, and secrets are better protected.
+
+### Read this first if you used v0.2.0
+- **Do not rely on `verified_fixed` from v0.2.0.** It could report a live bug as
+  fixed, for example when the data of the app had changed or a feature was
+  broken. Replay those runs again with this version.
+- **Commands replace the mode flags.** `--replay-run 1` is now
+  `sekiwake replay 1`, and `--ui` is `sekiwake ui`. An old flag prints the new
+  command.
+- **Update the GitHub Action to `allsmog/sekiwake@v0.3.0`.** The v0.2.0 action
+  installs the latest release and uses the old flags, so its replay mode stops
+  working.
+- **The default `--limit` is 300 turns**, up from 60. The limit now covers every
+  step of a run. Set `--max-cost` to cap spending.
+- **Costs of Claude Haiku 5.5 were shown ten times too high.**
+
+### Commands and install
+- New commands: `open`, `runs`, `verify`, `replay`, `report`, `ui`, `mcp`,
+  `check`, and `demo`. `sekiwake <repo>` still starts a review.
+- `install.sh` downloads a release, checks its SHA-256, and installs it without
+  sudo.
+- Releases are built for Linux and macOS, on Intel and ARM.
+
+### Terminal view and web page
+- The terminal view shows each finding with its code and proof. Replay a proof,
+  record a decision, copy a finding, or open the file in your editor.
+- `sekiwake open` shows saved runs in the same view.
+- Closing the terminal window stops the review, so it no longer spends money.
+- The web page is redesigned, works in light and dark, and can no longer run
+  script from a hostile file name.
+- `sekiwake ui --url` is used for replays. It was ignored before.
+
+### Proofs and fix checks
+- Each proof says what it showed. A proof that ran does not mean that the
+  behavior is a bug: a person still decides.
+- A fix check needs the saved proof to stop working and the normal behavior to
+  keep working. When it cannot tell, it says so and why.
+- Every saved proof of a finding is checked, and a replay never changes the
+  status of a finding.
+- Offline proofs must depend on the code of the finding.
+- Some fixes stay undecided. Some proofs saved by v0.2.0 cannot show a fix.
+
+### Runs, cost, and coverage
+- A run ends as completed, partial, or failed, with the reason. A run whose
+  process died is marked stopped.
+- A provider error while a finding is being proved makes the run partial.
+- Usage is saved during the run, and `--max-cost` covers every model call.
+- OpenAI models have no price table yet, so `--max-cost` refuses them. Use
+  `--max-tokens`.
+- Reports show how many lines were read and which files were skipped.
+- Findings merge only within the same function. Others are marked as possible
+  duplicates.
+
+### Secrets
+- Ignored files, your own git excludes, and common secret files such as an
+  untracked `.env` stay out of the review.
+- A committed secret file that was edited or copied since git recorded it also
+  stays out.
+- Secrets in requests, responses, logs, and reports are masked. Masking cannot
+  catch every format, so treat the data folder as private.
+- Only you can open the folders that hold saved code and responses.
+
 ## v0.2.0
 
 Closed-loop fix verification, native MCP server, interactive proof showcase UI,

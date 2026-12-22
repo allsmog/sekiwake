@@ -1,5 +1,5 @@
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
+-- Released schema. Do not edit: existing databases never rerun it. Add a step to
+-- UPGRADES in src/platform/db.rs, which also runs on databases created from this file.
 
 CREATE TABLE IF NOT EXISTS targets (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

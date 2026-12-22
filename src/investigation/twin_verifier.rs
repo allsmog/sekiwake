@@ -1,29 +1,33 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ast_grep_core::{Language, Node, tree_sitter::StrDoc};
+use ast_grep_language::{LanguageExt, SupportLang};
 use rusqlite::params;
 use strands::hooks::BeforeToolCallEvent;
 use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::finding::{
-    FindingRecord, VerificationInput, apply_verification, list_findings, update_finding_status,
+    FindingRecord, VerificationInput, apply_verification, list_findings, load_saved_twin_proofs,
+    worst_replay,
 };
 use crate::governance::{
     AdmittedSandbox, TwinOutput, TwinSpec, admit_sandbox, build_tar_archive, confine_path,
-    frame_untrusted, has_local_image, run_twin,
+    frame_untrusted, has_local_image, local_image_id, redact_secrets, run_twin,
 };
-use crate::investigation::budget::{BudgetTracker, RunBudget};
+use crate::investigation::budget::{BudgetTracker, MeteredModel, RunBudget};
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
-use crate::investigation::repo::log_activity_with_usage;
+use crate::investigation::repo::{log_activity_with_usage, log_step_error};
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, frame_finding, indexed_path, read_repo_slice,
+    run_text_search,
 };
-use crate::investigation::{LiveHandle, TokenUsage, update_live};
+use crate::investigation::{LiveHandle, TokenUsage, tell_user, update_live};
 use crate::platform::{Store, hex_sha256};
 use crate::surface::{SymbolIndex, index_repo};
 
@@ -36,6 +40,8 @@ const MAX_TWIN_SUBMISSIONS_PER_FINDING: usize = 4;
 const MAX_TWIN_READS_BEFORE_FIRST_SUBMIT: usize = 5;
 const MAX_TWIN_TOTAL_READS: usize = 8;
 const MAX_FOUNDRY_STAGE_FILES: usize = 256;
+
+const BUILD_FAIL: &str = "===SKW_BUILD_FAIL===";
 
 const FOUR_DIGIT_PRIMES: &[u64] = &[
     1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061, 1063, 1069, 1087, 1091, 1093, 1097,
@@ -60,23 +66,30 @@ Strict rules:
      `/work/_sekiwake_input.bin` (passed as `argv[1]` and on `stdin`) and invokes the target function \
      from the finding file. Pass needed repo-relative `.c`/`.h` files in `target_files_csv`. \
      `control_input` MUST exit 0 cleanly with no sanitizer error; `probe_input` MUST trigger ASan or UBSan \
-     with a stack frame referencing the finding file.
+     with the top repository stack frame inside the finding's own function.
    - `submit_c_project_test(build_preset, binary_path, args_before_input, probe_input, control_input, input_encoding, rationale)`: \
      For multi-file C/C++ repositories with `Rakefile`, `Makefile`, `CMakeLists.txt`, or `configure`. \
      Stages the whole repo offline, builds with ASan+UBSan using preset `rake`, `make`, `cmake`, or `configure_make`, \
      and runs `binary_path` with `control_input` vs `probe_input` (`input_encoding`: `text` or `hex` for binary inputs). \
-     `control_input` MUST exit 0 cleanly; `probe_input` MUST trigger ASan/UBSan referencing the finding file.
+     `control_input` MUST exit 0 cleanly; `probe_input` MUST trigger ASan/UBSan with the top repository stack frame inside the finding's own function.
    - `submit_foundry_test(test_sol_name, test_sol_source, rationale)`: \
      Write a Foundry test contract staged at `test/SekiwakePoC.t.sol` defining BOTH \
      `function test_benign() public` (benign control that passes) and `function test_probe() public` \
-     (demonstrates and asserts the invariant violation on the vulnerable contract). Runs offline via \
+     (demonstrates and asserts the invariant violation on the vulnerable contract). Import the finding's \
+     own file, not another copy, and assert what the vulnerable function changed. Runs offline via \
      `forge test --offline` with zero network access.
    - `submit_node_module_harness(harness_mjs, probe_expr, control_expr, rationale)`: \
      Write an ESM harness (`_sekiwake_harness.mjs`) that imports the target module, reads the input \
      file from `process.argv[2]`, passes it to the vulnerable function, and prints the result to stdout. \
      Put `{{A}}` and `{{B}}` in `probe_expr` so the vulnerable code computes `{{A}}*{{B}}`. Rust mints \
      random 4-digit primes AFTER submission and verifies `A*B` appears in probe stdout and NOT in control.
-4. If compilation fails or a run returns NOT YET PROVED, inspect the returned diagnostics and adjust once or twice. \
+4. After the probe works, Rust empties the finding's function and runs the probe again. The proof counts \
+   only if the probe then stops working, so the result must come from the target's code, not the harness. \
+   This cannot prove a bug where the function fails to do something, or one outside any function: call `stop`. \
+   The control must use the same function in an ordinary, allowed way and depend on what it did: print its result \
+   (C, Node), or call it in `test_benign` as a caller that a fix would still allow (Solidity). Give it plain data, \
+   such as `7`, that a fixed function still accepts. Without that, a later fix cannot be told from a broken function.
+5. If compilation fails or a run returns NOT YET PROVED, inspect the returned diagnostics and adjust once or twice. \
    If the defect cannot be reproduced offline cleanly, call `stop` with the concrete blocker.";
 
 #[derive(Debug, Clone)]
@@ -103,6 +116,8 @@ pub struct TwinVerifySummary {
     pub blocked: usize,
     pub skipped_static_only: usize,
     pub usage: TokenUsage,
+    /// Provider errors that ended a proof attempt.
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -180,6 +195,13 @@ fn mint_prime_pair() -> (u64, u64) {
     let a = FOUR_DIGIT_PRIMES[(e1 as usize) % FOUR_DIGIT_PRIMES.len()];
     let b = FOUR_DIGIT_PRIMES[(e2 as usize) % FOUR_DIGIT_PRIMES.len()];
     (a, b)
+}
+
+/// Fresh marker for one judgment. It is made after the harness is submitted.
+fn mint_marker() -> String {
+    let (a, b) = mint_prime_pair();
+    let seed = format!("{a}{b}{:?}{}", SystemTime::now(), std::process::id());
+    format!("skw{}", &hex_sha256(seed.as_bytes())[..16])
 }
 
 fn is_safe_compile_rel_path(raw: &str) -> bool {
@@ -290,41 +312,42 @@ fn validate_safe_cli_args(raw: &str) -> Result<String, String> {
     Ok(parts.join(" "))
 }
 
-fn collect_c_project_files(repo_root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut builder = ignore::WalkBuilder::new(repo_root);
-    builder
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            if matches!(name.as_ref(), ".git" | "node_modules" | ".venv") {
-                return false;
-            }
-            !(e.depth() == 1 && matches!(name.as_ref(), "target" | "dist" | "build"))
-        });
-    for entry in builder.build().flatten() {
-        if out.len() >= 2000 {
-            break;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
-            continue;
-        }
-        if let Ok(rel) = path.strip_prefix(repo_root) {
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !rel_s.is_empty() {
-                out.push(rel_s);
-            }
+/// Files a C project build may need even when the repository ignores them,
+/// because a generator writes them. None of them conventionally holds secrets, which
+/// is why `config.h` is not here: firmware projects keep Wi-Fi passwords in it.
+const C_BUILD_FILES: &str = "Makefile GNUmakefile Makefile.in CMakeLists.txt Rakefile configure \
+     config.h.in config.guess config.sub aclocal.m4 ltmain.sh install-sh depcomp compile \
+     missing ar-lib test-driver";
+
+/// Selects the project files to stage for an offline C build: every indexed file
+/// plus generated build files. Other ignored files, such as `.env`, stay out.
+pub fn collect_c_project_files(repo_root: &Path, indexed: &[String]) -> Vec<String> {
+    let mut out: BTreeSet<String> = indexed.iter().cloned().collect();
+    let ignored = ignore::WalkBuilder::new(repo_root)
+        .standard_filters(false)
+        .hidden(true)
+        .filter_entry(|e| e.file_name() != "node_modules")
+        .build();
+    for entry in ignored.flatten() {
+        if entry.file_type().is_some_and(|t| t.is_file())
+            && C_BUILD_FILES.split(' ').any(|n| entry.file_name() == n)
+            && let Ok(rel) = entry.path().strip_prefix(repo_root)
+        {
+            out.insert(rel.to_string_lossy().replace('\\', "/"));
         }
     }
-    out.sort();
-    out
+    // Stale host build output would stop the sanitizer rebuild.
+    let skip = ["target", "dist", "build", "node_modules"];
+    let mut files: Vec<String> = out
+        .into_iter()
+        .filter(|f| {
+            !f.split_once('/')
+                .is_some_and(|(top, _)| skip.contains(&top))
+        })
+        .collect();
+    // Smallest first, so the archive size limit drops large assets before sources.
+    files.sort_by_cached_key(|f| fs::metadata(repo_root.join(f)).map_or(0, |m| m.len()));
+    files
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,25 +355,26 @@ fn run_c_project_twin_once(
     admitted: &AdmittedSandbox,
     image: &str,
     repo_root: &Path,
+    indexed: &[String],
     build_preset: &str,
     binary_path: &str,
     safe_args: &str,
     ctrl_bytes: &[u8],
     probe_bytes: &[u8],
+    altered: Option<(&str, &[u8])>,
+    nonce: &str,
 ) -> Result<(TwinOutput, TwinOutput), String> {
     let build_cmd = c_project_build_cmd(build_preset)?;
     if !is_safe_compile_rel_path(binary_path) {
         return Err(format!("invalid binary_path '{binary_path}'"));
     }
-    let staged = collect_c_project_files(repo_root);
-    let (tar_bytes, _) = build_tar_archive(
-        repo_root,
-        &staged,
-        &[
-            ("_sekiwake_ctrl.bin", ctrl_bytes),
-            ("_sekiwake_probe.bin", probe_bytes),
-        ],
-    )?;
+    let staged = collect_c_project_files(repo_root, indexed);
+    let mut overlays: Vec<(&str, &[u8])> = vec![
+        ("_sekiwake_ctrl.bin", ctrl_bytes),
+        ("_sekiwake_probe.bin", probe_bytes),
+    ];
+    overlays.extend(altered);
+    let (tar_bytes, count) = build_tar_archive(repo_root, &staged, &overlays)?;
     let arg_seg = if safe_args.is_empty() {
         String::new()
     } else {
@@ -364,17 +388,16 @@ fn run_c_project_twin_once(
            echo '===SKW_BUILD_FAIL==='; echo 'missing built executable /work/{binary_path}'; \
            find /work/build /work/bin /work/_skw_build -maxdepth 3 -type f 2>/dev/null | head -n 40; exit 98; \
          fi; \
-         ASAN_OPTIONS=detect_leaks=0:symbolize=1:halt_on_error=1 \
-         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-         timeout 15 /work/{binary_path}{arg_seg} /work/_sekiwake_ctrl.bin </work/_sekiwake_ctrl.bin >/tmp/_ctrl.log 2>&1; \
+         {ctrl_env} timeout 15 /work/{binary_path}{arg_seg} /work/_sekiwake_ctrl.bin </work/_sekiwake_ctrl.bin >/tmp/_ctrl.log 2>&1; \
          CTRL_RC=$?; \
-         ASAN_OPTIONS=detect_leaks=0:symbolize=1:halt_on_error=1 \
-         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-         timeout 15 /work/{binary_path}{arg_seg} /work/_sekiwake_probe.bin </work/_sekiwake_probe.bin >/tmp/_probe.log 2>&1; \
+         {probe_env} timeout 15 /work/{binary_path}{arg_seg} /work/_sekiwake_probe.bin </work/_sekiwake_probe.bin >/tmp/_probe.log 2>&1; \
          PROBE_RC=$?; \
-         echo \"===SKW_CTRL_RC=$CTRL_RC===\"; head -c 16000 /tmp/_ctrl.log; echo ''; \
-         echo \"===SKW_PROBE_RC=$PROBE_RC===\"; head -c 24000 /tmp/_probe.log; echo ''; \
-         echo '===SKW_END==='"
+         echo \"===SKW_CTRL_RC=$CTRL_RC===\"; cat /tmp/{nonce}_c.* 2>/dev/null | head -c 16000; echo ''; \
+         echo \"===SKW_PROBE_RC=$PROBE_RC===\"; cat /tmp/{nonce}_p.* 2>/dev/null | head -c 24000; echo ''; \
+         echo '===SKW_CTRL_OUT==='; head -c 16000 /tmp/_ctrl.log; echo ''; \
+         echo '===SKW_PROBE_OUT==='; head -c 24000 /tmp/_probe.log",
+        ctrl_env = sanitizer_env(&format!("{nonce}_c")),
+        probe_env = sanitizer_env(&format!("{nonce}_p")),
     );
     let spec = TwinSpec {
         image,
@@ -402,7 +425,13 @@ fn run_c_project_twin_once(
         ));
     }
     if raw.stdout.contains("===SKW_BUILD_FAIL===") || !raw.stdout.contains("===SKW_CTRL_RC=") {
-        let diag = format!("{}\n{}", raw.stdout, raw.stderr);
+        let mut diag = format!("{}\n{}", raw.stdout, raw.stderr);
+        let dropped = (staged.len() + overlays.len()).saturating_sub(count);
+        if dropped > 0 {
+            diag.push_str(&format!(
+                "\nnote: {dropped} project files were not staged (symlink, name too long, or over the size limit)"
+            ));
+        }
         let fail = TwinOutput {
             exit_code: if raw.exit_code == 0 {
                 99
@@ -431,25 +460,38 @@ fn run_c_project_twin_once(
         };
         (rc, body.trim().to_owned())
     };
-    let (ctrl_rc, ctrl_log) = parse_section(&raw.stdout, "===SKW_CTRL_RC=", "===SKW_PROBE_RC=");
-    let (probe_rc, probe_log) = parse_section(&raw.stdout, "===SKW_PROBE_RC=", "===SKW_END===");
+    // The sanitizer sections come first, so nothing the program prints can stand in for them.
+    let (ctrl_rc, ctrl_san) = parse_section(&raw.stdout, "===SKW_CTRL_RC=", "===SKW_PROBE_RC=");
+    let (probe_rc, probe_san) =
+        parse_section(&raw.stdout, "===SKW_PROBE_RC=", "===SKW_CTRL_OUT===");
+    let printed = raw.stdout.split_once("===SKW_CTRL_OUT===");
+    let (ctrl_log, probe_log) = printed
+        .and_then(|(_, rest)| rest.rsplit_once("===SKW_PROBE_OUT==="))
+        .unwrap_or_default();
+    let output = |rc: i32, stdout: &str, stderr: String| TwinOutput {
+        exit_code: rc,
+        timed_out: rc == 124,
+        stdout: stdout.trim().to_owned(),
+        stderr,
+    };
     Ok((
-        TwinOutput {
-            exit_code: ctrl_rc,
-            timed_out: ctrl_rc == 124,
-            stdout: ctrl_log,
-            stderr: String::new(),
-        },
-        TwinOutput {
-            exit_code: probe_rc,
-            timed_out: probe_rc == 124,
-            stdout: probe_log,
-            stderr: String::new(),
-        },
+        output(ctrl_rc, ctrl_log, ctrl_san),
+        output(probe_rc, probe_log, probe_san),
     ))
 }
 
-fn build_c_compile_and_run_sh(staged_files: &[String], harness_c: &str) -> String {
+/// Sanitizer settings that send reports to `/tmp/<log>.<pid>` instead of the program's own
+/// output. The name is minted per run, so text a harness or input prints is never a report.
+fn sanitizer_env(log: &str) -> String {
+    format!(
+        "ASAN_OPTIONS=detect_leaks=0:symbolize=1:halt_on_error=1:log_path=/tmp/{log} \
+         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path=/tmp/{log}"
+    )
+}
+
+/// Compiles, then runs. Compiler output is shown only when the build fails; the program's own
+/// output goes to stdout, and stderr carries only the sanitizer's report.
+fn build_c_compile_and_run_sh(staged_files: &[String], harness_c: &str, nonce: &str) -> String {
     let use_cpp = staged_files.iter().any(|f| is_cpp_file(f));
     let compiler = if use_cpp { "clang++" } else { "clang" };
 
@@ -487,12 +529,12 @@ fn build_c_compile_and_run_sh(staged_files: &[String], harness_c: &str) -> Strin
         cmd.push(' ');
         cmd.push_str(&src);
     }
-    cmd.push_str(
-        " && ASAN_OPTIONS=detect_leaks=0:symbolize=1:halt_on_error=1 \
-         UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-         /work/_sekiwake_bin /work/_sekiwake_input.bin < /work/_sekiwake_input.bin",
-    );
-    cmd
+    format!(
+        "{{ {cmd} >/tmp/_build.log 2>&1 || {{ echo '{BUILD_FAIL}'; tail -c 8000 /tmp/_build.log; exit 99; }}; }}; \
+         {} /work/_sekiwake_bin /work/_sekiwake_input.bin </work/_sekiwake_input.bin 2>&1; RC=$?; \
+         cat /tmp/{nonce}.* >&2 2>/dev/null; exit $RC",
+        sanitizer_env(nonce)
+    )
 }
 
 fn collect_foundry_stage_files(finding_file: &str, indexed_files: &[String]) -> Vec<String> {
@@ -585,6 +627,7 @@ impl TwinVerifierTools {
     ) -> Result<String, ToolError> {
         read_repo_slice(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -646,9 +689,7 @@ impl TwinVerifierTools {
             return Err(ToolError::msg("harness_c must not be empty"));
         }
         if probe_input == control_input {
-            return Err(ToolError::msg(
-                "probe_input and control_input must differ; differential negative control required",
-            ));
+            return Err(ToolError::msg("probe_input and control_input must differ"));
         }
         if !has_local_image(&self.twin_cfg.c_image) {
             return Err(ToolError::msg(format!(
@@ -672,55 +713,12 @@ impl TwinVerifierTools {
         }
         for raw in target_files_csv.split(',') {
             let clean = raw.trim().trim_start_matches("./");
-            if !clean.is_empty() && confine_path(&self.repo_root, clean).is_ok() {
+            if indexed_path(&self.repo_root, &self.files, clean).is_ok() {
                 staged.insert(clean.to_owned());
             }
         }
         let staged_vec: Vec<String> = staged.into_iter().collect();
-        let inner_sh = build_c_compile_and_run_sh(&staged_vec, &harness_c);
-
-        let (ctrl_tar, _) = build_tar_archive(
-            &self.repo_root,
-            &staged_vec,
-            &[
-                ("_sekiwake_harness.c", harness_c.as_bytes()),
-                ("_sekiwake_input.bin", control_input.as_bytes()),
-            ],
-        )
-        .map_err(ToolError::msg)?;
-        let (probe_tar, _) = build_tar_archive(
-            &self.repo_root,
-            &staged_vec,
-            &[
-                ("_sekiwake_harness.c", harness_c.as_bytes()),
-                ("_sekiwake_input.bin", probe_input.as_bytes()),
-            ],
-        )
-        .map_err(ToolError::msg)?;
-
-        let admitted = self.admitted.clone();
-        let image = self.twin_cfg.c_image.clone();
-        let sh = inner_sh.clone();
-        let (ctrl_out, probe_out) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let spec = TwinSpec {
-                image: &image,
-                mem_mb: 1024,
-                pids_limit: 128,
-                work_mb: 256,
-                timeout: Duration::from_secs(30),
-                inner_sh: &sh,
-            };
-            let ctrl = run_twin(&admitted, &spec, &ctrl_tar)?;
-            let probe = run_twin(&admitted, &spec, &probe_tar)?;
-            Ok((ctrl, probe))
-        })
-        .await
-        .map_err(|e| ToolError::msg(format!("c twin task failed: {e}")))?
-        .map_err(ToolError::msg)?;
-
-        let (reproduced, reason) =
-            judge_c_sanitizer_twin(&self.finding.file_path, &probe_out, &ctrl_out);
-        let spec_json = serde_json::json!({
+        let spec = serde_json::json!({
             "recipe": "c_harness",
             "image": self.twin_cfg.c_image,
             "target_files": staged_vec,
@@ -728,38 +726,8 @@ impl TwinVerifierTools {
             "probe_input": probe_input,
             "control_input": control_input,
             "rationale": rationale,
-            "reproduced": reproduced,
-            "reason": reason,
-        })
-        .to_string();
-        commit_twin_proof(
-            &self.store,
-            self.finding.id,
-            "c_harness",
-            &spec_json,
-            &probe_out,
-            &ctrl_out,
-            reproduced,
-            &reason,
-        )
-        .map_err(ToolError::msg)?;
-
-        if reproduced {
-            self.proved.store(true, Ordering::SeqCst);
-            Ok(format!(
-                "REPRODUCED and promoted to proof_level=executed: {reason}"
-            ))
-        } else {
-            let diag = format!(
-                "{}\n\n{}",
-                preview_twin_output("control", &ctrl_out),
-                preview_twin_output("probe", &probe_out)
-            );
-            Ok(format!(
-                "NOT YET PROVED ({reason}): adjust harness/inputs or call stop.\n{}",
-                frame_untrusted(&self.nonce, "c_twin_output", &diag)
-            ))
-        }
+        });
+        self.run_submission(spec).await
     }
 
     /// Stage the full C/C++ repository into the offline ASan/UBSan twin, build it once with
@@ -792,9 +760,7 @@ impl TwinVerifierTools {
         let probe_bytes = decode_twin_input(&probe_input, &enc).map_err(ToolError::msg)?;
         let ctrl_bytes = decode_twin_input(&control_input, &enc).map_err(ToolError::msg)?;
         if probe_bytes == ctrl_bytes {
-            return Err(ToolError::msg(
-                "probe_input and control_input must differ; differential negative control required",
-            ));
+            return Err(ToolError::msg("probe_input and control_input must differ"));
         }
         let safe_args = validate_safe_cli_args(args_before_input.as_deref().unwrap_or(""))
             .map_err(ToolError::msg)?;
@@ -812,31 +778,7 @@ impl TwinVerifierTools {
             )));
         }
 
-        let admitted = self.admitted.clone();
-        let image = self.twin_cfg.c_image.clone();
-        let repo_root = self.repo_root.clone();
-        let preset_bg = build_preset.trim().to_owned();
-        let bin_bg = bin_clean.clone();
-        let args_bg = safe_args.clone();
-        let (ctrl_out, probe_out) = tokio::task::spawn_blocking(move || {
-            run_c_project_twin_once(
-                &admitted,
-                &image,
-                &repo_root,
-                &preset_bg,
-                &bin_bg,
-                &args_bg,
-                &ctrl_bytes,
-                &probe_bytes,
-            )
-        })
-        .await
-        .map_err(|e| ToolError::msg(format!("c_project twin task failed: {e}")))?
-        .map_err(ToolError::msg)?;
-
-        let (reproduced, reason) =
-            judge_c_sanitizer_twin(&self.finding.file_path, &probe_out, &ctrl_out);
-        let spec_json = serde_json::json!({
+        let spec = serde_json::json!({
             "recipe": "c_project",
             "image": self.twin_cfg.c_image,
             "build_preset": build_preset.trim(),
@@ -846,38 +788,8 @@ impl TwinVerifierTools {
             "control_input": control_input,
             "input_encoding": enc,
             "rationale": rationale,
-            "reproduced": reproduced,
-            "reason": reason,
-        })
-        .to_string();
-        commit_twin_proof(
-            &self.store,
-            self.finding.id,
-            "c_project",
-            &spec_json,
-            &probe_out,
-            &ctrl_out,
-            reproduced,
-            &reason,
-        )
-        .map_err(ToolError::msg)?;
-
-        if reproduced {
-            self.proved.store(true, Ordering::SeqCst);
-            Ok(format!(
-                "REPRODUCED and promoted to proof_level=executed: {reason}"
-            ))
-        } else {
-            let diag = format!(
-                "{}\n\n{}",
-                preview_twin_output("control", &ctrl_out),
-                preview_twin_output("probe", &probe_out)
-            );
-            Ok(format!(
-                "NOT YET PROVED ({reason}): adjust build/binary/inputs or call stop.\n{}",
-                frame_untrusted(&self.nonce, "c_project_twin_output", &diag)
-            ))
-        }
+        });
+        self.run_submission(spec).await
     }
 
     /// Stage repo Solidity files + `test/SekiwakePoC.t.sol` via tar-over-stdin into the offline
@@ -924,43 +836,7 @@ impl TwinVerifierTools {
             ))
         };
 
-        let mut overlays: Vec<(&str, &[u8])> =
-            vec![("test/SekiwakePoC.t.sol", test_sol_source.as_bytes())];
-        if let Some(toml) = synth_toml.as_deref() {
-            overlays.push(("foundry.toml", toml.as_bytes()));
-        }
-        let (tar_bytes, _) =
-            build_tar_archive(&self.repo_root, &staged_files, &overlays).map_err(ToolError::msg)?;
-
-        let admitted = self.admitted.clone();
-        let image = self.twin_cfg.foundry_image.clone();
-        let (ctrl_out, probe_out) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let ctrl_spec = TwinSpec {
-                image: &image,
-                mem_mb: 1024,
-                pids_limit: 128,
-                work_mb: 256,
-                timeout: Duration::from_secs(45),
-                inner_sh: "forge test --offline --match-path test/SekiwakePoC.t.sol --match-test test_benign",
-            };
-            let probe_spec = TwinSpec {
-                image: &image,
-                mem_mb: 1024,
-                pids_limit: 128,
-                work_mb: 256,
-                timeout: Duration::from_secs(45),
-                inner_sh: "forge test --offline --match-path test/SekiwakePoC.t.sol --match-test test_probe",
-            };
-            let ctrl = run_twin(&admitted, &ctrl_spec, &tar_bytes)?;
-            let probe = run_twin(&admitted, &probe_spec, &tar_bytes)?;
-            Ok((ctrl, probe))
-        })
-        .await
-        .map_err(|e| ToolError::msg(format!("foundry twin task failed: {e}")))?
-        .map_err(ToolError::msg)?;
-
-        let (reproduced, reason) = judge_foundry_twin(&probe_out, None, &ctrl_out);
-        let spec_json = serde_json::json!({
+        let spec = serde_json::json!({
             "recipe": "foundry",
             "image": self.twin_cfg.foundry_image,
             "test_sol_name": test_sol_name,
@@ -969,38 +845,8 @@ impl TwinVerifierTools {
             "staged_file_paths": staged_files,
             "synth_toml": synth_toml,
             "rationale": rationale,
-            "reproduced": reproduced,
-            "reason": reason,
-        })
-        .to_string();
-        commit_twin_proof(
-            &self.store,
-            self.finding.id,
-            "foundry",
-            &spec_json,
-            &probe_out,
-            &ctrl_out,
-            reproduced,
-            &reason,
-        )
-        .map_err(ToolError::msg)?;
-
-        if reproduced {
-            self.proved.store(true, Ordering::SeqCst);
-            Ok(format!(
-                "REPRODUCED and promoted to proof_level=executed: {reason}"
-            ))
-        } else {
-            let diag = format!(
-                "{}\n\n{}",
-                preview_twin_output("test_benign", &ctrl_out),
-                preview_twin_output("test_probe", &probe_out)
-            );
-            Ok(format!(
-                "NOT YET PROVED ({reason}): adjust Foundry test or call stop.\n{}",
-                frame_untrusted(&self.nonce, "foundry_twin_output", &diag)
-            ))
-        }
+        });
+        self.run_submission(spec).await
     }
 
     /// Stage an ESM Node.js module harness + local import closure via tar-over-stdin into the
@@ -1027,9 +873,7 @@ impl TwinVerifierTools {
             return Err(ToolError::msg("probe_expr must not be empty"));
         }
         if probe_expr == control_expr {
-            return Err(ToolError::msg(
-                "probe_expr and control_expr must differ; differential negative control required",
-            ));
+            return Err(ToolError::msg("probe_expr and control_expr must differ"));
         }
         if !probe_expr.contains("{{A}}") || !probe_expr.contains("{{B}}") {
             return Err(ToolError::msg(
@@ -1043,47 +887,9 @@ impl TwinVerifierTools {
             )));
         }
 
-        // Mint two random 4-digit primes AFTER LLM submission.
-        let (p_a, p_b) = mint_prime_pair();
-        let a_s = p_a.to_string();
-        let b_s = p_b.to_string();
-        let expected_token = (p_a * p_b).to_string();
-        let probe_input = probe_expr.replace("{{A}}", &a_s).replace("{{B}}", &b_s);
-        let control_input = control_expr.replace("{{A}}", &a_s).replace("{{B}}", &b_s);
-        if probe_input.contains(&expected_token) || harness_mjs.contains(&expected_token) {
-            return Err(ToolError::msg(
-                "computed oracle product must not appear literally in probe input or harness",
-            ));
-        }
-
         let closure =
             compute_local_closure(&self.repo_root, &self.finding.file_path, &self.files, 64);
-        let admitted = self.admitted.clone();
-        let node_image = self.twin_cfg.node_image.clone();
-        let repo_root = self.repo_root.clone();
-        let closure_bg = closure.clone();
-        let harness_bg = harness_mjs.clone();
-        let probe_bg = probe_input.clone();
-        let ctrl_bg = control_input.clone();
-        let token_bg = expected_token.clone();
-
-        let (reproduced, reason, probe_out, ctrl_out) = tokio::task::spawn_blocking(move || {
-            run_offline_node_module_twin_with_image(
-                &admitted,
-                &node_image,
-                &repo_root,
-                &closure_bg,
-                &harness_bg,
-                &probe_bg,
-                &ctrl_bg,
-                &token_bg,
-            )
-        })
-        .await
-        .map_err(|e| ToolError::msg(format!("node twin task failed: {e}")))?
-        .map_err(ToolError::msg)?;
-
-        let spec_json = serde_json::json!({
+        let spec = serde_json::json!({
             "recipe": "module_http",
             "image": self.twin_cfg.node_image,
             "closure_files": closure,
@@ -1091,38 +897,8 @@ impl TwinVerifierTools {
             "probe_expr": probe_expr,
             "control_expr": control_expr,
             "rationale": rationale,
-            "reproduced": reproduced,
-            "reason": reason,
-        })
-        .to_string();
-        commit_twin_proof(
-            &self.store,
-            self.finding.id,
-            "module_http",
-            &spec_json,
-            &probe_out,
-            &ctrl_out,
-            reproduced,
-            &reason,
-        )
-        .map_err(ToolError::msg)?;
-
-        if reproduced {
-            self.proved.store(true, Ordering::SeqCst);
-            Ok(format!(
-                "REPRODUCED and promoted to proof_level=executed: {reason}"
-            ))
-        } else {
-            let diag = format!(
-                "{}\n\n{}",
-                preview_twin_output("control", &ctrl_out),
-                preview_twin_output("probe", &probe_out)
-            );
-            Ok(format!(
-                "NOT YET PROVED ({reason}): adjust harness/probe or call stop.\n{}",
-                frame_untrusted(&self.nonce, "node_twin_output", &diag)
-            ))
-        }
+        });
+        self.run_submission(spec).await
     }
 
     /// Stop attempting offline twin proof for this finding and record an inconclusive note if not proved.
@@ -1142,9 +918,63 @@ impl TwinVerifierTools {
                 },
             );
         }
+        Ok(format!("stopped the offline proof: {}", reason.trim()))
+    }
+}
+
+impl TwinVerifierTools {
+    /// Runs and judges one submission, saves it with its evidence, and reports back to the agent.
+    async fn run_submission(&self, mut spec: serde_json::Value) -> Result<String, ToolError> {
+        let text = |key: &str| spec[key].as_str().unwrap_or_default().to_owned();
+        let (recipe, image) = (text("recipe"), text("image"));
+        let target = TwinTarget {
+            file: self.finding.file_path.clone(),
+            lines: (self.finding.line_start, self.finding.line_end),
+            code: ProvenCode::default(),
+        };
+        let (admitted, repo_root) = (self.admitted.clone(), self.repo_root.clone());
+        let (spec_bg, image_bg, files) = (spec.clone(), image.clone(), self.files.clone());
+        let v = tokio::task::spawn_blocking(move || {
+            run_and_judge_twin(
+                &admitted, &image_bg, &repo_root, &files, &target, &spec_bg, false,
+            )
+        })
+        .await
+        .map_err(|e| ToolError::msg(format!("{recipe} twin task failed: {e}")))?
+        .map_err(ToolError::msg)?;
+
+        spec["reproduced"] = v.reproduced.into();
+        spec["reason"] = v.reason.as_str().into();
+        spec["code"] = serde_json::json!(v.code);
+        spec["image_id"] = local_image_id(&image).into();
+        commit_twin_proof(
+            &self.store,
+            self.finding.id,
+            &recipe,
+            &spec.to_string(),
+            &v.probe,
+            &v.control,
+            v.reproduced,
+            &v.reason,
+        )
+        .map_err(ToolError::msg)?;
+
+        if v.reproduced {
+            self.proved.store(true, Ordering::SeqCst);
+            return Ok(format!(
+                "REPRODUCED and promoted to proof_level=executed: {}",
+                v.reason
+            ));
+        }
+        let diag = format!(
+            "{}\n\n{}",
+            preview_twin_output("control", &v.control),
+            preview_twin_output("probe", &v.probe)
+        );
         Ok(format!(
-            "stopped digital twin verification: {}",
-            reason.trim()
+            "NOT YET PROVED ({}): adjust the harness or inputs, or call stop.\n{}",
+            v.reason,
+            frame_untrusted(&self.nonce, &format!("{recipe}_twin_output"), &diag)
         ))
     }
 }
@@ -1153,10 +983,10 @@ impl TwinVerifierTools {
 /// findings (`TwinNative`, `TwinSolidity`, and optionally `LiveHttp` Node modules when
 /// `--url` is not set). Never falls back to host execution if Docker or an image is missing.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_digital_twin_verification(
+pub(crate) async fn run_digital_twin_verification(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -1166,7 +996,6 @@ pub async fn run_digital_twin_verification(
     twin_cfg: &TwinVerifyConfig,
     allow_node_fallback: bool,
     findings: &[FindingRecord],
-    budget: &mut BudgetTracker,
 ) -> Result<TwinVerifySummary, String> {
     let mut summary = TwinVerifySummary::default();
 
@@ -1180,14 +1009,13 @@ pub async fn run_digital_twin_verification(
             eligible.push((f, recipe));
         } else {
             summary.skipped_static_only += 1;
-            let lane = classify_finding_lane(f);
             let _ = apply_verification(
                 store,
                 VerificationInput {
                     finding_id: f.id,
                     mode: "digital_twin",
                     verdict: "inconclusive",
-                    notes: &format!("routed to {} lane (skipped digital twin)", lane.as_str()),
+                    notes: "this finding needs another kind of proof, so the offline check skipped it",
                     twin_spec_json: "{}",
                     promote_executed: false,
                 },
@@ -1233,7 +1061,7 @@ pub async fn run_digital_twin_verification(
                         },
                     );
                 }
-                eprintln!("digital twin verification blocked: {err}");
+                tell_user(live, &format!("the offline proofs could not run: {err}"));
                 return Ok(summary);
             }
         };
@@ -1241,13 +1069,13 @@ pub async fn run_digital_twin_verification(
     let mut announced_missing: BTreeSet<String> = BTreeSet::new();
 
     for (f, recipe) in eligible_capped {
-        if budget.can_dispatch_work().is_err() {
+        if model.budget().can_dispatch_work().is_err() {
             break;
         }
         let req_image = recipe.image(twin_cfg);
         if !has_local_image(req_image) {
             let reason = format!(
-                "digital twin blocked: required local image '{req_image}' not found (never falls back to host execution)"
+                "the offline proof could not run: the local image '{req_image}' is missing, and target code never runs outside the sandbox"
             );
             summary.blocked += 1;
             let _ = apply_verification(
@@ -1262,7 +1090,7 @@ pub async fn run_digital_twin_verification(
                 },
             );
             if announced_missing.insert(req_image.to_owned()) {
-                eprintln!("{reason}");
+                tell_user(live, &reason);
             }
             continue;
         }
@@ -1270,7 +1098,7 @@ pub async fn run_digital_twin_verification(
         summary.attempted += 1;
         update_live(live, |s| {
             s.status = format!(
-                "digital twin ({}) verifying finding #{} ({})",
+                "offline proof ({}) for finding #{} ({})",
                 recipe.as_str(),
                 f.id,
                 f.name
@@ -1293,12 +1121,13 @@ pub async fn run_digital_twin_verification(
 
         let worker_name = format!("twin-verify-{}", f.id);
         let mut agent = Agent::builder()
-            .model(model.clone())
+            .model(model.model())
             .printer(false)
             .system_prompt(TWIN_VERIFIER_SYSTEM_PROMPT)
             .tools(tools_impl.tools())
             .build()
             .map_err(|e| format!("cannot build digital twin verifier agent: {e}"))?;
+        let meter = model.attach(&mut agent);
         attach_activity_hooks(&mut agent, store, live, run_id, goal_node_id, &worker_name);
         attach_fail_loop_guard(&mut agent);
 
@@ -1358,15 +1187,15 @@ pub async fn run_digital_twin_verification(
         let snippet_end = (f.line_end.max(f.line_start).max(1) as u32).saturating_add(25);
         let snippet_block = match read_repo_slice(
             repo_root,
+            files,
             &f.file_path,
             Some(snippet_start),
             Some(snippet_end),
             nonce,
         ) {
-            Ok(s) => format!(
-                "\n\nPre-loaded target snippet ({}:{snippet_start}-{snippet_end}):\n{s}",
-                f.file_path
-            ),
+            Ok(s) => {
+                format!("\n\nPre-loaded target snippet (lines {snippet_start}-{snippet_end}):\n{s}")
+            }
             Err(_) => String::new(),
         };
 
@@ -1384,22 +1213,11 @@ pub async fn run_digital_twin_verification(
 
         let prompt = format!(
             "Assigned offline Digital Twin recipe: {assigned_recipe_label} (use `{submit_tool_name}`){build_hint}\n\
-             Finding #{} [{} {}]: {}\n\
-             Location: {}:{}-{}\n\
-             Summary: {}\n\
-             Counterevidence: {}{snippet_block}\n\n\
+             {}{snippet_block}\n\n\
              You have at most {MAX_TWIN_READS_BEFORE_FIRST_SUBMIT} read/search calls before your first submission. \
              Inspect only immediate imports/constructor signatures you still need, then call `{submit_tool_name}` with a minimal \
              differential probe + benign control. If blocked or not provable offline, call `stop`.",
-            f.id,
-            f.severity,
-            f.vuln_class,
-            f.name,
-            f.file_path,
-            f.line_start,
-            f.line_end,
-            f.summary,
-            f.counterevidence,
+            frame_finding(nonce, f),
         );
         let opts = InvokeOptions {
             limits: Some(InvokeLimits {
@@ -1410,10 +1228,9 @@ pub async fn run_digital_twin_verification(
         };
         let res = agent.invoke_with(prompt, opts).await;
         let _ = agent.shutdown().await;
-        if let Ok(r) = res {
-            let u = extract_usage(&r);
+        let u = meter.usage();
+        if res.is_ok() || u.total() > 0 {
             summary.usage.add(u);
-            budget.record(u);
             let _ = log_activity_with_usage(
                 store,
                 run_id,
@@ -1422,7 +1239,7 @@ pub async fn run_digital_twin_verification(
                 "twin_verify_stop",
                 recipe.as_str(),
                 "",
-                false,
+                res.is_err(),
                 &format!(
                     "finding={} proved={}",
                     f.id,
@@ -1433,6 +1250,10 @@ pub async fn run_digital_twin_verification(
         }
         if tools_impl.proved.load(Ordering::SeqCst) {
             summary.executed_proofs += 1;
+        } else if let Err(e) = &res {
+            let err = e.to_string();
+            log_step_error(store, run_id, goal_node_id, "twin verification", &err);
+            summary.failures.push(err);
         }
     }
 
@@ -1451,6 +1272,7 @@ pub async fn verify_existing_run_twin(
     twin_cfg: &TwinVerifyConfig,
     budget: RunBudget,
 ) -> Result<TwinVerifySummary, String> {
+    budget.validate(&[model_id])?;
     let indexed = index_repo(store, repo_root)?;
     let goal_node_id: i64 = store.with_conn(|conn| {
         conn.query_row(
@@ -1471,7 +1293,7 @@ pub async fn verify_existing_run_twin(
     let nonce = hex_sha256(format!("sekiwake-twin-{run_id}-{}", std::process::id()).as_bytes())
         [..16]
         .to_owned();
-    let mut tracker = BudgetTracker::new(model_id, budget);
+    let model = BudgetTracker::new(model_id, budget).meter(model, model_id);
     run_digital_twin_verification(
         store,
         repo_root,
@@ -1485,7 +1307,6 @@ pub async fn verify_existing_run_twin(
         twin_cfg,
         true,
         &findings,
-        &mut tracker,
     )
     .await
 }
@@ -1608,15 +1429,18 @@ fn resolve_candidate_paths(base_dir: &Path, rel_ref: &str) -> Vec<String> {
     out
 }
 
+/// The C twins put only the sanitizer's own log on stderr. What the program printed is on stdout
+/// and is never read as a report.
 fn has_sanitizer_diagnostic(out: &TwinOutput) -> bool {
-    let log = format!("{}\n{}", out.stdout, out.stderr);
+    let log = &out.stderr;
     log.contains("AddressSanitizer:")
         || log.contains("UndefinedBehaviorSanitizer:")
         || log.contains("runtime error:")
 }
 
-/// Replay judgment for C/C++ ASan/UBSan twins (`c_harness` and `c_project`):
-/// returns `(reproduced, verified_fixed, reason)`.
+/// Judges unaltered C/C++ ASan/UBSan runs (`c_harness` and `c_project`): returns
+/// `(reproduced, verified_fixed, reason)`. Like the two judges below, either verdict stands only
+/// after `judge_twin_job` has also checked it against altered code.
 fn judge_c_sanitizer_replay(
     finding_file: &str,
     probe: &TwinOutput,
@@ -1648,15 +1472,8 @@ fn judge_foundry_replay(probe: &TwinOutput, control: &TwinOutput) -> (bool, bool
     if reproduced {
         return (true, false, reason);
     }
-    let ctrl_ok = !control.timed_out
-        && control.exit_code == 0
-        && control.stdout.contains("[PASS]")
-        && control.stdout.contains("test_benign");
-    let compile_failed = probe.stdout.contains("Compiler run failed")
-        || probe.stderr.contains("Compiler run failed");
-    let probe_failed_or_reverted = !probe.timed_out
-        && !compile_failed
-        && (probe.exit_code != 0 || probe.stdout.contains("[FAIL"));
+    let ctrl_ok = forge_result(control, "test_benign") == Some(true);
+    let probe_failed_or_reverted = forge_result(probe, "test_probe") == Some(false);
     if ctrl_ok && probe_failed_or_reverted {
         (
             false,
@@ -1669,7 +1486,7 @@ fn judge_foundry_replay(probe: &TwinOutput, control: &TwinOutput) -> (bool, bool
 }
 
 /// Replay judgment for offline Node.js module twins:
-/// `control` exited 0 clean and `probe` exited 0 clean without expected product -> `verified_fixed = true`.
+/// `control` exited 0 clean and `probe` ended without the expected product -> `verified_fixed = true`.
 fn judge_node_module_replay(
     probe: &TwinOutput,
     control: &TwinOutput,
@@ -1682,209 +1499,1169 @@ fn judge_node_module_replay(
             true,
             false,
             format!(
-                "offline module twin reproduced computed oracle '{expected_token}' (control clean)"
+                "The proof worked: the target computed the product {expected_token} for the probe and not for the control"
             ),
         );
     }
     let ctrl_clean = !control.timed_out && control.exit_code == 0 && !c_hit;
-    let probe_clean = !probe.timed_out && probe.exit_code == 0 && !p_hit;
-    if ctrl_clean && probe_clean {
+    // Refusing the input with an exception is an ordinary fix.
+    if ctrl_clean && !probe.timed_out && !p_hit {
         (
             false,
             true,
-            "verified_fixed: Node control and probe both exited 0 cleanly without expected product"
+            "verified_fixed: the control works and the probe no longer returns the product"
                 .to_owned(),
         )
     } else {
         (
             false,
             false,
-            format!(
-                "inconclusive: probe_hit={p_hit} (exit {}), ctrl_hit={c_hit} (exit {})",
-                probe.exit_code, control.exit_code
-            ),
+            match (c_hit, probe.timed_out) {
+                (true, _) => "the control returned the product too".to_owned(),
+                (_, true) if ctrl_clean => "the probe ran out of time".to_owned(),
+                _ => format!("the control failed (exit code {})", control.exit_code),
+            },
         )
     }
 }
 
 /// Pure-Rust oracle for offline `c_harness` (ASan/UBSan) Digital Twin runs:
-/// probe must trigger a sanitizer diagnostic referencing `finding_file` while
-/// benign control exits 0 cleanly.
+/// probe must die in a sanitizer report whose top repository frame is in `finding_file`
+/// while benign control exits 0 cleanly.
 pub fn judge_c_sanitizer_twin(
     finding_file: &str,
     probe: &TwinOutput,
     control: &TwinOutput,
 ) -> (bool, String) {
-    let probe_log = format!("{}\n{}", probe.stdout, probe.stderr);
-    let ctrl_log = format!("{}\n{}", control.stdout, control.stderr);
-    let has_san = |s: &str| {
-        s.contains("AddressSanitizer:")
-            || s.contains("UndefinedBehaviorSanitizer:")
-            || s.contains("runtime error:")
-    };
     let basename = Path::new(finding_file)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| finding_file.to_owned());
 
-    if control.timed_out || control.exit_code != 0 || has_san(&ctrl_log) {
+    if control.timed_out || control.exit_code != 0 || has_sanitizer_diagnostic(control) {
         return (
             false,
-            format!(
-                "control failed (exit={}, timed_out={}); benign input must exit cleanly",
-                control.exit_code, control.timed_out
-            ),
+            if control.stdout.starts_with(BUILD_FAIL) {
+                "the code did not build in the sandbox".to_owned()
+            } else {
+                format!("the control failed (exit code {})", control.exit_code)
+            },
         );
     }
     if probe.timed_out {
-        return (
-            false,
-            "probe timed out before sanitizer diagnostic".to_owned(),
-        );
+        return (false, "the probe ran out of time".to_owned());
     }
-    let probe_san = has_san(&probe_log);
-    let file_hit = probe_log.contains(finding_file) || probe_log.contains(&basename);
+    let probe_san = has_sanitizer_diagnostic(probe);
+    let file_hit = crash_site(&probe.stderr).is_some_and(|c| c.file == repo_path(finding_file));
     if probe.exit_code != 0 && probe_san && file_hit {
         (
             true,
-            format!("ASan/UBSan reproduced defect in {basename} (control clean)"),
+            format!(
+                "The proof worked: the sanitizer stopped the probe in {basename}, and the control ran cleanly"
+            ),
         )
     } else {
         (
             false,
-            format!(
-                "inconclusive: probe exit={}, sanitizer={probe_san}, file_frame={file_hit}",
-                probe.exit_code
-            ),
+            if probe.stdout.starts_with(BUILD_FAIL) {
+                "the probe did not build in the sandbox".to_owned()
+            } else if probe_san {
+                format!("the sanitizer did not stop the probe in {basename}")
+            } else {
+                format!(
+                    "the sanitizer reported nothing for the probe (exit code {})",
+                    probe.exit_code
+                )
+            },
         )
     }
 }
 
 /// Pure-Rust oracle for offline `foundry` (`forge test --offline`) Digital Twin runs.
+/// `probe_patched` is `test_probe` with the finding's function altered, where it must fail.
+/// Without that run this is only the first half of the check.
 pub fn judge_foundry_twin(
     probe_vuln: &TwinOutput,
     probe_patched: Option<&TwinOutput>,
     control: &TwinOutput,
 ) -> (bool, String) {
-    let ctrl_ok = !control.timed_out
-        && control.exit_code == 0
-        && control.stdout.contains("[PASS]")
-        && control.stdout.contains("test_benign");
-    if !ctrl_ok {
-        return (
-            false,
-            format!(
-                "control test_benign failed (exit={}, timed_out={})",
-                control.exit_code, control.timed_out
-            ),
-        );
+    if forge_result(control, "test_benign") != Some(true) {
+        return (false, "the control `test_benign` did not pass".to_owned());
     }
-    let vuln_ok = !probe_vuln.timed_out
-        && probe_vuln.exit_code == 0
-        && probe_vuln.stdout.contains("[PASS]")
-        && probe_vuln.stdout.contains("test_probe");
-    if !vuln_ok {
-        return (
-            false,
-            format!(
-                "probe test_probe did not pass on vulnerable code (exit={})",
-                probe_vuln.exit_code
-            ),
-        );
+    if forge_result(probe_vuln, "test_probe") != Some(true) {
+        return (false, "`test_probe` did not pass".to_owned());
     }
     if let Some(patched) = probe_patched
-        && (patched.timed_out || patched.exit_code == 0)
+        && forge_result(patched, "test_probe") != Some(false)
     {
         return (
             false,
-            "differential check failed: test_probe still passed after patching finding lines"
-                .to_owned(),
+            "`test_probe` did not fail with the finding's function altered".to_owned(),
         );
     }
     (
         true,
-        "offline Foundry test_probe passed on vulnerable contract (test_benign control passed)"
-            .to_owned(),
+        "The proof worked: `test_probe` passed, and so did the control `test_benign`".to_owned(),
     )
 }
 
-/// Executes an offline (`--network none`) Node.js Module Twin inside an
-/// `AdmittedSandbox` using tar-over-stdin staging (zero bind mounts) and judges
-/// a Rust-minted `Computed` product oracle (`A * B`) against a benign control.
+/// Runs a Node module twin with inputs and a product the caller chose, on the canary image.
+/// `finding` is the repository file and line the product must come from.
+#[allow(clippy::too_many_arguments)]
 pub fn run_offline_node_module_twin(
     admitted: &AdmittedSandbox,
     repo_root: &Path,
     closure_files: &[String],
+    finding: (&str, i64),
     harness_mjs: &str,
     probe_input: &str,
     control_input: &str,
     expected_token: &str,
 ) -> Result<(bool, String, TwinOutput, TwinOutput), String> {
-    run_offline_node_module_twin_with_image(
+    let spec = serde_json::json!({"closure_files": closure_files, "harness_mjs": harness_mjs});
+    let target = TwinTarget {
+        file: finding.0.to_owned(),
+        lines: (finding.1, finding.1),
+        code: ProvenCode::default(),
+    };
+    let job = TwinJob {
         admitted,
-        admitted.canary_image(),
+        image: admitted.canary_image(),
         repo_root,
-        closure_files,
-        harness_mjs,
-        probe_input,
-        control_input,
-        expected_token,
-    )
+        indexed: closure_files,
+        file: finding.0,
+        spec: &spec,
+        recipe: "module_http",
+        marker: mint_marker(),
+        minted: (
+            probe_input.to_owned(),
+            control_input.to_owned(),
+            expected_token.to_owned(),
+        ),
+        variant: None,
+    };
+    let v = judge_twin_job(&job, &target, false)?;
+    Ok((v.reproduced, v.reason, v.probe, v.control))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_offline_node_module_twin_with_image(
+fn repo_path(raw: &str) -> String {
+    let rel = raw.strip_prefix("/work/").unwrap_or(raw);
+    let mut paths = resolve_candidate_paths(Path::new(""), rel);
+    if paths.is_empty() {
+        return String::new();
+    }
+    paths.swap_remove(0)
+}
+
+/// Where a sanitizer report points, leaving out sanitizer, libc, and system header code.
+#[derive(Default)]
+struct CrashSite {
+    file: String,
+    function: String,
+    /// The harness made the buffer that was overrun.
+    harness_buffer: bool,
+}
+
+fn crash_site(report: &str) -> Option<CrashSite> {
+    let source_of = |at: &str| {
+        let path = at.trim_end_matches(|c: char| c == ':' || c.is_ascii_digit());
+        let ours = path.starts_with("/work/") || !path.starts_with(['/', '.', '(']);
+        (ours && path.len() < at.len() && !path.is_empty()).then(|| repo_path(path))
+    };
+    let frame = |line: &str| {
+        let (_, rest) = line.strip_prefix('#')?.split_once(" in ")?;
+        let (function, at) = rest.rsplit_once(' ')?;
+        Some((source_of(at)?, function.to_owned()))
+    };
+    let mut lines = report
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.contains("AddressSanitizer:") && !l.contains("runtime error:"))
+        .skip_while(|l| !l.starts_with('#'));
+    let stack: Vec<&str> = lines.by_ref().take_while(|l| l.starts_with('#')).collect();
+    let (file, function) = stack.iter().find_map(|l| frame(l))?;
+    // Next comes the buffer: the stack frame that holds it, where it was allocated, or a global.
+    let owner = lines.find_map(|l| {
+        let global = l.split_once("defined in '").and_then(|(_, at)| {
+            let at = at.split('\'').next().unwrap_or_default();
+            source_of(at).or_else(|| at.starts_with("/work/").then(|| repo_path(at)))
+        });
+        global.or_else(|| frame(l).map(|(file, _)| file))
+    });
+    Some(CrashSite {
+        file,
+        function,
+        harness_buffer: owner.is_some_and(|f| f == "_sekiwake_harness.c"),
+    })
+}
+
+/// The one of `code`'s functions that the report's top repository frame names, in `file`. A file
+/// name alone can be claimed by a `#line` in the harness, or by a caller of the finding's function.
+fn crashed_in(report: &str, file: &str, code: &ProvenCode) -> Option<String> {
+    let bare = |name: &str| {
+        let name = name.replace("(anonymous namespace)::", "");
+        let end = name.find(['(', '<']).unwrap_or(name.len());
+        name[..end].to_owned()
+    };
+    let site = crash_site(report).filter(|site| site.file == repo_path(file))?;
+    let crashed = bare(&site.function);
+    let mut keys = code.functions.keys();
+    keys.find(|key| {
+        let key = bare(key);
+        crashed == key || crashed.ends_with(&format!("::{key}"))
+    })
+    .cloned()
+}
+
+/// What forge itself reported for `test`; `None` when it did not run (compile error, failed
+/// setup, timeout, no such test).
+fn forge_result(out: &TwinOutput, test: &str) -> Option<bool> {
+    let ran = |status: &str| {
+        let name = format!("] {test}(");
+        let mut lines = out.stdout.lines();
+        lines.any(|l| l.starts_with(status) && l.contains(&name))
+    };
+    match out.exit_code {
+        _ if out.timed_out => None,
+        0 => ran("[PASS").then_some(true),
+        _ => ran("[FAIL").then_some(false),
+    }
+}
+
+/// What a proof depended on, saved with it so a replay can tell a fix from other changes: each
+/// function with its parameters, what callers of the file could reach, and what the control gave.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProvenCode {
+    functions: BTreeMap<String, String>,
+    entry_points: BTreeSet<String>,
+    /// Empty when the control gives the same result with the functions emptied, so that it says
+    /// nothing about them. `None` in proofs saved before this was recorded.
+    #[serde(default)]
+    control_result: Option<String>,
+}
+
+impl ProvenCode {
+    fn names(&self) -> String {
+        let names: Vec<&str> = self.functions.keys().map(String::as_str).collect();
+        names.join("`, `")
+    }
+}
+
+/// Where a finding lives. `code` is empty until a proof has named its functions.
+struct TwinTarget {
+    file: String,
+    lines: (i64, i64),
+    code: ProvenCode,
+}
+
+struct TwinVerdict {
+    reproduced: bool,
+    verified_fixed: bool,
+    reason: String,
+    probe: TwinOutput,
+    control: TwinOutput,
+    code: ProvenCode,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Alter {
+    /// The finding's function does nothing. A real probe must stop working.
+    Empty,
+    /// The finding's function announces that it was called. A fix claim needs this. In Solidity
+    /// the announcement is a revert, placed ahead of any modifier. In JavaScript it also says
+    /// when the result is a promise.
+    Mark,
+    /// Solidity only: the function reverts with the marker after it ran to its end, so a trace
+    /// without the marker means the call was refused.
+    Finish,
+}
+
+struct AlteredCode {
+    src: String,
+    code: ProvenCode,
+    /// Every altered function can only allow or revert, so emptying it cannot stop a probe that
+    /// shows the check is too weak. Making it revert does.
+    check_only: bool,
+}
+
+type AstNode<'r> = Node<'r, StrDoc<SupportLang>>;
+
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `Vault.drain(address)`, `Unsafe.run`, `n::K::go(const char *s)`, `runExpr`, and the
+/// function's parameters. Overloads differ in the name; elsewhere the parameters are separate, so
+/// a changed list is noticed without losing the function.
+fn function_key(src: &str, lang: SupportLang, node: &AstNode<'_>) -> (String, String) {
+    let text = |n: AstNode<'_>| squeeze(&n.text());
+    let start = node.range().start;
+    let header = &src[start..node.field("body").map_or(start, |b| b.range().start)];
+    let mut params = String::new();
+    let own = if let Some(declarator) = node.field("declarator") {
+        let whole = text(declarator);
+        let (name, rest) = whole.split_once('(').unwrap_or((&whole, ""));
+        let name = name.trim_start_matches(['*', '&', ' ']).trim();
+        if lang == SupportLang::Cpp {
+            format!("{name}({rest}")
+        } else {
+            params = rest.to_owned();
+            name.to_owned()
+        }
+    } else if lang == SupportLang::Solidity {
+        let name = node.field("name").map(text).unwrap_or_else(|| {
+            let end = header.find(|c: char| !c.is_ascii_alphabetic());
+            header[..end.unwrap_or(header.len())].to_owned()
+        });
+        let types = node.children().filter(|c| c.kind() == "parameter");
+        let types: Vec<String> = types.filter_map(|p| p.field("type")).map(text).collect();
+        format!("{name}({})", types.join(","))
+    } else {
+        let list = node.field("parameters").or_else(|| node.field("parameter"));
+        params = list.map(text).unwrap_or_default();
+        node.field("name").map(text).unwrap_or_else(|| {
+            // An unnamed function is known by what it is assigned or passed to.
+            let anchor = node.ancestors().find(|a| {
+                matches!(
+                    a.kind().as_ref(),
+                    "variable_declarator"
+                        | "assignment_expression"
+                        | "pair"
+                        | "field_definition"
+                        | "public_field_definition"
+                        | "export_statement"
+                        | "call_expression"
+                )
+            });
+            let before = anchor.map_or("", |a| &src[a.range().start..start]);
+            squeeze(before)
+                .trim_end_matches([' ', '=', ':', ',', '('])
+                .to_owned()
+        })
+    };
+    let mut path = vec![own];
+    path.extend(node.ancestors().filter_map(|a| {
+        let owner = matches!(
+            a.kind().as_ref(),
+            "contract_declaration"
+                | "library_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration"
+                | "class"
+                | "class_specifier"
+                | "struct_specifier"
+                | "namespace_definition"
+        );
+        a.field("name").filter(|_| owner).map(text)
+    }));
+    path.reverse();
+    let joint = if lang == SupportLang::Cpp { "::" } else { "." };
+    (path.join(joint), params)
+}
+
+/// Rewrites the finding's file so that the code it blames is altered. Uses the saved functions
+/// when there are any, otherwise the innermost function around the finding's lines, otherwise
+/// every function those lines touch, otherwise every function in the file.
+fn alter_finding_code(
+    repo_root: &Path,
+    target: &TwinTarget,
+    how: Alter,
+    marker: &str,
+) -> Result<AlteredCode, String> {
+    let file = target.file.as_str();
+    let src = confine_path(repo_root, file)
+        .and_then(|p| fs::read_to_string(p).map_err(|e| e.to_string()))
+        .map_err(|e| format!("cannot read {file}: {e}"))?;
+    let lang = if file.to_ascii_lowercase().ends_with(".h") {
+        SupportLang::Cpp
+    } else {
+        SupportLang::from_path(file).ok_or_else(|| format!("cannot parse {file}"))?
+    };
+    let ast = lang.ast_grep(&src);
+    let all: Vec<AstNode<'_>> = ast
+        .root()
+        .dfs()
+        .filter(|n| {
+            matches!(
+                n.kind().as_ref(),
+                "function_definition"
+                    | "modifier_definition"
+                    | "constructor_definition"
+                    | "fallback_receive_definition"
+                    | "function_declaration"
+                    | "function_expression"
+                    | "generator_function"
+                    | "generator_function_declaration"
+                    | "arrow_function"
+                    | "method_definition"
+            ) && n.field("body").is_some()
+        })
+        .collect();
+    if all.is_empty() {
+        return Err(format!(
+            "this check can only prove a bug inside a function, and {file} has none, so the finding stays source_trace"
+        ));
+    }
+    let within = |a: &AstNode<'_>, b: &AstNode<'_>| {
+        let (a, b) = (a.range(), b.range());
+        a != b && b.start <= a.start && a.end <= b.end
+    };
+    let has_word = |n: &AstNode<'_>, any: &[&str]| {
+        let body = n.field("body").map_or(n.range().end, |b| b.range().start);
+        let header = &src[n.range().start..body];
+        let mut words = header.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        words.any(|w| any.contains(&w))
+    };
+    let (first, last) = (target.lines.0.max(1), target.lines.1.max(target.lines.0));
+    let span = |n: &AstNode<'_>| {
+        (
+            n.start_pos().line() as i64 + 1,
+            n.end_pos().line() as i64 + 1,
+        )
+    };
+    let key = |n: &AstNode<'_>| function_key(&src, lang, n);
+    let saved = &target.code.functions;
+    let mut picked: Vec<AstNode<'_>> = if saved.is_empty() {
+        // A callback that merely starts on the finding's line is an argument, not the culprit.
+        let around = all.iter().rfind(|n| {
+            let (s, e) = span(n);
+            s <= first && e >= last && (s < first || !all.iter().any(|o| within(n, o)))
+        });
+        match around {
+            Some(n) => vec![n.clone()],
+            None => {
+                let touched = |n: &&AstNode<'_>| span(n).0 <= last && span(n).1 >= first;
+                let mut some: Vec<_> = all.iter().filter(touched).cloned().collect();
+                if some.is_empty() {
+                    some = all.clone();
+                }
+                // An altered constructor would stop any probe that only deploys the contract.
+                if some.iter().any(|n| n.kind() != "constructor_definition") {
+                    some.retain(|n| n.kind() != "constructor_definition");
+                }
+                some
+            }
+        }
+    } else {
+        let known = all.iter().filter(|n| saved.contains_key(&key(n).0));
+        known.cloned().collect()
+    };
+    let nested: Vec<bool> = picked
+        .iter()
+        .map(|n| picked.iter().any(|o| within(n, o)))
+        .collect();
+    let mut keep = nested.iter().map(|n| !n);
+    picked.retain(|_| keep.next().unwrap_or(true));
+    let code = ProvenCode {
+        functions: picked.iter().map(&key).collect(),
+        entry_points: all
+            .iter()
+            .filter(|n| match lang {
+                SupportLang::Solidity => {
+                    has_word(n, &["external", "public"]) && !has_word(n, &["view", "pure"])
+                }
+                SupportLang::C | SupportLang::Cpp => !has_word(n, &["static"]),
+                _ => !all.iter().any(|o| within(n, o)),
+            })
+            .map(|n| key(n).0)
+            .collect(),
+        control_result: None,
+    };
+    if picked.is_empty() || code.functions.len() < saved.len() {
+        return Err(format!(
+            "`{}` is no longer all in {file}: it was renamed, moved, or given other parameters. Check the change by hand, then set the finding's status yourself",
+            target.code.names()
+        ));
+    }
+
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut check_only = true;
+    for n in &picked {
+        let Some(body) = n.field("body") else {
+            continue;
+        };
+        let range = body.range();
+        let text = &src[range.clone()];
+        let rest = text.strip_prefix('{');
+        let header = &src[n.range().start..range.start];
+        let is_modifier = n.kind() == "modifier_definition";
+        check_only &= lang == SupportLang::Solidity
+            && (is_modifier
+                || (!has_word(n, &["returns"])
+                    && has_word(n, &["view", "pure", "internal", "private"])));
+        let altered = match (lang, how, rest) {
+            (SupportLang::Solidity, Alter::Empty, _) if is_modifier => "{ _; }".to_owned(),
+            (SupportLang::Solidity, Alter::Mark, Some(rest)) => {
+                // A fix is often a new modifier, which would revert before the body runs.
+                if n.kind() != "constructor_definition" {
+                    let guards = n.children().filter(|c| c.kind() == "modifier_invocation");
+                    edits.extend(guards.map(|c| (c.range(), String::new())));
+                }
+                format!("{{ if (true) {{ revert(\"{marker}\"); }}{rest}")
+            }
+            (SupportLang::Solidity, Alter::Finish, Some(_)) if is_modifier => {
+                let open = text.trim_end().trim_end_matches('}');
+                format!("{open} if (true) {{ revert(\"{marker}\"); }} }}")
+            }
+            (SupportLang::Solidity, Alter::Finish, _) => {
+                // As the outermost modifier it runs last, whatever way the body returned.
+                let name = format!("{marker}_{}", edits.len());
+                let mut depth = 0i32;
+                let params_end = header.char_indices().find_map(|(i, c)| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    (c == ')' && depth == 0).then_some(n.range().start + i + 1)
+                });
+                let at = params_end.ok_or_else(|| format!("cannot alter {file}"))?;
+                let start = n.range().start;
+                edits.push((at..at, format!(" {name}")));
+                edits.push((
+                    start..start,
+                    format!("modifier {name}() {{ _; if (true) {{ revert(\"{marker}\"); }} }}\n"),
+                ));
+                continue;
+            }
+            (SupportLang::C | SupportLang::Cpp, Alter::Mark, Some(rest)) => format!(
+                "{{ {{ static int skw_seen; if (!skw_seen) {{ skw_seen = 1; __builtin_printf(\"\\n{marker}\\n\"); }} }}{rest}"
+            ),
+            // Falling off the end of a C++ function that returns a value is itself an error.
+            (SupportLang::Cpp, Alter::Empty, _)
+                if n.field("type")
+                    .is_some_and(|t| t.text() != "void" || header.contains('*')) =>
+            {
+                "{ __builtin_trap(); }".to_owned()
+            }
+            (SupportLang::Solidity | SupportLang::C | SupportLang::Cpp, Alter::Empty, _) => {
+                "{}".to_owned()
+            }
+            (SupportLang::JavaScript | SupportLang::TypeScript | SupportLang::Tsx, _, _) => {
+                let say = format!("process.stderr.write(\"\\n{marker}\\n\")");
+                let promised = format!("process.stderr.write(\"\\n{marker}async\\n\")");
+                let watch = |value: &str| {
+                    format!(
+                        "((r) => {{ if (r && typeof r.then === \"function\") {promised}; return r; }})({value})"
+                    )
+                };
+                match (how, rest) {
+                    (Alter::Empty, Some(_)) => format!("{{ {say}; }}"),
+                    (Alter::Empty, None) => format!("({say}, undefined)"),
+                    (_, Some(rest))
+                        if n.kind().starts_with("generator") || header.contains('*') =>
+                    {
+                        format!("{{ {say};{rest}")
+                    }
+                    (_, Some(rest)) if has_word(n, &["async"]) => {
+                        format!("{{ {say}; {promised};{rest}")
+                    }
+                    (_, Some(_)) => {
+                        format!(
+                            "{{ {say}; return {}; }}",
+                            watch(&format!("(() => {text})()"))
+                        )
+                    }
+                    (_, None) => format!("({say}, {})", watch(&format!("({text})"))),
+                }
+            }
+            _ => return Err(format!("cannot alter this kind of function in {file}")),
+        };
+        edits.push((range, altered));
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = src.clone();
+    for (range, text) in edits {
+        out.replace_range(range, &text);
+    }
+    Ok(AlteredCode {
+        src: out,
+        code,
+        check_only,
+    })
+}
+
+/// Refuses a harness that could pass without the target. This is a filter for honest mistakes and
+/// obvious tricks, not a wall. Known limits, because a harness shares a process or a test runner
+/// with the target: a C harness that hides these words with token pasting or replaces a libc
+/// function at link time, or includes the target through a macro, a Node harness that works the product out by other means once the
+/// target has answered, and a Solidity test that compares the target's bytecode in some other way
+/// can still pass. So can any harness that calls real code and asserts something harmless, which
+/// is why every proof asks the reader to check the asserted behavior.
+fn harness_problem(recipe: &str, source: &str, file: &str) -> Option<String> {
+    let banned: &[&str] = match recipe {
+        "foundry" => &["forge-config:", ".code.length", ".codehash", "runtimeCode"],
+        "c_harness" => &[
+            "getenv",
+            "environ",
+            "envp",
+            "/proc",
+            "SAN_OPTIONS",
+            "log_path",
+            "__asan",
+            "__ubsan",
+            "__sanitizer",
+        ],
+        _ => &[],
+    };
+    // `environ` is a name in C, and also the start of an ordinary word in a comment.
+    let source = &source.replace("environment", "");
+    if let Some(word) = banned.iter().find(|w| source.contains(**w)) {
+        return Some(format!(
+            "the harness must not use `{word}`; show the bug through what the target does"
+        ));
+    }
+    if recipe == "module_http" {
+        let own_eval = source.match_indices("eval").any(|(i, _)| {
+            let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.');
+            !source[..i].ends_with(word) && source[i + 4..].trim_start().starts_with(['(', ')'])
+        });
+        return own_eval.then(|| {
+            "the harness must not call `eval` itself; the target must compute the result".to_owned()
+        });
+    }
+    if recipe == "c_harness" {
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let target_at = source.lines().position(|l| {
+            l.trim_start().starts_with('#') && l.contains("include") && l.contains(name)
+        });
+        for (i, line) in source.lines().enumerate() {
+            let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+            let relabels = directive.is_some_and(|d| {
+                d.starts_with("line") || d.starts_with(|c: char| c.is_ascii_digit())
+            });
+            if relabels {
+                return Some("the harness must not use `#line`".to_owned());
+            }
+            if target_at.is_some_and(|at| i < at)
+                && line.contains("define")
+                && !directive.is_some_and(|d| squeeze(d).starts_with("define main "))
+            {
+                return Some(format!(
+                    "the harness must not define macros before it includes {file}, because they change the target"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn string_list(spec: &serde_json::Value, key: &str) -> Vec<String> {
+    let list = spec[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// One saved twin, ready to run as is or with the finding's file replaced.
+struct TwinJob<'a> {
+    admitted: &'a AdmittedSandbox,
+    image: &'a str,
+    repo_root: &'a Path,
+    /// Only these files are ever staged.
+    indexed: &'a [String],
+    file: &'a str,
+    spec: &'a serde_json::Value,
+    recipe: &'a str,
+    marker: String,
+    /// Node only: probe input, control input, and the product that must appear.
+    minted: (String, String, String),
+    /// The same probe in another form, tried before anything is called fixed: a much longer
+    /// input for C, a product without `*` for Node.
+    variant: Option<Vec<u8>>,
+}
+
+impl TwinJob<'_> {
+    fn text(&self, key: &str) -> Result<&str, String> {
+        self.spec[key].as_str().ok_or_else(|| {
+            format!(
+                "the saved {} proof is missing {key}, so it cannot be replayed",
+                self.recipe
+            )
+        })
+    }
+
+    fn staged(&self, key: &str) -> Vec<String> {
+        let mut files = string_list(self.spec, key);
+        files.retain(|p| indexed_path(self.repo_root, self.indexed, p).is_ok());
+        files
+    }
+
+    /// Returns `(control, probe)`, or `(variant, probe)` when `variant` is set. Without a variant
+    /// to run, the probe's output stands in for it.
+    fn run(
+        &self,
+        altered: Option<&str>,
+        variant: bool,
+    ) -> Result<(TwinOutput, TwinOutput), String> {
+        let altered_file = altered.map(|src| (self.file, src.as_bytes()));
+        if self.recipe == "c_project" {
+            let enc = self.spec["input_encoding"].as_str().unwrap_or("text");
+            let control = decode_twin_input(self.text("control_input")?, enc)?;
+            let variant = self.variant.as_ref().filter(|_| variant);
+            return run_c_project_twin_once(
+                self.admitted,
+                self.image,
+                self.repo_root,
+                self.indexed,
+                self.text("build_preset")?,
+                self.text("binary_path")?,
+                self.spec["args_before_input"].as_str().unwrap_or(""),
+                variant.unwrap_or(&control),
+                &decode_twin_input(self.text("probe_input")?, enc)?,
+                altered_file,
+                &self.marker,
+            );
+        }
+        let mut overlays: Vec<(&str, &[u8])> = Vec::new();
+        let (files, limits, control, probe) = match self.recipe {
+            "foundry" => {
+                overlays.push((
+                    "test/SekiwakePoC.t.sol",
+                    self.text("test_sol_source")?.as_bytes(),
+                ));
+                if let Some(toml) = self.spec["synth_toml"].as_str() {
+                    overlays.push(("foundry.toml", toml.as_bytes()));
+                }
+                // The test may not start programs or read files, so it cannot inspect the source.
+                let trace = if altered.is_some() { " -vvvv" } else { "" };
+                let sh = |test: &str| {
+                    format!(
+                        "FOUNDRY_FFI=false FOUNDRY_FS_PERMISSIONS='[]' forge test --offline{trace} \
+                         --match-path test/SekiwakePoC.t.sol --match-test {test}"
+                    )
+                };
+                (
+                    self.staged("staged_file_paths"),
+                    (1024, 128, 256, 45),
+                    (None, sh("test_benign")),
+                    (None, sh("test_probe")),
+                )
+            }
+            "c_harness" => {
+                let harness = self.text("harness_c")?;
+                overlays.push(("_sekiwake_harness.c", harness.as_bytes()));
+                let files = self.staged("target_files");
+                let sh = build_c_compile_and_run_sh(&files, harness, &self.marker);
+                let input = |text: &'_ str| Some(("_sekiwake_input.bin", text.as_bytes().to_vec()));
+                (
+                    files,
+                    (1024, 128, 256, 30),
+                    (input(self.text("control_input")?), sh.clone()),
+                    (input(self.text("probe_input")?), sh),
+                )
+            }
+            _ => {
+                overlays.push((
+                    "_sekiwake_harness.mjs",
+                    self.text("harness_mjs")?.as_bytes(),
+                ));
+                let sh = "node /work/_sekiwake_harness.mjs /work/_sekiwake_input.txt".to_owned();
+                let input = |text: &'_ str| Some(("_sekiwake_input.txt", text.as_bytes().to_vec()));
+                (
+                    self.staged("closure_files"),
+                    (512, 64, 64, 15),
+                    (input(self.minted.1.as_str()), sh.clone()),
+                    (input(self.minted.0.as_str()), sh),
+                )
+            }
+        };
+        overlays.extend(altered_file);
+        let run_side = |(input, sh): (Option<(&str, Vec<u8>)>, String)| {
+            let mut all = overlays.clone();
+            all.extend(input.iter().map(|(name, bytes)| (*name, bytes.as_slice())));
+            let (tar, _) = build_tar_archive(self.repo_root, &files, &all)?;
+            let spec = TwinSpec {
+                image: self.image,
+                mem_mb: limits.0,
+                pids_limit: limits.1,
+                work_mb: limits.2,
+                timeout: Duration::from_secs(limits.3),
+                inner_sh: &sh,
+            };
+            run_twin(self.admitted, &spec, &tar)
+        };
+        let first = match (variant, &self.variant, &control.0) {
+            (false, ..) => Some(run_side(control)?),
+            (true, Some(bytes), Some((name, _))) => {
+                Some(run_side((Some((*name, bytes.clone())), control.1))?)
+            }
+            _ => None,
+        };
+        let probe = run_side(probe)?;
+        Ok((first.unwrap_or_else(|| probe.clone()), probe))
+    }
+
+    /// What the control gave, to compare with later. `None` when it did not get to run. Only a
+    /// hash is kept, because the output may hold anything.
+    fn control_result(&self, out: &TwinOutput) -> Option<String> {
+        if self.recipe == "foundry" {
+            return forge_result(out, "test_benign").map(|passed| format!("passed={passed}"));
+        }
+        let result = format!("{} {}", out.exit_code, out.stdout.trim());
+        (!out.timed_out && !out.stdout.starts_with(BUILD_FAIL))
+            .then(|| hex_sha256(result.as_bytes()))
+    }
+
+    /// `Some(true)` when the probe still works on altered code, `Some(false)` when it stopped,
+    /// `None` when the altered code did not build or run.
+    fn survives(&self, out: &TwinOutput, code: &ProvenCode) -> Option<bool> {
+        match self.recipe {
+            "foundry" => forge_result(out, "test_probe"),
+            "module_http" => (!out.timed_out && has_line(out, &self.marker))
+                .then(|| out.stdout.contains(&self.minted.2)),
+            _ => (!out.timed_out && !out.stdout.starts_with(BUILD_FAIL))
+                .then(|| crashed_in(&out.stderr, self.file, code).is_some()),
+        }
+    }
+}
+
+/// Runs a saved or submitted twin and decides, for every recipe and for both submit and replay:
+/// - reproduced: the probe shows the bug, and stops doing so once Rust empties the finding's
+///   function. A repository build has no authored harness, and its report comes from the
+///   sanitizer's own log, so there the crash location is enough.
+/// - fixed (replay only): the control gives the result it gave when the proof was saved, that
+///   result depends on the finding's function, and the function or the code in front of it now
+///   stops the probe. Anything else is inconclusive.
+fn run_and_judge_twin(
     admitted: &AdmittedSandbox,
     image: &str,
     repo_root: &Path,
-    closure_files: &[String],
-    harness_mjs: &str,
-    probe_input: &str,
-    control_input: &str,
-    expected_token: &str,
-) -> Result<(bool, String, TwinOutput, TwinOutput), String> {
-    if probe_input.contains(expected_token) {
-        return Err("expected_token must not appear literally in probe_input".to_owned());
-    }
-    let (probe_tar, _) = build_tar_archive(
-        repo_root,
-        closure_files,
-        &[
-            ("_sekiwake_harness.mjs", harness_mjs.as_bytes()),
-            ("_sekiwake_input.txt", probe_input.as_bytes()),
-        ],
-    )?;
-    let (ctrl_tar, _) = build_tar_archive(
-        repo_root,
-        closure_files,
-        &[
-            ("_sekiwake_harness.mjs", harness_mjs.as_bytes()),
-            ("_sekiwake_input.txt", control_input.as_bytes()),
-        ],
-    )?;
-    let spec = TwinSpec {
-        image,
-        mem_mb: 512,
-        pids_limit: 64,
-        work_mb: 64,
-        timeout: Duration::from_secs(15),
-        inner_sh: "node /work/_sekiwake_harness.mjs /work/_sekiwake_input.txt",
+    indexed: &[String],
+    target: &TwinTarget,
+    spec: &serde_json::Value,
+    replay: bool,
+) -> Result<TwinVerdict, String> {
+    let (a, b) = mint_prime_pair();
+    let fill = |key: &str| {
+        let expr = spec[key].as_str().unwrap_or_default();
+        expr.replace("{{A}}", &a.to_string())
+            .replace("{{B}}", &b.to_string())
     };
-    let ctrl_out = run_twin(admitted, &spec, &ctrl_tar)?;
-    let probe_out = run_twin(admitted, &spec, &probe_tar)?;
+    let recipe = spec["recipe"].as_str().unwrap_or_default();
+    let variant = match recipe {
+        "module_http" => {
+            let expr = spec["probe_expr"].as_str().unwrap_or_default();
+            let expr = expr.replace(" * ", "*");
+            expr.contains("{{A}}*{{B}}").then(|| {
+                let product = format!("Math.imul({a},{b})");
+                expr.replace("{{A}}*{{B}}", &product).into_bytes()
+            })
+        }
+        "c_harness" | "c_project" => {
+            let enc = spec["input_encoding"].as_str().unwrap_or("text");
+            let bytes = decode_twin_input(spec["probe_input"].as_str().unwrap_or_default(), enc)?;
+            (!bytes.is_empty()).then(|| bytes.repeat(4096_usize.div_ceil(bytes.len())))
+        }
+        _ => None,
+    };
+    let job = TwinJob {
+        admitted,
+        image,
+        repo_root,
+        indexed,
+        file: target.file.trim().trim_start_matches("./"),
+        spec,
+        recipe,
+        marker: mint_marker(),
+        minted: (
+            fill("probe_expr"),
+            fill("control_expr"),
+            (a * b).to_string(),
+        ),
+        variant,
+    };
+    judge_twin_job(&job, target, replay)
+}
 
-    let p_hit = !probe_out.timed_out && probe_out.stdout.contains(expected_token);
-    let c_hit = !ctrl_out.timed_out && ctrl_out.stdout.contains(expected_token);
-    let ok = p_hit && !c_hit;
-    let reason = if ok {
-        format!("offline module twin reproduced computed oracle '{expected_token}' (control clean)")
+fn judge_twin_job(
+    job: &TwinJob<'_>,
+    target: &TwinTarget,
+    replay: bool,
+) -> Result<TwinVerdict, String> {
+    if job.recipe == "module_http" {
+        let token = &job.minted.2;
+        if job.minted.0.contains(token) || job.text("harness_mjs")?.contains(token) {
+            return Err("the product must not appear in the probe input or the harness".to_owned());
+        }
+    }
+    let mut v = TwinVerdict {
+        reproduced: false,
+        verified_fixed: false,
+        reason: String::new(),
+        probe: TwinOutput {
+            exit_code: -1,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        control: TwinOutput {
+            exit_code: -1,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        code: ProvenCode::default(),
+    };
+    let source = match job.recipe {
+        "foundry" => job.text("test_sol_source")?,
+        "c_harness" => job.text("harness_c")?,
+        "module_http" => job.text("harness_mjs")?,
+        _ => "",
+    };
+    if let Some(problem) = harness_problem(job.recipe, source, job.file) {
+        v.reason = format!("not run: {problem}");
+        return Ok(v);
+    }
+    (v.control, v.probe) = job.run(None, false)?;
+    let (shown, looks_fixed, reason) = match job.recipe {
+        "foundry" => judge_foundry_replay(&v.probe, &v.control),
+        "module_http" => judge_node_module_replay(&v.probe, &v.control, &job.minted.2),
+        _ => judge_c_sanitizer_replay(job.file, &v.probe, &v.control),
+    };
+    if shown {
+        v.reason = match depends_on_target(job, target, &v.probe, &v.control)? {
+            Ok(code) => {
+                v.reproduced = true;
+                let names = code.names();
+                let site = crash_site(&v.probe.stderr).unwrap_or_default();
+                v.code = code;
+                let mut advice = match job.recipe {
+                    "c_project" => format!(
+                        "Ran in the sandbox. The sanitizer stopped inside `{names}`. Check that real use can reach it with this input."
+                    ),
+                    _ => format!(
+                        "Ran in the sandbox. The result depends on `{names}`. Check that the asserted behavior is a bug."
+                    ),
+                };
+                if job.recipe == "c_harness" && site.harness_buffer {
+                    advice.push_str(
+                        " The overrun buffer belongs to the harness: check that a real caller can pass one that small.",
+                    );
+                }
+                format!("{reason}. {advice}")
+            }
+            Err(why) => format!("inconclusive: {why}."),
+        };
+    } else if replay {
+        let names = target.code.names();
+        let saved = target.code.control_result.as_deref();
+        let control_works = looks_fixed && job.control_result(&v.control).as_deref() == saved;
+        v.reason = if looks_fixed {
+            match fix_check(job, target, control_works)? {
+                Ok(checked) => {
+                    v.verified_fixed = true;
+                    format!(
+                        "verified_fixed: the saved proof no longer works. Checked: the control gives the same result as before, and {checked}. The bug may still exist in another form, so review the change before you mark the finding fixed."
+                    )
+                }
+                Err(why) => {
+                    format!("inconclusive: the saved proof no longer works, but {why}.")
+                }
+            }
+        } else if saved.is_some_and(|r| !r.is_empty()) {
+            format!(
+                "inconclusive: {reason}. It worked when the proof was saved, so `{names}` may be broken, or it now refuses the control too. Check the change by hand, then set the finding's status yourself."
+            )
+        } else {
+            format!("inconclusive: {reason}.")
+        };
+        let now = alter_finding_code(job.repo_root, target, Alter::Mark, &job.marker);
+        let now = now.map(|a| a.code.entry_points).unwrap_or_default();
+        let added: Vec<_> = now.difference(&target.code.entry_points).cloned().collect();
+        if !added.is_empty() && !target.code.functions.is_empty() {
+            let added = added.join("`, `");
+            v.reason.push_str(&format!(
+                " It also adds `{added}`: check that the bug did not move there."
+            ));
+        }
+    } else if looks_fixed {
+        v.reason = "inconclusive: the probe does not show the bug".to_owned();
     } else {
-        format!(
-            "inconclusive: probe_hit={p_hit} (exit {}), ctrl_hit={c_hit} (exit {})",
-            probe_out.exit_code, ctrl_out.exit_code
+        v.reason = format!("inconclusive: {reason}");
+    }
+    Ok(v)
+}
+
+/// Second half of a proof: the probe must stop working once the finding's function is emptied.
+/// The inner error says why there is no proof.
+fn depends_on_target(
+    job: &TwinJob<'_>,
+    target: &TwinTarget,
+    probe: &TwinOutput,
+    control: &TwinOutput,
+) -> Result<Result<ProvenCode, String>, String> {
+    let by_lines = |code: ProvenCode| TwinTarget {
+        file: target.file.clone(),
+        lines: target.lines,
+        code,
+    };
+    let alter = |t: &TwinTarget, how| alter_finding_code(job.repo_root, t, how, &job.marker);
+    // Saved functions may be gone while the bug is not, so fall back to the lines.
+    let altered = match alter(target, Alter::Empty)
+        .or_else(|_| alter(&by_lines(ProvenCode::default()), Alter::Empty))
+    {
+        Ok(altered) => altered,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut code = altered.code;
+    let names = code.names();
+    let is_c = matches!(job.recipe, "c_harness" | "c_project");
+    if is_c {
+        let Some(crashed) = crashed_in(&probe.stderr, job.file, &code) else {
+            let site = crash_site(&probe.stderr).unwrap_or_default();
+            return Ok(Err(format!(
+                "the sanitizer stopped in `{}`, not in the finding's function `{names}`",
+                site.function
+            )));
+        };
+        code.functions.retain(|key, _| *key == crashed);
+    }
+    // The control has to notice when the function stops doing its job.
+    let telling = |emptied: &TwinOutput| {
+        let (with, without) = (job.control_result(control), job.control_result(emptied));
+        Some(
+            with.filter(|r| without.is_some_and(|w| w != *r))
+                .unwrap_or_default(),
         )
     };
-    Ok((ok, reason, probe_out, ctrl_out))
+    // A repository build has no authored harness, and emptying a function can break a build that
+    // runs its own output, so there the crash site is the whole check.
+    if job.recipe == "c_project" {
+        let emptied = job.run(Some(&altered.src), false);
+        code.control_result = emptied.map_or(Some(String::new()), |(c, _)| telling(&c));
+        return Ok(Ok(code));
+    }
+    let (mut without, out) = job.run(Some(&altered.src), job.recipe == "foundry")?;
+    let mut survives = job.survives(&out, &code);
+    // Solidity is also tried with the function reverting: a control must then fail, and it
+    // decides when emptied code does not compile, or when a check's absence helps the probe.
+    if job.recipe == "foundry" && (survives != Some(true) || altered.check_only) {
+        let reverting = alter(&by_lines(code.clone()), Alter::Mark)?;
+        let (benign, out) = job.run(Some(&reverting.src), false)?;
+        without = benign;
+        if survives != Some(false) {
+            survives = job.survives(&out, &code);
+        }
+    }
+    code.control_result = telling(&without);
+    Ok(match survives {
+        Some(false) => Ok(code),
+        Some(true) => Err(format!(
+            "the probe does not depend on `{names}` in {}: it still works when that function does nothing. Import that file and assert what the function did. If the bug is something `{names}` fails to do, this check cannot prove it, and the finding stays source_trace",
+            job.file
+        )),
+        None => Err(format!(
+            "could not check that the probe depends on `{names}` in {}: the altered code did not build, run, or get called",
+            job.file
+        )),
+    })
+}
+
+/// Whether a proof that stopped working stopped because of a fix. Returns what was checked. The
+/// inner error says what makes it uncertain, and what a person can do. Known limits: a control
+/// shows only that its own input still works, and a call that succeeds with another result (a
+/// corrected amount, or a blocked second call that the probe catches) looks the same as the bug
+/// with a smaller effect, so that is left to a person.
+fn fix_check(
+    job: &TwinJob<'_>,
+    target: &TwinTarget,
+    control_works: bool,
+) -> Result<Result<String, String>, String> {
+    let names = target.code.names();
+    const BY_HAND: &str = "Check the change by hand, then set the finding's status yourself";
+    const OLDER: &str = "this older proof did not save what its control gave. Replay it once on the version that still has the bug, then replay it on the fix";
+    if target.code.functions.is_empty() {
+        return Ok(Err(OLDER.to_owned()));
+    }
+    let marked = match alter_finding_code(job.repo_root, target, Alter::Mark, &job.marker) {
+        Ok(marked) => marked,
+        Err(why) => return Ok(Err(why)),
+    };
+    let silent = format!(
+        "its control does not show whether `{names}` still does its job, so a broken function would look the same. {BY_HAND}"
+    );
+    let works = control_works && target.code.control_result.as_deref() != Some("");
+    if marked.code.functions != target.code.functions && !works {
+        return Ok(Err(format!(
+            "the parameters of `{names}` changed, so the old probe may not call it correctly. {BY_HAND}"
+        )));
+    }
+    let called = |out: &TwinOutput| match job.recipe {
+        // Forge must have run the test: a compile error also quotes the source.
+        "foundry" => job.survives(out, &target.code).is_some() && out.stdout.contains(&job.marker),
+        _ => has_line(out, &job.marker),
+    };
+    let (variant, out) = job.run(Some(&marked.src), true)?;
+    let mut checked = format!("the probe still calls `{names}`");
+    if !called(&out) {
+        // The same harness still takes the control there, so the target turned the probe away. A
+        // Solidity control is a separate test and does not show that.
+        let refused =
+            job.recipe != "foundry" && works && called(&job.run(Some(&marked.src), false)?.0);
+        if !refused {
+            return Ok(Err(if target.code.control_result.as_deref() == Some("") {
+                silent
+            } else {
+                format!("the probe stopped before calling `{names}`. {BY_HAND}")
+            }));
+        }
+        checked = format!("the target refuses the saved input before it reaches `{names}`");
+    }
+    match job.recipe {
+        "foundry" => {
+            let finish = alter_finding_code(job.repo_root, target, Alter::Finish, &job.marker)?;
+            let (_, out) = job.run(Some(&finish.src), true)?;
+            // Output is cut at a limit, and a missing marker must not be read as an answer.
+            if job.survives(&out, &target.code).is_none() || out.stdout.len() > 100_000 {
+                return Ok(Err(format!(
+                    "could not check whether `{names}` refuses the call. {BY_HAND}"
+                )));
+            }
+            if out.stdout.contains(&job.marker) {
+                return Ok(Err(format!(
+                    "`{names}` still runs to its end for at least one of the probe's calls, and only the outcome changed. That can be a real fix, such as a corrected amount or a blocked second call, or the same bug with a smaller effect. {BY_HAND}"
+                )));
+            }
+            checked = format!("`{names}` now refuses the probe's call");
+        }
+        "module_http" => {
+            let harness = job.text("harness_mjs")?;
+            let waits = harness.contains("await") || harness.contains(".then");
+            if job.variant.is_some() && variant.stdout.contains(&job.minted.2) {
+                return Ok(Err("the same product written without `*` still comes back, so the bug is still there".to_owned()));
+            }
+            if !waits && has_line(&out, &format!("{}async", job.marker)) {
+                return Ok(Err(format!(
+                    "`{names}` now returns a promise that the saved harness does not wait for. {BY_HAND}"
+                )));
+            }
+            checked
+                .push_str(", and neither the saved input nor a variant of it returns the product");
+        }
+        _ => {
+            if crashed_in(&variant.stderr, job.file, &target.code).is_some() {
+                return Ok(Err(
+                    "a longer input still makes the sanitizer stop, so the bug may still be there"
+                        .to_owned(),
+                ));
+            }
+            checked.push_str(
+                ", and the saved input and a longer one both run without a sanitizer report",
+            );
+        }
+    }
+    Ok(match target.code.control_result.as_deref() {
+        None => Err(OLDER.to_owned()),
+        Some("") => Err(silent),
+        Some(_) if !control_works => Err(format!(
+            "the control gives another result than when the proof was saved, so `{names}` may be broken. {BY_HAND}"
+        )),
+        Some(_) => Ok(checked),
+    })
+}
+
+fn has_line(out: &TwinOutput, line: &str) -> bool {
+    out.stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .any(|l| l == line)
 }
 
 /// Persists `twin_log` SHA-256 evidence blobs and commits a monotonic
@@ -1945,7 +2722,7 @@ fn bind_twin_log(
         "recipe={recipe}\nexit_code={}\ntimed_out={}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
         out.exit_code, out.timed_out, out.stdout, out.stderr
     );
-    let (sha, len) = store.put_blob(body.as_bytes())?;
+    let (sha, len) = store.put_blob(redact_secrets(&body).as_bytes())?;
     let snap_id = hex_sha256(format!("twin:{recipe}:{role}:{sha}").as_bytes())[..24].to_owned();
     store.with_conn(|conn| {
         let tx = conn
@@ -1982,8 +2759,8 @@ fn bind_twin_log(
     })
 }
 
-/// Deterministically replays the latest saved offline `digital_twin` proof for
-/// `finding_id` inside a hardened zero-network container at $0 LLM cost.
+/// Replays every saved offline `digital_twin` proof of a finding inside a hardened
+/// zero-network container at $0 LLM cost and returns the worst outcome.
 pub async fn replay_saved_twin_proof(
     store: &Store,
     finding_id: i64,
@@ -1991,50 +2768,49 @@ pub async fn replay_saved_twin_proof(
     twin_cfg: &TwinVerifyConfig,
     admitted: Option<&AdmittedSandbox>,
 ) -> Result<TwinReplayOutcome, String> {
-    let (file_path, raw_spec): (String, String) = store.with_conn(|conn| {
-        let fp: String = conn
-            .query_row(
-                "SELECT COALESCE(e.file_path, '')
+    let mut results = Vec::new();
+    for spec in load_saved_twin_proofs(store, finding_id)? {
+        results.push(replay_twin(store, finding_id, repo_root, twin_cfg, admitted, spec).await);
+    }
+    worst_replay(results, |r| (r.reproduced, r.verified_fixed))
+        .ok_or_else(|| format!("no saved offline proof for finding #{finding_id}"))?
+}
+
+async fn replay_twin(
+    store: &Store,
+    finding_id: i64,
+    repo_root: &Path,
+    twin_cfg: &TwinVerifyConfig,
+    admitted: Option<&AdmittedSandbox>,
+    spec_val: serde_json::Value,
+) -> Result<TwinReplayOutcome, String> {
+    let (file, lines) = store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0)
                  FROM findings f
                  LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
                  LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
                  WHERE f.id = ?1",
-                params![finding_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| format!("finding #{finding_id} not found"))?;
-        let spec: String = conn
-            .query_row(
-                "SELECT twin_spec FROM finding_verifications
-                 WHERE finding_id = ?1 AND mode = 'digital_twin' AND verdict = 'reproduced'
-                   AND twin_spec LIKE '%\"recipe\"%'
-                 ORDER BY id DESC LIMIT 1",
-                params![finding_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| {
-                format!("no saved reproducible digital_twin spec for finding #{finding_id}")
-            })?;
-        Ok((fp, spec))
+            params![finding_id],
+            |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))),
+        )
+        .map_err(|_| format!("finding #{finding_id} not found"))
     })?;
-
-    let spec_val: serde_json::Value =
-        serde_json::from_str(&raw_spec).map_err(|e| format!("invalid twin_spec JSON: {e}"))?;
     let recipe = spec_val
         .get("recipe")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "saved twin_spec missing 'recipe'".to_owned())?
+        .ok_or_else(|| "the saved proof does not say how to run it".to_owned())?
         .to_owned();
 
     let image = match recipe.as_str() {
         "foundry" => twin_cfg.foundry_image.clone(),
         "c_harness" | "c_project" => twin_cfg.c_image.clone(),
         "module_http" => twin_cfg.node_image.clone(),
-        other => return Err(format!("unsupported digital_twin recipe '{other}'")),
+        other => return Err(format!("the saved proof is of an unknown kind '{other}'")),
     };
     if !has_local_image(&image) {
         return Err(format!(
-            "required local image '{image}' is not available for offline twin replay"
+            "the local image '{image}' is missing, so this offline proof cannot be replayed"
         ));
     }
 
@@ -2048,211 +2824,41 @@ pub async fn replay_saved_twin_proof(
         }
     };
 
-    let repo_owned = repo_root.to_path_buf();
-    let recipe_bg = recipe.clone();
-    let file_path_bg = file_path.clone();
-    let spec_bg = spec_val.clone();
-    let image_bg = image.clone();
+    let indexed = index_repo(store, repo_root)?.files;
+    let target = TwinTarget {
+        file,
+        lines,
+        code: serde_json::from_value(spec_val["code"].clone()).unwrap_or_default(),
+    };
+    let (repo_owned, spec_bg, image_bg) =
+        (repo_root.to_path_buf(), spec_val.clone(), image.clone());
+    let TwinVerdict {
+        reproduced,
+        verified_fixed,
+        mut reason,
+        probe: probe_out,
+        control: ctrl_out,
+        code,
+    } = tokio::task::spawn_blocking(move || {
+        run_and_judge_twin(
+            &admitted_tok,
+            &image_bg,
+            &repo_owned,
+            &indexed,
+            &target,
+            &spec_bg,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| format!("twin replay task failed: {e}"))??;
 
-    let (reproduced, verified_fixed, reason, probe_out, ctrl_out) =
-        tokio::task::spawn_blocking(
-            move || -> Result<(bool, bool, String, TwinOutput, TwinOutput), String> {
-            match recipe_bg.as_str() {
-                "foundry" => {
-                    let test_sol_source = spec_bg
-                        .get("test_sol_source")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            "saved foundry twin_spec predates test_sol_source persistence; re-run --twin-run to enable $0 replay"
-                                .to_owned()
-                        })?;
-                    let staged_files: Vec<String> = spec_bg
-                        .get("staged_file_paths")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(str::to_owned))
-                                .filter(|p| confine_path(&repo_owned, p).is_ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let synth_toml = spec_bg
-                        .get("synth_toml")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned);
-                    let mut overlays: Vec<(&str, &[u8])> =
-                        vec![("test/SekiwakePoC.t.sol", test_sol_source.as_bytes())];
-                    if let Some(toml) = synth_toml.as_deref() {
-                        overlays.push(("foundry.toml", toml.as_bytes()));
-                    }
-                    let (tar_bytes, _) = build_tar_archive(&repo_owned, &staged_files, &overlays)?;
-                    let ctrl_spec = TwinSpec {
-                        image: &image_bg,
-                        mem_mb: 1024,
-                        pids_limit: 128,
-                        work_mb: 256,
-                        timeout: Duration::from_secs(45),
-                        inner_sh: "forge test --offline --match-path test/SekiwakePoC.t.sol --match-test test_benign",
-                    };
-                    let probe_spec = TwinSpec {
-                        image: &image_bg,
-                        mem_mb: 1024,
-                        pids_limit: 128,
-                        work_mb: 256,
-                        timeout: Duration::from_secs(45),
-                        inner_sh: "forge test --offline --match-path test/SekiwakePoC.t.sol --match-test test_probe",
-                    };
-                    let ctrl_out = run_twin(&admitted_tok, &ctrl_spec, &tar_bytes)?;
-                    let probe_out = run_twin(&admitted_tok, &probe_spec, &tar_bytes)?;
-                    let (reproduced, verified_fixed, reason) =
-                        judge_foundry_replay(&probe_out, &ctrl_out);
-                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
-                }
-                "c_harness" => {
-                    let harness_c = spec_bg
-                        .get("harness_c")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved c_harness twin_spec missing harness_c".to_owned())?;
-                    let probe_input = spec_bg
-                        .get("probe_input")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved c_harness twin_spec missing probe_input".to_owned())?;
-                    let control_input = spec_bg
-                        .get("control_input")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved c_harness twin_spec missing control_input".to_owned())?;
-                    let target_files: Vec<String> = spec_bg
-                        .get("target_files")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(str::to_owned))
-                                .filter(|p| confine_path(&repo_owned, p).is_ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let inner_sh = build_c_compile_and_run_sh(&target_files, harness_c);
-                    let (ctrl_tar, _) = build_tar_archive(
-                        &repo_owned,
-                        &target_files,
-                        &[
-                            ("_sekiwake_harness.c", harness_c.as_bytes()),
-                            ("_sekiwake_input.bin", control_input.as_bytes()),
-                        ],
-                    )?;
-                    let (probe_tar, _) = build_tar_archive(
-                        &repo_owned,
-                        &target_files,
-                        &[
-                            ("_sekiwake_harness.c", harness_c.as_bytes()),
-                            ("_sekiwake_input.bin", probe_input.as_bytes()),
-                        ],
-                    )?;
-                    let spec = TwinSpec {
-                        image: &image_bg,
-                        mem_mb: 1024,
-                        pids_limit: 128,
-                        work_mb: 256,
-                        timeout: Duration::from_secs(30),
-                        inner_sh: &inner_sh,
-                    };
-                    let ctrl_out = run_twin(&admitted_tok, &spec, &ctrl_tar)?;
-                    let probe_out = run_twin(&admitted_tok, &spec, &probe_tar)?;
-                    let (reproduced, verified_fixed, reason) =
-                        judge_c_sanitizer_replay(&file_path_bg, &probe_out, &ctrl_out);
-                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
-                }
-                "c_project" => {
-                    let build_preset = spec_bg
-                        .get("build_preset")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved c_project twin_spec missing build_preset".to_owned())?;
-                    let binary_path = spec_bg
-                        .get("binary_path")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved c_project twin_spec missing binary_path".to_owned())?;
-                    let safe_args = spec_bg
-                        .get("args_before_input")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let probe_input = spec_bg
-                        .get("probe_input")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved c_project twin_spec missing probe_input".to_owned())?;
-                    let control_input = spec_bg
-                        .get("control_input")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            "saved c_project twin_spec missing control_input".to_owned()
-                        })?;
-                    let enc = spec_bg
-                        .get("input_encoding")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("text");
-                    let probe_bytes = decode_twin_input(probe_input, enc)?;
-                    let ctrl_bytes = decode_twin_input(control_input, enc)?;
-                    let (ctrl_out, probe_out) = run_c_project_twin_once(
-                        &admitted_tok,
-                        &image_bg,
-                        &repo_owned,
-                        build_preset,
-                        binary_path,
-                        safe_args,
-                        &ctrl_bytes,
-                        &probe_bytes,
-                    )?;
-                    let (reproduced, verified_fixed, reason) =
-                        judge_c_sanitizer_replay(&file_path_bg, &probe_out, &ctrl_out);
-                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
-                }
-                "module_http" => {
-                    let harness_mjs = spec_bg
-                        .get("harness_mjs")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved module_http twin_spec missing harness_mjs".to_owned())?;
-                    let probe_expr = spec_bg
-                        .get("probe_expr")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved module_http twin_spec missing probe_expr".to_owned())?;
-                    let control_expr = spec_bg
-                        .get("control_expr")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "saved module_http twin_spec missing control_expr".to_owned())?;
-                    let closure_files: Vec<String> = spec_bg
-                        .get("closure_files")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(str::to_owned))
-                                .filter(|p| confine_path(&repo_owned, p).is_ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let (p_a, p_b) = mint_prime_pair();
-                    let a_s = p_a.to_string();
-                    let b_s = p_b.to_string();
-                    let expected_token = (p_a * p_b).to_string();
-                    let probe_input = probe_expr.replace("{{A}}", &a_s).replace("{{B}}", &b_s);
-                    let control_input = control_expr.replace("{{A}}", &a_s).replace("{{B}}", &b_s);
-                    let (_, _, probe_out, ctrl_out) = run_offline_node_module_twin_with_image(
-                        &admitted_tok,
-                        &image_bg,
-                        &repo_owned,
-                        &closure_files,
-                        harness_mjs,
-                        &probe_input,
-                        &control_input,
-                        &expected_token,
-                    )?;
-                    let (reproduced, verified_fixed, reason) =
-                        judge_node_module_replay(&probe_out, &ctrl_out, &expected_token);
-                    Ok((reproduced, verified_fixed, reason, probe_out, ctrl_out))
-                }
-                other => Err(format!("unsupported digital_twin recipe '{other}'")),
-            }
-        })
-        .await
-        .map_err(|e| format!("twin replay task failed: {e}"))??;
+    let image_id = local_image_id(&image);
+    if let Some(saved) = spec_val["image_id"].as_str()
+        && image_id.as_deref() != Some(saved)
+    {
+        reason.push_str(" The sandbox image changed since this proof was saved.");
+    }
 
     // Preserve the full saved twin_spec payload on replay and annotate replay verdict metadata.
     let replay_verdict = if reproduced {
@@ -2274,6 +2880,10 @@ pub async fn replay_saved_twin_proof(
             serde_json::json!(replay_verdict),
         );
         obj.insert("reason".to_owned(), serde_json::json!(reason));
+        if reproduced {
+            obj.insert("code".to_owned(), serde_json::json!(code));
+            obj.insert("image_id".to_owned(), serde_json::json!(image_id));
+        }
     }
     let replay_spec_str = replay_spec.to_string();
     let notes = if verified_fixed {
@@ -2295,10 +2905,6 @@ pub async fn replay_saved_twin_proof(
         reproduced,
         &notes,
     )?;
-    if verified_fixed {
-        update_finding_status(store, finding_id, "fixed")?;
-    }
-
     Ok(TwinReplayOutcome {
         finding_id,
         recipe,
@@ -2308,44 +2914,29 @@ pub async fn replay_saved_twin_proof(
     })
 }
 
-/// Replays all saved offline `digital_twin` proofs in `run_id` using a single
-/// canary admission check and zero LLM API calls ($0).
-pub async fn replay_run_twins(
+/// Replays every saved offline `digital_twin` proof in `run_id` using a single canary admission
+/// check and zero LLM API calls ($0). Returns the results of each finding that has any.
+async fn replay_twins(
     store: &Store,
     run_id: i64,
     repo_root: &Path,
     twin_cfg: &TwinVerifyConfig,
-) -> Result<Vec<TwinReplayOutcome>, String> {
-    let findings = list_findings(store, run_id)?;
-    let mut candidate_ids: Vec<(i64, String)> = Vec::new();
-    for f in &findings {
-        let maybe_recipe: Option<String> = store
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT twin_spec FROM finding_verifications
-                         WHERE finding_id = ?1 AND mode = 'digital_twin' AND verdict = 'reproduced'
-                           AND twin_spec LIKE '%\"recipe\"%'
-                         ORDER BY id DESC LIMIT 1",
-                        params![f.id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| v.get("recipe").and_then(|r| r.as_str()).map(str::to_owned)))
-            })
-            .unwrap_or(None);
-        if let Some(recipe) = maybe_recipe {
-            candidate_ids.push((f.id, recipe));
+) -> Result<Vec<(i64, Vec<Result<TwinReplayOutcome, String>>)>, String> {
+    let mut saved = Vec::new();
+    for f in list_findings(store, run_id)? {
+        let proofs = load_saved_twin_proofs(store, f.id);
+        if !proofs.as_ref().is_ok_and(Vec::is_empty) {
+            saved.push((f.id, proofs));
         }
     }
-    if candidate_ids.is_empty() {
+    if saved.is_empty() {
         return Ok(Vec::new());
     }
 
-    let preferred_img = candidate_ids
+    let preferred_img = saved
         .iter()
-        .map(|(_, r)| match r.as_str() {
+        .flat_map(|(_, proofs)| proofs.iter().flatten())
+        .map(|spec| match spec["recipe"].as_str().unwrap_or_default() {
             "foundry" => twin_cfg.foundry_image.as_str(),
             "c_harness" | "c_project" => twin_cfg.c_image.as_str(),
             _ => twin_cfg.node_image.as_str(),
@@ -2357,20 +2948,62 @@ pub async fn replay_run_twins(
         .await
         .map_err(|e| format!("sandbox admission task failed: {e}"))??;
 
-    let mut outcomes = Vec::with_capacity(candidate_ids.len());
-    for (fid, _) in candidate_ids {
-        match replay_saved_twin_proof(store, fid, repo_root, twin_cfg, Some(&admitted)).await {
-            Ok(out) => outcomes.push(out),
-            Err(err) => outcomes.push(TwinReplayOutcome {
-                finding_id: fid,
-                recipe: "unknown".to_owned(),
-                reproduced: false,
-                verified_fixed: false,
-                reason: err,
-            }),
+    let mut all = Vec::with_capacity(saved.len());
+    for (id, proofs) in saved {
+        let mut results = Vec::new();
+        match proofs {
+            Ok(specs) => {
+                for spec in specs {
+                    let one = replay_twin(store, id, repo_root, twin_cfg, Some(&admitted), spec);
+                    results.push(one.await);
+                }
+            }
+            Err(e) => results.push(Err(e)),
         }
+        all.push((id, results));
     }
-    Ok(outcomes)
+    Ok(all)
+}
+
+/// A twin that could not be replayed is inconclusive, and the reason says why.
+fn twin_outcome(finding_id: i64, result: Result<TwinReplayOutcome, String>) -> TwinReplayOutcome {
+    result.unwrap_or_else(|reason| TwinReplayOutcome {
+        finding_id,
+        recipe: "unknown".to_owned(),
+        reproduced: false,
+        verified_fixed: false,
+        reason,
+    })
+}
+
+/// The worst twin replay of each finding in a run.
+pub async fn replay_run_twins(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    twin_cfg: &TwinVerifyConfig,
+) -> Result<Vec<TwinReplayOutcome>, String> {
+    let all = replay_twins(store, run_id, repo_root, twin_cfg).await?;
+    let worst = all.into_iter().filter_map(|(id, results)| {
+        let one = worst_replay(results, |r| (r.reproduced, r.verified_fixed))?;
+        Some(twin_outcome(id, one))
+    });
+    Ok(worst.collect())
+}
+
+/// Every twin replay in a run, for the fix check, which passes only when all are fixed.
+pub async fn assert_fixed_twins(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    twin_cfg: &TwinVerifyConfig,
+) -> Result<Vec<TwinReplayOutcome>, String> {
+    let all = replay_twins(store, run_id, repo_root, twin_cfg).await?;
+    let each = all.into_iter().flat_map(|(id, results)| {
+        let outcomes = results.into_iter().map(move |r| twin_outcome(id, r));
+        outcomes.collect::<Vec<_>>()
+    });
+    Ok(each.collect())
 }
 
 #[cfg(test)]
@@ -2413,7 +3046,7 @@ mod replay_judge_tests {
         let asan = out(
             1,
             "",
-            "ERROR: AddressSanitizer: stack-buffer-overflow on parser.c:12",
+            "ERROR: AddressSanitizer: stack-buffer-overflow\n    #0 0xaa in f /work/src/parser.c:12:3",
         );
         let crash_no_san = out(139, "", "segfault");
 
@@ -2443,7 +3076,92 @@ mod replay_judge_tests {
         let (rep, fixed, reason) = judge_node_module_replay(&probe_clean, &ctrl_clean, "1022117");
         assert!(!rep && fixed && reason.contains("verified_fixed"));
 
+        // An exception is an ordinary way to refuse the input, but not when the control throws too.
         let (rep, fixed, _) = judge_node_module_replay(&probe_crash, &ctrl_clean, "1022117");
+        assert!(!rep && fixed);
+        let (rep, fixed, _) = judge_node_module_replay(&probe_crash, &probe_crash, "1022117");
         assert!(!rep && !fixed);
+    }
+
+    #[test]
+    fn printed_or_unrelated_reports_are_not_proof() {
+        let clean = out(0, "ok", "");
+        let report = |frame: &str| {
+            format!(
+                "==1==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7f\n    #0 0xaa in strcpy (/work/_sekiwake_bin+0xaa) (BuildId: 1f)\n    #1 0xbb in f(char const*) {frame}\n    #2 0xcc in main /work/_sekiwake_harness.c:9:3\n\nfreed by thread T0 here:\n    #0 0xdd in g /work/src/parser.c:4:1\n"
+            )
+        };
+        let ubsan = "/work/src/parser.c:5:3: runtime error: index 9 out of bounds\n    #0 0xaa in f /work/src/parser.c:5:3\n".to_owned();
+        for (stdout, stderr, want) in [
+            ("", report("/work/lib/../src/parser.c:12:3"), true),
+            ("", ubsan, true),
+            ("", report("/work/_sekiwake_harness.c:7:1"), false),
+            ("", report("/work/old/src/parser.c:12:3"), false),
+            (&report("/work/src/parser.c:12:3"), String::new(), false),
+        ] {
+            let probe = out(1, stdout, &stderr);
+            assert_eq!(
+                judge_c_sanitizer_twin("src/parser.c", &probe, &clean).0,
+                want
+            );
+        }
+
+        // A failed setup is neither a passing nor a failing probe.
+        let benign = out(0, "[PASS] test_benign() (gas: 1)", "");
+        let setup = out(1, "[FAIL: paused] setUp() (gas: 0)", "");
+        let (rep, fixed, _) = judge_foundry_replay(&setup, &benign);
+        assert!(!rep && !fixed);
+        let pass = out(0, "[PASS] test_probe() (gas: 1)", "");
+        for altered in [&pass, &setup] {
+            assert!(!judge_foundry_twin(&pass, Some(altered), &benign).0);
+        }
+    }
+
+    #[test]
+    fn altered_code_changes_only_the_function_the_finding_blames() {
+        let dir = std::env::temp_dir().join(format!("sekiwake-alter-{}", mint_marker()));
+        fs::create_dir_all(&dir).unwrap();
+        let alter = |file: &str, src: &str, line: i64, how: Alter| {
+            fs::write(dir.join(file), src).unwrap();
+            let target = TwinTarget {
+                file: file.to_owned(),
+                lines: (line, line),
+                code: ProvenCode::default(),
+            };
+            let code = alter_finding_code(&dir, &target, how, "MARK").unwrap();
+            let names: Vec<String> = code.code.functions.into_keys().collect();
+            (code.src, names.join(" "), code.check_only)
+        };
+        let sol = "contract A {\n  constructor() { x = 1; }\n  modifier only() { require(ok); _; }\n  function f(uint a) external only returns (uint) { return a; }\n  function g() internal only { h(); }\n}\n";
+        let (src, name, check) = alter("A.sol", sol, 4, Alter::Empty);
+        assert_eq!(src, sol.replace("{ return a; }", "{}"));
+        assert_eq!((name.as_str(), check), ("A.f(uint)", false));
+        let (src, _, check) = alter("A.sol", sol, 3, Alter::Empty);
+        assert!(src.contains("modifier only() { _; }") && check);
+        let (src, _, check) = alter("A.sol", sol, 5, Alter::Mark);
+        assert!(check && !src.contains("internal only"), "{src}");
+        assert!(src.contains("{ if (true) { revert(\"MARK\"); } h(); }"));
+        // A finding on the contract itself leaves the constructor alone.
+        let (src, name, _) = alter("A.sol", sol, 6, Alter::Empty);
+        assert!(
+            src.contains("x = 1") && name == "A.f(uint) A.g() A.only()",
+            "{name}"
+        );
+
+        let c = "static char *dup(char *s) {\n  return s;\n}\nint n(void) { return 1; }\n";
+        let (src, name, _) = alter("a.c", c, 2, Alter::Empty);
+        assert!(src.starts_with("static char *dup(char *s) {}\nint n(void) { return 1; }"));
+        assert_eq!(name, "dup");
+        assert!(
+            alter("a.cpp", c, 2, Alter::Empty)
+                .0
+                .contains("__builtin_trap")
+        );
+
+        // The callback on the query's line is an argument; the route handler is to blame.
+        let js = "app.get('/x', (req, res) => {\n  db.query('q' + req.q, (e, r) => {\n    res.json(r);\n  });\n});\n";
+        let (src, name, _) = alter("a.js", js, 2, Alter::Empty);
+        assert!(!src.contains("db.query") && name == "app.get('/x'", "{src}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

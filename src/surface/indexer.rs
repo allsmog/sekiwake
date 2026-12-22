@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
+use ignore::gitignore::GitignoreBuilder;
 
+use crate::governance::is_env_file;
 use crate::platform::Store;
+use crate::surface::symbols::is_code_file;
 use crate::surface::{IndexedRepo, repo};
 
 const MAX_INDEXED_FILES: usize = 10_000;
@@ -32,17 +36,26 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
 
     let submodules = discover_submodule_prefixes(&canonical);
     let mut entries: Vec<(String, i64, bool)> = Vec::new();
+    let mut oversized = 0usize;
+    let mut tracked: Option<HashMap<String, TrackedFile>> = None;
+    let mut kept_out: Vec<String> = Vec::new();
+    let excluded = operator_excludes(&canonical);
     let walker = WalkBuilder::new(&canonical)
         .hidden(false)
         .git_ignore(true)
-        .git_global(false)
-        .git_exclude(false)
+        .git_global(true)
+        .git_exclude(true)
+        // A committed `.ignore` file could re-include what the operator keeps out of git.
+        .ignore(false)
         .require_git(false)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if excluded(e.path(), is_dir) || e.file_name() == ".git" {
+                return false;
+            }
             let fname = e.file_name().to_string_lossy();
             // Skip hidden dot-directories (e.g. .git, .cache, .venv) while keeping .github CI workflows.
             !(is_dir && fname.starts_with('.') && fname != ".github")
@@ -53,7 +66,24 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
         if is_file && let Ok(rel) = entry.path().strip_prefix(&canonical) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_local_secret_file(&rel_str) {
+                let tracked = tracked.get_or_insert_with(|| tracked_files(&canonical));
+                let is_unedited = tracked
+                    .get(&rel_str)
+                    .is_some_and(|recorded| entry.metadata().is_ok_and(|m| recorded.matches(&m)));
+                if !is_unedited {
+                    kept_out.push(rel_str.escape_debug().to_string());
+                    continue;
+                }
+            }
             let line_count = count_text_lines(entry.path());
+            if is_code_file(&rel_str)
+                && entry
+                    .metadata()
+                    .is_ok_and(|m| m.len() > MAX_TEXT_FILE_BYTES)
+            {
+                oversized += 1;
+            }
             // Prioritize readable non-empty source/text files ahead of binary/minified/test/submodule paths.
             let is_low_priority = line_count == 0
                 || is_low_priority_path(&rel_str)
@@ -70,7 +100,27 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
             .then_with(|| a.0.matches('/').count().cmp(&b.0.matches('/').count()))
             .then_with(|| a.0.cmp(&b.0))
     });
+    let mut skipped = Vec::new();
+    if !kept_out.is_empty() {
+        kept_out.sort();
+        let more = if kept_out.len() > 3 { ", ..." } else { "" };
+        skipped.push(format!(
+            "{} likely secret file(s) not committed to git, so never sent to the model ({}{more})",
+            kept_out.len(),
+            kept_out[..kept_out.len().min(3)].join(", ")
+        ));
+    }
+    if oversized > 0 {
+        skipped.push(format!(
+            "{oversized} code file(s) over {} KB",
+            MAX_TEXT_FILE_BYTES / 1024
+        ));
+    }
     if entries.len() > MAX_INDEXED_FILES {
+        skipped.push(format!(
+            "{} file(s) past the {MAX_INDEXED_FILES}-file index limit",
+            entries.len() - MAX_INDEXED_FILES
+        ));
         entries.truncate(MAX_INDEXED_FILES);
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -85,7 +135,156 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         repo_asset_id,
         files,
         submodules,
+        skipped,
     })
+}
+
+/// Tells whether the operator's own ignore rules cover a path: `.git/info/exclude` first,
+/// then the global file. Git lets a committed `.gitignore` override both, so a hostile
+/// repository could lift them with `!*`. Here they always win.
+fn operator_excludes(repo_root: &Path) -> impl Fn(&Path, bool) -> bool + Send + Sync + 'static {
+    let (top, git_dir) =
+        find_git_dir(repo_root).unwrap_or_else(|| (repo_root.to_owned(), PathBuf::new()));
+    // A linked worktree shares the exclude file of its main repository.
+    let common = fs::read_to_string(git_dir.join("commondir"))
+        .map_or_else(|_| git_dir.clone(), |rel| git_dir.join(rel.trim()));
+    let mut exclude = GitignoreBuilder::new(&top);
+    if common.is_absolute() {
+        exclude.add(common.join("info/exclude"));
+    }
+    let exclude = exclude.build();
+    let (global, _) = GitignoreBuilder::new(&top).build_global();
+    move |path, is_dir| {
+        let own = exclude.as_ref().map(|rules| rules.matched(path, is_dir));
+        match own {
+            Ok(rule) if !rule.is_none() => rule.is_ignore(),
+            _ => global.matched(path, is_dir).is_ignore(),
+        }
+    }
+}
+
+/// File names that conventionally hold an operator's own secrets. Source files with a
+/// similar name, such as `secrets.py`, are not in the list.
+fn is_local_secret_file(rel: &str) -> bool {
+    let rel = rel.to_ascii_lowercase();
+    let mut name = rel.rsplit('/').next().unwrap_or(&rel);
+    // An editor or a tool leaves `.env~` or `terraform.tfstate.backup` behind.
+    for suffix in ["~", ".bak", ".backup", ".old", ".orig", ".save", ".swp"] {
+        name = name.strip_suffix(suffix).unwrap_or(name);
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let is = |word: &str, set: &str| set.split_whitespace().any(|s| s == word);
+    let is_data = is(ext, "json yml yaml toml ini") || !name.contains('.');
+    !is(ext, "example sample template dist defaults")
+        && (is_env_file(name)
+            || is(
+                ext,
+                "pem key p12 pfx jks keystore kdbx ppk ovpn tfstate tfvars",
+            )
+            || (is_data && is(stem, "secret secrets credential credentials"))
+            || (ext == "json"
+                && [
+                    "service-account",
+                    "service_account",
+                    "serviceaccount",
+                    "adminsdk",
+                ]
+                .iter()
+                .any(|part| name.contains(part)))
+            || rel.ends_with("config/local.json")
+            || is(
+                name,
+                ".secret .secrets .npmrc .yarnrc.yml .pypirc .netrc .pgpass .my.cnf .htpasswd \
+                 .git-credentials .dockercfg .dockerconfigjson .s3cfg .boto .mcp.json .vault_pass \
+                 .vault-pass .vault-token .bash_history .zsh_history .python_history .psql_history \
+                 .mysql_history id_rsa id_dsa id_ecdsa id_ed25519 kubeconfig auth.json \
+                 local_settings.py local.settings.json",
+            ))
+}
+
+/// The folder that holds `.git` for `path`, and the git directory itself. Linked
+/// worktrees and submodules have a pointer file in place of the directory.
+pub(crate) fn find_git_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let top = path.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dot_git = top.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        if fs::metadata(&dot_git).ok()?.len() > 4096 {
+            return None;
+        }
+        let pointer = fs::read_to_string(dot_git).ok()?;
+        top.join(pointer.strip_prefix("gitdir:")?.trim())
+    };
+    Some((top.to_owned(), git_dir))
+}
+
+/// Size and time of the last change that git recorded for a tracked file.
+struct TrackedFile {
+    size: u64,
+    seconds: u64,
+    nanos: u64,
+}
+
+impl TrackedFile {
+    /// False once the file was edited, or copied without its times. Some tools record
+    /// whole seconds only.
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        let changed = meta.modified().ok();
+        let changed = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        changed.is_some_and(|t| {
+            self.size == meta.len()
+                && self.seconds == t.as_secs() & 0xffff_ffff
+                && (self.nanos == 0 || self.nanos == u64::from(t.subsec_nanos()))
+        })
+    }
+}
+
+/// Files under `repo_root` that git tracks, by path. Read from the index file, because the target is
+/// untrusted and running git would honor its config. Index versions other than 2
+/// and 3 give nothing, which keeps secret files out.
+fn tracked_files(repo_root: &Path) -> HashMap<String, TrackedFile> {
+    let mut out = HashMap::new();
+    let Some((top, git_dir)) = find_git_dir(repo_root) else {
+        return out;
+    };
+    let prefix = repo_root.strip_prefix(&top).unwrap_or(Path::new(""));
+    let b = fs::read(git_dir.join("index")).unwrap_or_default();
+    let number = |at: usize, len: usize| {
+        let bytes = b.get(at..at + len)?;
+        Some(bytes.iter().fold(0u64, |n, c| n << 8 | u64::from(*c)))
+    };
+    if !b.starts_with(b"DIRC") || !matches!(number(4, 4), Some(2 | 3)) {
+        return out;
+    }
+    let mut at = 12;
+    for _ in 0..number(8, 4).unwrap_or(0) {
+        let (Some(seconds), Some(nanos), Some(size), Some(flags)) = (
+            number(at + 8, 4),
+            number(at + 12, 4),
+            number(at + 36, 4),
+            number(at + 60, 2),
+        ) else {
+            break;
+        };
+        let from = at + if flags & 0x4000 == 0 { 62 } else { 64 };
+        let rest = b.get(from..).unwrap_or_default();
+        let Some(len) = rest.iter().position(|c| *c == 0) else {
+            break;
+        };
+        let path = String::from_utf8_lossy(&rest[..len]);
+        if let Ok(rel) = Path::new(path.as_ref()).strip_prefix(prefix) {
+            let recorded = TrackedFile {
+                size,
+                seconds,
+                nanos,
+            };
+            out.insert(rel.to_string_lossy().into_owned(), recorded);
+        }
+        // Entries are padded with one to eight zero bytes to a multiple of eight.
+        at += (from + len - at + 8) & !7;
+    }
+    out
 }
 
 /// Discovers vendored git submodule path prefixes directly from `.gitmodules`

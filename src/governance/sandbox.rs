@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::governance::confine_path;
+use crate::governance::{confine_indexed, confine_path};
 
 const MAX_TAR_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAR_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -109,7 +110,10 @@ pub fn build_tar_archive(
     let mut count = 0usize;
 
     for rel in files {
-        let norm = normalize_tar_path(rel)?;
+        // A name tar cannot carry skips that file; the caller sees it in `count`.
+        let Ok(norm) = normalize_tar_path(rel) else {
+            continue;
+        };
         let raw_abs = repo_root.join(&norm);
         // Check symlink_metadata BEFORE canonicalizing/confining so any symlink
         // (even one pointing outside repo_root) is cleanly skipped without error.
@@ -119,7 +123,7 @@ pub fn build_tar_archive(
         if !meta.file_type().is_file() {
             continue;
         }
-        let Ok(abs) = confine_path(repo_root, &norm) else {
+        let Ok(abs) = confine_indexed(repo_root, &norm) else {
             continue;
         };
         let len = meta.len() as usize;
@@ -129,7 +133,9 @@ pub fn build_tar_archive(
         let Ok(bytes) = fs::read(&abs) else {
             continue;
         };
-        append_tar_entry(&mut tar, &norm, &bytes, 0o644)?;
+        if append_tar_entry(&mut tar, &norm, &bytes, staged_mode(&meta)).is_err() {
+            continue;
+        }
         total_bytes += bytes.len();
         count += 1;
     }
@@ -151,9 +157,21 @@ pub fn build_tar_archive(
     Ok((tar, count))
 }
 
+/// Keeps the executable bit so a build that calls `./script.sh` works; drops the rest.
+fn staged_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0 {
+        return 0o755;
+    }
+    let _ = meta;
+    0o644
+}
+
 fn normalize_tar_path(raw: &str) -> Result<String, String> {
-    let cleaned = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    let cleaned = raw.trim_start_matches("./").trim_start_matches('/');
+    // Trimming a name such as ` .env` would open another file, one that may be kept out.
     if cleaned.is_empty()
+        || cleaned.trim() != cleaned
         || cleaned.contains('\\')
         || cleaned.contains('\0')
         || cleaned.split('/').any(|seg| seg == ".." || seg.is_empty())
@@ -252,6 +270,19 @@ pub fn has_local_image(image: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Content ID of a local image, saved with a proof so a replay can say the toolchain changed.
+pub fn local_image_id(image: &str) -> Option<String> {
+    if !has_local_image(image) {
+        return None;
+    }
+    let out = docker_cmd()
+        .args(["image", "inspect", "--format", "{{.Id}}", image.trim()])
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
 /// Validates that a local Docker/OrbStack/Colima engine enforces every kernel
 /// isolation guarantee via a real canary container. Returns an unforgeable
 /// `AdmittedSandbox` token only on 100% pass; never falls back to host execution.
@@ -343,6 +374,22 @@ pub fn run_twin(
     run_docker_with_stdin(&cname, &argv, tar_bytes, spec.timeout)
 }
 
+/// Reads a child pipe to its end while the child runs, keeping the first
+/// `MAX_TWIN_OUTPUT_BYTES`. A pipe nobody reads fills up and blocks the container.
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe
+                .by_ref()
+                .take(MAX_TWIN_OUTPUT_BYTES as u64)
+                .read_to_end(&mut kept);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
+}
+
 fn run_docker_with_stdin(
     container_name: &str,
     argv: &[String],
@@ -363,6 +410,9 @@ fn run_docker_with_stdin(
             let _ = stdin.write_all(&data);
         });
     }
+
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -389,18 +439,14 @@ fn run_docker_with_stdin(
         }
     }
 
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|e| format!("failed to collect twin output: {e}"))?;
-    let trunc = |b: &[u8]| {
-        let s = String::from_utf8_lossy(&b[..b.len().min(MAX_TWIN_OUTPUT_BYTES)]);
-        s.into_owned()
-    };
     Ok(TwinOutput {
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: status.code().unwrap_or(-1),
         timed_out,
-        stdout: trunc(&output.stdout),
-        stderr: trunc(&output.stderr),
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
     })
 }
 
@@ -509,6 +555,51 @@ pub fn git_diff_changed_files(
     Ok(files.into_iter().collect())
 }
 
+/// Runs a program the operator chose, such as `$EDITOR`, in the operator's terminal and waits
+/// for it. It starts directly, without a shell, so an argument is never read as a command.
+pub(crate) fn run_operator_program(argv: &[OsString]) -> std::io::Result<ExitStatus> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| std::io::Error::other("no program was given"))?;
+    Command::new(program).args(args).status()
+}
+
+/// Gives `text` to a clipboard tool. False when the tool is missing, fails, or hangs.
+pub(crate) fn pipe_to_operator_program(tool: &str, args: &[&str], text: &str) -> bool {
+    let Ok(mut child) = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // A tool that stops reading blocks the write, so that happens on another thread.
+    let (sent, written) = std::sync::mpsc::channel();
+    if let Some(mut stdin) = child.stdin.take() {
+        let text = text.to_owned();
+        std::thread::spawn(move || sent.send(stdin.write_all(text.as_bytes()).is_ok()));
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                return status.success() && written.recv_timeout(left).unwrap_or(false);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -529,6 +620,17 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// The text is larger than a pipe holds, and the tool never reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_tool_that_stops_reading_is_given_up() {
+        let start = Instant::now();
+        let text = "x".repeat(1024 * 1024);
+        assert!(!pipe_to_operator_program("sleep", &["20"], &text));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(pipe_to_operator_program("cat", &[], &text));
     }
 
     fn run_git(repo: &Path, args: &[&str]) {

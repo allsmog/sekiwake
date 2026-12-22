@@ -19,3 +19,13 @@ pub fn confine_path(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
     }
     Ok(canonical)
 }
+
+/// `confine_path` for a path taken from the file index. The index holds no symlinks,
+/// so a path that now goes through one was swapped after indexing and is refused.
+pub fn confine_indexed(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let abs = confine_path(repo_root, rel)?;
+    if abs != confine_path(repo_root, "")?.join(rel) {
+        return Err(format!("{rel} is a symbolic link"));
+    }
+    Ok(abs)
+}

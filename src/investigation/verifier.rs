@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use strands::models::Model;
 use tokio::sync::Semaphore;
 
-use crate::investigation::repo::insert_intent;
+use crate::finding::class_key;
+use crate::governance::frame_untrusted;
+use crate::investigation::budget::MeteredModel;
+use crate::investigation::repo::{insert_intent, log_skipped, log_step_error};
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::worker::run_worker;
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage, update_live};
@@ -22,7 +24,7 @@ const MAX_VERIFIER_BATCHES: usize = 10;
 pub(crate) async fn verify_candidates(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -38,16 +40,13 @@ pub(crate) async fn verify_candidates(
         return Ok(TokenUsage::default());
     }
 
-    // Deduplicate candidate list by (file_path, line_start / 5, vuln_class), then sort by
+    // Drop repeats of the same class on the same line (neighboring lines can hold separate
+    // bugs, so they all reach a verifier), then sort by
     // severity descending (critical > high > medium > low) so low-severity CI/config
     // notes never crowd out critical/high code candidates.
     let mut deduped: BTreeMap<(String, u32, String), CandidateBug> = BTreeMap::new();
     for c in candidates {
-        let key = (
-            c.file_path.clone(),
-            c.line_start / 5,
-            c.vuln_class.trim().to_ascii_lowercase(),
-        );
+        let key = (c.file_path.clone(), c.line_start, class_key(&c.vuln_class));
         deduped.entry(key).or_insert(c);
     }
     let mut ordered: Vec<CandidateBug> = deduped.into_values().collect();
@@ -57,6 +56,14 @@ pub(crate) async fn verify_candidates(
             .then_with(|| a.file_path.cmp(&b.file_path))
             .then_with(|| a.line_start.cmp(&b.line_start))
     });
+    let limit = MAX_CANDIDATES_PER_VERIFIER * MAX_VERIFIER_BATCHES;
+    if ordered.len() > limit {
+        let what = format!(
+            "{} candidate(s) from the {batch_prefix} pass past the {limit}-candidate limit, lowest severity first",
+            ordered.len() - limit
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
+    }
     let chunks: Vec<Vec<CandidateBug>> = ordered
         .chunks(MAX_CANDIDATES_PER_VERIFIER)
         .take(MAX_VERIFIER_BATCHES)
@@ -83,13 +90,11 @@ pub(crate) async fn verify_candidates(
             .into_iter()
             .collect();
         let scope_paths = scopes.join(", ");
-        let mut details = String::from(
-            "ADVERSARIAL VERIFICATION TASK (fresh context - assume candidates may be FALSE POSITIVES or already PATCHED/PARAMETERIZED until proven in code):\n",
-        );
+        let mut listing = String::new();
         for (i, c) in group.iter().enumerate() {
             use std::fmt::Write as _;
             let _ = writeln!(
-                &mut details,
+                &mut listing,
                 "{}. [{} {} {}] {} at {}:{}-{}: {} (suspected guard gap: {})",
                 i + 1,
                 c.source_tag,
@@ -103,30 +108,37 @@ pub(crate) async fn verify_candidates(
                 c.guard_gap
             );
         }
-        details.push_str(
-            "\nFor EACH candidate: read the exact lines AND inspect callers/middleware/sanitizers/parameterization. \
+        let brief = |candidates: &str| {
+            format!(
+                "ADVERSARIAL VERIFICATION TASK (fresh context - assume candidates may be FALSE POSITIVES or already PATCHED/PARAMETERIZED until proven in code):\n{candidates}\n\
+             For EACH candidate: read the exact lines AND inspect callers/middleware/sanitizers/parameterization. \
              Only call record_finding if the flaw is genuinely unmitigated in the actual code on disk right now. \
              If the code is parameterized, sanitized, guarded, or patched, call record_fact(..., guard_verified=true) and DO NOT report it.",
-        );
+            )
+        };
 
         let norm_key = format!("verify:{batch_prefix}:{idx}:{scope_paths}");
         let payload = serde_json::json!({
             "summary": format!("Verify {} candidate(s) in {scope_paths}", group.len()),
             "scope_paths": scope_paths,
-            "rationale": details,
+            "rationale": brief(&listing),
             "norm_key": norm_key,
         })
         .to_string();
-        let Ok(node_id) = insert_intent(store, run_id, goal_node_id, "spawns", &norm_key, &payload)
-        else {
-            continue;
-        };
+        let node_id =
+            match insert_intent(store, run_id, goal_node_id, "spawns", &norm_key, &payload) {
+                Ok(id) => id,
+                Err(err) => {
+                    log_step_error(store, run_id, goal_node_id, "verification", &err);
+                    continue;
+                }
+            };
 
         let intent = IntentTask {
             node_id,
-            summary: format!("Verify {} candidate(s) in {scope_paths}", group.len()),
+            summary: format!("Verify {} candidate(s)", group.len()),
             scope_paths,
-            rationale: details,
+            rationale: brief(&frame_untrusted(nonce, "candidates", &listing)),
         };
         let permit_sem = sem.clone();
         let w_store = store.clone();
@@ -139,6 +151,7 @@ pub(crate) async fn verify_candidates(
         let w_name = format!("verify-{batch_prefix}-{}", idx + 1);
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
+            w_model.budget().can_dispatch_work()?;
             run_worker(
                 &w_store, &w_repo, w_model, &w_files, w_symbols, &w_nonce, &w_live, run_id,
                 target_id, intent, &w_name, 7,
@@ -149,6 +162,7 @@ pub(crate) async fn verify_candidates(
 
     let mut usage = TokenUsage::default();
     for h in handles {
+        // A failed worker marks its own intent blocked, and `settle_run` counts it.
         if let Ok(Ok(u)) = h.await {
             usage.add(u);
         }

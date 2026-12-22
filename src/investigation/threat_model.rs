@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use strands::hooks::BeforeToolCallEvent;
-use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::governance::frame_untrusted;
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::prompts::PASTA_THREAT_MODEL_PROMPT;
 use crate::investigation::repo::{build_graph_overview, insert_digest, log_activity_with_usage};
 use crate::investigation::tools_common::{
@@ -82,6 +82,7 @@ impl ThreatModelTools {
     ) -> Result<String, ToolError> {
         read_repo_slice(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -149,7 +150,7 @@ impl ThreatModelTools {
 pub(crate) async fn run_threat_model(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: &SymbolIndex,
     submodules: &[String],
@@ -175,12 +176,13 @@ pub(crate) async fn run_threat_model(
     });
 
     let mut agent = Agent::builder()
-        .model(model)
+        .model(model.model())
         .printer(false)
         .system_prompt(sys_prompt)
         .tools(tools.tools())
         .build()
         .map_err(|e| format!("cannot build threat-model agent: {e}"))?;
+    model.attach(&mut agent);
     attach_activity_hooks(
         &mut agent,
         store,
@@ -204,6 +206,7 @@ pub(crate) async fn run_threat_model(
     });
 
     let overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
+    let overview = frame_untrusted(nonce, "graph_overview", &overview);
     let prompt = format!(
         "Goal: {goal}\n\n{overview}\n\nInspect at most {MAX_THREAT_MODEL_READS} key files/patterns, then call save_threat_model with a compact (under 600 words), code-grounded threat model."
     );

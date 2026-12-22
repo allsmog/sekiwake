@@ -5,7 +5,7 @@ use std::str::FromStr;
 use ast_grep_core::{Language, Pattern};
 use ast_grep_language::{LanguageExt, SupportLang};
 
-use crate::governance::confine_path;
+use crate::governance::confine_indexed;
 use crate::surface::AstHit;
 
 const MAX_SCAN_FILE_BYTES: u64 = 512 * 1024;
@@ -42,7 +42,7 @@ pub fn ast_search(
         if !langs_compatible(lang, file_lang) {
             continue;
         }
-        let Ok(abs) = confine_path(repo_root, rel) else {
+        let Ok(abs) = confine_indexed(repo_root, rel) else {
             continue;
         };
         let Ok(meta) = fs::metadata(&abs) else {

@@ -39,30 +39,93 @@ impl ScopedTarget {
 #[derive(Debug, Default, Clone)]
 pub struct CredentialVault {
     entries: HashMap<String, Vec<(String, String)>>,
+    /// Secret values that the login returned, by handle and JSON field name.
+    fields: HashMap<String, Vec<(String, String)>>,
 }
 
 impl CredentialVault {
+    /// Sets one header of a handle, replacing an earlier value of the same header.
     pub fn insert(
         &mut self,
         handle: impl Into<String>,
         header_name: impl Into<String>,
         value: impl Into<String>,
     ) {
-        self.entries
-            .entry(handle.into())
-            .or_default()
-            .push((header_name.into(), value.into()));
+        let name = header_name.into();
+        let headers = self.entries.entry(handle.into()).or_default();
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+        headers.push((name, value.into()));
+    }
+
+    /// Sets all headers and named secrets of a handle, dropping the earlier credential.
+    pub fn replace(
+        &mut self,
+        handle: &str,
+        headers: Vec<(String, String)>,
+        fields: Vec<(String, String)>,
+    ) {
+        self.entries.insert(handle.to_owned(), headers);
+        self.fields.insert(handle.to_owned(), fields);
+    }
+
+    /// Masks every stored secret in `text`, whatever name it appears under.
+    pub fn mask(&self, text: &str) -> String {
+        let headers = self.entries.values().flatten().map(|(_, v)| v.as_str());
+        let values = headers.flat_map(|v| {
+            let cookies = v
+                .split("; ")
+                .filter_map(|c| c.split_once('=').map(|(_, v)| v));
+            cookies.chain([v.strip_prefix("Bearer ").unwrap_or(v)])
+        });
+        let fields = self.fields.values().flatten().map(|(_, v)| v.as_str());
+        let mut secrets: Vec<&str> = values.chain(fields).filter(|v| v.len() >= 8).collect();
+        secrets.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        secrets
+            .iter()
+            .fold(text.to_owned(), |t, v| t.replace(v, "[REDACTED]"))
+    }
+
+    /// `header:<name>:<handle>` sends the session token as header `<name>` instead of as a
+    /// Bearer token. A CSRF header gets the CSRF value and goes along with the session, and
+    /// `header:<name>=<field>:<handle>` does the same with any field the login returned.
+    fn named_header(&self, rest: &str) -> Option<Vec<(String, String)>> {
+        let (name, handle) = rest.split_once(':')?;
+        let (name, field) = name.split_once('=').unwrap_or((name, ""));
+        let (name, field, handle) = (name.trim(), field.trim(), handle.trim());
+        let is_csrf = |n: &str| {
+            let n = n.to_ascii_lowercase();
+            n.contains("csrf") || n.contains("xsrf")
+        };
+        let mut headers = self.entries.get(handle)?.clone();
+        let mut fields = self.fields.get(handle).into_iter().flatten();
+        let value = if !field.is_empty() {
+            fields.find(|(n, _)| n == field)?.1.clone()
+        } else if is_csrf(name) {
+            fields.find(|(n, _)| is_csrf(n))?.1.clone()
+        } else {
+            let at = headers.iter().position(|(k, _)| k == "Authorization")?;
+            headers
+                .remove(at)
+                .1
+                .trim_start_matches("Bearer ")
+                .to_owned()
+        };
+        headers.push((name.to_owned(), value));
+        Some(headers)
     }
 
     pub fn get(&self, handle: &str) -> Option<&[(String, String)]> {
         self.entries.get(handle).map(Vec::as_slice)
     }
 
-    /// Resolves either a direct vault handle (e.g. `user_a`) or a cookie-mapped
+    /// Resolves a direct vault handle (e.g. `user_a`), a `header:` handle, or a cookie-mapped
     /// handle (`cookie:<cookie_name>:<handle>`) that sends the stored Bearer
     /// token as `Cookie: <cookie_name>=<token>`.
     pub fn resolve_headers(&self, raw_ref: &str) -> Option<Vec<(String, String)>> {
         let trimmed = raw_ref.trim();
+        if let Some(rest) = trimmed.strip_prefix("header:") {
+            return self.named_header(rest);
+        }
         if let Some(rest) = trimmed.strip_prefix("cookie:") {
             let (cookie_name, base_handle) = rest.split_once(':')?;
             let cname = cookie_name.trim();
@@ -279,6 +342,7 @@ pub async fn send_probe(
         }
         wire_headers.push((k.trim().to_owned(), v.trim().to_owned()));
     }
+    let inline = wire_headers.len();
     if let Some(cref) = req.cred_ref.as_deref()
         && !cref.trim().is_empty()
     {
@@ -324,9 +388,9 @@ pub async fn send_probe(
         wire.push_str(&cl);
         redacted_head.push_str(&cl);
     }
-    for (k, v) in &wire_headers {
+    for (i, (k, v)) in wire_headers.iter().enumerate() {
         wire.push_str(&format!("{k}: {v}\r\n"));
-        if is_sensitive_header(k) {
+        if i >= inline || is_sensitive_header(k) {
             redacted_head.push_str(&format!("{k}: [REDACTED]\r\n"));
         } else {
             redacted_head.push_str(&format!("{k}: {v}\r\n"));
@@ -460,10 +524,7 @@ fn validate_header(name: &str, value: &str) -> Result<(), String> {
 }
 
 fn is_sensitive_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "x-api-key" | "proxy-authorization"
-    )
+    crate::governance::is_secret_name(name)
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {

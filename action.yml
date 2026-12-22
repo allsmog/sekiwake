@@ -42,9 +42,9 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "Release tag to install from allsmog/sekiwake (for example 'v0.1.0' or 'latest')."
+    description: "Release to install, for example 'v0.3.0' or 'latest'. Empty means the release this action belongs to."
     required: false
-    default: "latest"
+    default: ""
   model:
     description: "Optional model override (Anthropic claude-* or OpenAI gpt-*/o*)."
     required: false
@@ -70,87 +70,37 @@ runs:
       env:
         INPUT_VERSION: ${{ inputs.version }}
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
 
         INSTALL_ROOT="${RUNNER_TEMP}/sekiwake-install"
         BIN_DIR="${INSTALL_ROOT}/bin"
-        mkdir -p "${BIN_DIR}"
 
-        os_name="$(uname -s)"
-        arch_name="$(uname -m)"
-        target=""
-        case "${os_name}:${arch_name}" in
-          Linux:x86_64) target="x86_64-unknown-linux-gnu" ;;
-          Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-gnu" ;;
-          Darwin:arm64|Darwin:aarch64) target="aarch64-apple-darwin" ;;
-          *) target="" ;;
+        # The arguments below fit the release this action belongs to, so that is the default.
+        own="v$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ACTION_PATH}/Cargo.toml" | head -n 1)"
+        case "${INPUT_VERSION}" in
+          "") tag="${own}" ;;
+          latest) tag="" ;;
+          *) tag="v${INPUT_VERSION#v}" ;;
         esac
 
-        installed="false"
-        if [ -n "${target}" ]; then
-          tag=""
-          if [ "${INPUT_VERSION}" = "latest" ]; then
-            auth_args=()
-            if [ -n "${GH_TOKEN:-}" ]; then
-              auth_args=(-H "Authorization: Bearer ${GH_TOKEN}")
-            fi
-            tag="$(curl -fsSL "${auth_args[@]}" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/allsmog/sekiwake/releases/latest" 2>/dev/null \
-              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name", ""))' 2>/dev/null || true)"
-            if [ -z "${tag}" ]; then
-              effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/allsmog/sekiwake/releases/latest" 2>/dev/null || true)"
-              case "${effective}" in
-                */releases/tag/*) tag="${effective##*/}" ;;
-              esac
-            fi
-          else
-            case "${INPUT_VERSION}" in
-              v*) tag="${INPUT_VERSION}" ;;
-              *) tag="v${INPUT_VERSION}" ;;
-            esac
-          fi
-
-          if [ -n "${tag}" ]; then
-            archive="sekiwake-${tag}-${target}.tar.gz"
-            base_url="https://github.com/allsmog/sekiwake/releases/download/${tag}"
-            dl_dir="${RUNNER_TEMP}/sekiwake-dl"
-            mkdir -p "${dl_dir}"
-            if curl -fsSL "${base_url}/${archive}" -o "${dl_dir}/${archive}" \
-              && curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${dl_dir}/SHA256SUMS.txt"; then
-              expected="$(awk -v f="${archive}" '$2 == f || $2 == "*" f { print $1; exit }' "${dl_dir}/SHA256SUMS.txt")"
-              if [ -z "${expected}" ]; then
-                echo "::error::Checksum entry for ${archive} not found in SHA256SUMS.txt"
-                exit 1
-              fi
-              if command -v sha256sum >/dev/null 2>&1; then
-                actual="$(sha256sum "${dl_dir}/${archive}" | awk '{ print $1 }')"
-              else
-                actual="$(shasum -a 256 "${dl_dir}/${archive}" | awk '{ print $1 }')"
-              fi
-              if [ "${actual}" != "${expected}" ]; then
-                echo "::error::SHA-256 mismatch for ${archive}: expected ${expected}, got ${actual}"
-                exit 1
-              fi
-              tar -xzf "${dl_dir}/${archive}" -C "${BIN_DIR}" sekiwake
-              chmod 755 "${BIN_DIR}/sekiwake"
-              installed="true"
-              echo "Installed Sekiwake ${tag} (${target}) from GitHub Releases."
-            fi
-          fi
-        fi
-
-        if [ "${installed}" != "true" ]; then
-          if [ -f "${ACTION_PATH}/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-            echo "Prebuilt release binary unavailable; falling back to local cargo install."
-            cargo install --locked --path "${ACTION_PATH}" --root "${INSTALL_ROOT}"
-            installed="true"
-          else
-            echo "::error::Could not download a prebuilt Sekiwake release binary for ${os_name}/${arch_name} (version: ${INPUT_VERSION}) and local cargo fallback is unavailable."
+        rc=0
+        SEKIWAKE_VERSION="${tag}" SEKIWAKE_INSTALL_DIR="${BIN_DIR}" sh "${ACTION_PATH}/install.sh" || rc=$?
+        if [ "${rc}" = "3" ]; then
+          # There is no download. The source here can only stand in for its own release.
+          if [ -n "${tag}" ] && [ "${tag}" != "${own}" ]; then
+            echo "::error::Sekiwake ${tag} has no download for this runner. Remove the 'version' input to use ${own}."
             exit 1
           fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "::error::Sekiwake has no download for this runner, and cargo is not installed to build it."
+            exit 1
+          fi
+          echo "Building Sekiwake ${own} from source instead."
+          cargo install --locked --path "${ACTION_PATH}" --root "${INSTALL_ROOT}"
+        elif [ "${rc}" != "0" ]; then
+          echo "::error::Could not install Sekiwake. See the message above."
+          exit 1
         fi
 
         echo "${BIN_DIR}" >> "${GITHUB_PATH}"
@@ -182,7 +132,12 @@ runs:
 
         if [ "${INPUT_MODE}" = "review" ]; then
           SARIF_FILE="${RUNNER_TEMP}/sekiwake-results.sarif"
-          args=("${INPUT_PATH}" "--sarif")
+          # A leading ./ keeps a folder named like a command (demo, open) a folder.
+          case "${INPUT_PATH}" in
+            /*|.|..|./*|../*) review_path="${INPUT_PATH}" ;;
+            *) review_path="./${INPUT_PATH}" ;;
+          esac
+          args=("${review_path}" "--sarif")
           if [ -n "${INPUT_MODEL}" ]; then
             args+=("--model" "${INPUT_MODEL}")
           fi
@@ -253,7 +208,9 @@ runs:
         total = len(results)
         run_id = run_props.get("run_id", "-")
         model = run_props.get("model") or os.environ.get("INPUT_MODEL") or "default"
-        status = run_props.get("status", "completed")
+        status = run_props.get("status", "unknown")
+        if status != "completed":
+            print(f"::warning::Sekiwake run status is {esc(status)}, so findings may be missing. See the step log.")
 
         summary_lines = [
             "### Sekiwake Security Review",
@@ -310,14 +267,18 @@ runs:
               ;;
           esac
 
-          args=()
+          commands="$(sekiwake --help)"
+          if ! grep -q '^  replay ' <<<"${commands}"; then
+            echo "::error::$(sekiwake --version) is too old for this action: it has no replay command. Remove the 'version' input."
+            exit 1
+          fi
+
+          args=("replay" "${INPUT_RUN_ID}")
           if [ "${INPUT_ASSERT_FIXED}" = "true" ]; then
-            args+=("--assert-fixed" "${INPUT_RUN_ID}")
-          else
-            args+=("--replay-run" "${INPUT_RUN_ID}")
+            args+=("--assert-fixed")
           fi
           if [ -n "${INPUT_PATH}" ]; then
-            args+=("${INPUT_PATH}")
+            args+=("--repo" "${INPUT_PATH}")
           fi
           if [ -n "${INPUT_URL}" ]; then
             args+=("--url" "${INPUT_URL}")
@@ -382,6 +343,6 @@ runs:
 
     - name: Upload SARIF to GitHub Code Scanning
       if: ${{ inputs.sarif-upload == 'true' && inputs.mode == 'review' && steps.run.outputs.sarif-file != '' }}
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ steps.run.outputs.sarif-file }}

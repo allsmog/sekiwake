@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use strands::models::Model;
+use strands::testing::{MockModel, MockTurn};
 
 /// Single reusable fake model factory for all unit and integration tests.
-pub fn fake_model(turns: impl IntoIterator<Item = strands::testing::MockTurn>) -> Arc<dyn Model> {
-    Arc::new(strands::testing::MockModel::from_turns(turns))
+/// Returns the concrete model so a test can also inspect the requests it received.
+pub fn fake_model(turns: impl IntoIterator<Item = MockTurn>) -> Arc<MockModel> {
+    Arc::new(MockModel::from_turns(turns))
 }

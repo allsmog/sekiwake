@@ -3,7 +3,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml"><img src="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md#v020"><img src="https://img.shields.io/badge/Release-v0.2.0-dc234b?style=flat-square" alt="Release v0.2.0"></a>
+  <a href="CHANGELOG.md#v030"><img src="https://img.shields.io/badge/Release-v0.3.0-dc234b?style=flat-square" alt="Release v0.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a085?style=flat-square" alt="License MIT"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.96%2B-e07949?style=flat-square" alt="Rust 1.96+"></a>
   <a href="#export-sarif-for-github-code-scanning"><img src="https://img.shields.io/badge/SARIF-2.1.0-0891b2?style=flat-square" alt="SARIF 2.1.0"></a>
@@ -20,24 +20,50 @@ then **replay the proof after a fix for $0 in model costs**.
 
 ## Quickstart
 
-Install with Rust 1.96+ from a checkout of Sekiwake. Configure
-`ANTHROPIC_API_KEY` in your environment for the default model
-(`claude-haiku-5-5`). For OpenAI, set `OPENAI_API_KEY` and pass
-`--model` with a supported model name.
+```bash
+curl -fsSL https://raw.githubusercontent.com/allsmog/sekiwake/main/install.sh | sh
+sekiwake demo             # Save a sample run and look around: free, no API key
+sekiwake ../my-app        # Review a repository: paid, needs an API key
+```
+
+The installer supports macOS and Linux (glibc 2.31 or newer). It checks the
+download against the release checksums and puts one program in `~/.local/bin`.
+Run it again to upgrade. Set `SEKIWAKE_INSTALL_DIR` to use another folder, or
+`SEKIWAKE_VERSION` to pick a release. With Rust 1.96+ you can build from source
+instead:
+
+```bash
+cargo install --locked --git https://github.com/allsmog/sekiwake
+```
+
+Before a review, set `ANTHROPIC_API_KEY` in your environment for the default
+model (`claude-haiku-5-5`). For OpenAI, set `OPENAI_API_KEY` and pass `--model`
+with a supported model name. `sekiwake check` shows what is ready.
 
 Replace `../my-app` with a repository you have permission to review.
 Starting a review sends code to the selected provider and incurs model charges.
 
-```bash
-cargo install --locked --path .
-sekiwake --check          # Verify local keys, Docker twin images, and CodeQL
-sekiwake --demo --ui      # Try the full workbench and proof cards with zero API keys
-sekiwake ../my-app        # Run a security review (requires ANTHROPIC_API_KEY or OPENAI_API_KEY)
-```
-
 The first run reviews source only. In a terminal, Sekiwake opens an interactive
 view. Add `--plain` for a summary with the run ID, file paths, line numbers,
-and proof status. The default limit is 60 turns across the planner and workers.
+and proof status. The default limit is 300 model turns for the whole run.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `sekiwake <repo>` | Review a repository (paid). |
+| `sekiwake open [RUN]` | Open a saved run in the terminal UI. Without a number, the latest run. |
+| `sekiwake runs` | List saved runs. |
+| `sekiwake verify RUN` | Try to prove findings, with `--url` or `--twin` (paid). |
+| `sekiwake replay RUN` | Recheck saved proofs (free). Add `--assert-fixed` to fail unless every bug is fixed. |
+| `sekiwake report RUN` | Export as Markdown, or with `--format html` or `--format sarif`. |
+| `sekiwake ui` | Open the web workbench. |
+| `sekiwake mcp` | Serve saved runs to coding agents. |
+| `sekiwake check` | Show what is ready on this machine. |
+| `sekiwake demo` | Save a sample run (free). |
+
+`sekiwake <command> --help` lists the options of one command. To review a folder
+named like a command, write it as a path: `sekiwake ./open`.
 
 ## How it works
 
@@ -64,21 +90,21 @@ disk has changed.
 ## Core Workflows
 
 Choose one command in each example. Pass a repository to start a review, or
-replace `1` with an existing run ID. `--verify-run` and `--twin-run` use the
-model to verify existing findings without repeating source review.
-`--replay-run` repeats saved checks against the current target **without an API key**.
+replace `1` with an existing run ID. `sekiwake verify` uses the model to verify
+existing findings without repeating source review. `sekiwake replay` repeats
+saved checks against the current target **without an API key**.
 
 ### Verify a loopback HTTP app
 
 Start an isolated copy of the app first. Sekiwake uses deterministic HTTP
 proof verification. Its Rust verifier compares a probe with a control and
-requires all three trials to pass, each with a fresh nonce.
+requires all three trials to pass, each with new random values.
 
 ```bash
 sekiwake ../my-app --url http://127.0.0.1:3000
-sekiwake --verify-run 1 --url http://127.0.0.1:3000
-sekiwake --replay-run 1 --url http://127.0.0.1:3000
-sekiwake --assert-fixed 1 --url http://127.0.0.1:3000
+sekiwake verify 1 --url http://127.0.0.1:3000
+sekiwake replay 1 --url http://127.0.0.1:3000
+sekiwake replay 1 --url http://127.0.0.1:3000 --assert-fixed
 ```
 
 ### Verify in the offline Digital Twin
@@ -104,20 +130,20 @@ Run or replay offline verification:
 
 ```bash
 sekiwake ../my-app --twin
-sekiwake --twin-run 1
-sekiwake --replay-run 1
+sekiwake verify 1 --twin
+sekiwake replay 1
 ```
 
 Override the C/C++ or Solidity image with `--twin-c-image` or
 `--twin-foundry-image`. Without `--url`, replay selects saved offline checks.
 
-### Connect coding agents via MCP (`--mcp`)
+### Connect coding agents via MCP
 
 Run Sekiwake as a native stdio MCP server reading local SQLite directly (zero
 background daemons, zero API keys needed to inspect or replay):
 
 ```bash
-sekiwake --mcp
+sekiwake mcp
 ```
 
 Coding agents (Claude Code, Codex, Cursor) can call `list_runs`,
@@ -133,9 +159,9 @@ model call:
 
 ```bash
 sekiwake ../my-app --sarif > results.sarif
-sekiwake --sarif-run 1 > run-1.sarif
-sekiwake --markdown-run 1 > report.md
-sekiwake --report-run 1 > report.html
+sekiwake report 1 > report.md
+sekiwake report 1 --format html --output report.html
+sekiwake report 1 --format sarif --output run-1.sarif
 ```
 
 ### Run in GitHub Actions
@@ -144,7 +170,7 @@ Use the included reusable action for PR-diff reviews with SARIF Code Scanning
 upload or `$0` fix-assertion gates:
 
 ```yaml
-- uses: allsmog/sekiwake@v0.2.0
+- uses: allsmog/sekiwake@v0.3.0
   with:
     mode: review
     diff: origin/main..HEAD
@@ -156,25 +182,29 @@ upload or `$0` fix-assertion gates:
 
 ### Triage in the local web workbench
 
-Run `sekiwake --ui` and open [the workbench](http://127.0.0.1:7777) to inspect
-side-by-side HTTP request/response cards (with Copy as `curl`), colorized
-Digital Twin proof logs, an interactive SVG proof-chain graph, preflight
-readiness pills, `Cmd+K` quick jump, and in-app Markdown/HTML/SARIF exports.
-Use `sekiwake ../my-app --ui` to start a review in the background, or
-`sekiwake --demo --ui` to explore with zero API keys. Set a different port with
+Run `sekiwake ui` and open [the workbench](http://127.0.0.1:7777) to read one
+finding at a time: the code, what the proof sent, what came back, and how a
+normal request differed. Replay a saved proof for free, record your decision,
+and export Markdown, HTML, or SARIF. Files, activity, and the graph of a run are
+under Run details. Add `--url http://127.0.0.1:3000` to replay against a running
+copy of your app.
+A review running in another terminal shows up there as it goes. Run
+`sekiwake demo` first to explore with zero API keys. Set a different port with
 `--port`.
 
 ## Benchmark Highlights
 
 The [scoreboard](ROADMAP.md#scoreboard) records these December 21, 2026 runs
 with `claude-haiku-5-5`. Juice Shop includes source review and live verification.
-The offline benchmarks report verification costs only.
+The offline benchmarks report verification costs only. Each result is a single
+run, and results vary between runs. The offline proofs were recorded with the
+checks in v0.2.0 and earlier and need a rerun with the stricter ones.
 
 | Benchmark | Result | Time | Model cost |
 | --- | --- | ---: | ---: |
-| OWASP Juice Shop v17.1.1 (`v0.1.0+`) | **5/8** known flaws credited by the strict judge, **4/8** matched directly by executed proofs | ~13.8 min | ~$2.18 |
-| EVMbench `2023-10-nextgen` (Foundry) | **13/15** executed proofs (86.7%), 0 false proofs | 10.5 min | $1.15 |
-| SEC-bench `mruby` (project ASan/UBSan) | **2/15** executed proofs, 0 false proofs | 8.4 min | $0.43 |
+| OWASP Juice Shop v17.1.1 (`v0.1.0+`) | **5/8** known flaws credited by the strict judge, **4/8** matched directly by executed proofs | ~13.8 min | ~$0.22 |
+| EVMbench `2023-10-nextgen` (Foundry) | **11/12** distinct findings with executed proofs, checked by hand | 10.5 min | $0.12 |
+| SEC-bench `mruby` (project ASan/UBSan) | **2/15** executed proofs, checked by hand | 8.4 min | $0.04 |
 | Saved proof replay | **2/2** `mruby` proofs reproduced without an API key | Unreported | **$0** |
 
 ## Safety Boundaries
@@ -191,23 +221,21 @@ The offline benchmarks report verification costs only.
 
 ## Options
 
+These belong to a review, `sekiwake <repo>`:
+
 | Flag | Effect |
 | --- | --- |
 | `--model <MODEL>` | Select an Anthropic `claude-*` or OpenAI `gpt-*`, `o1*`, `o3*`, or `o4*` model. No automatic provider switch. |
 | `--planner-model <MODEL>` | Choose a model for threat modeling and planning. Defaults to `--model`. |
 | `--goal <TEXT>` | Focus the review on a specific question. |
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
-| `--assert-fixed <RUN_ID>` | Replay saved proofs at $0 and exit 0 only if all replayed proofs are `verified_fixed`. |
-| `--mcp` | Start the native stdio MCP JSON-RPC 2.0 server (zero API keys required). |
-| `--check`, `--demo` | Check local environment readiness, or seed a zero-key demo run (combine with `--ui`). |
-| `--markdown-run <ID>`, `--report-run <ID>` | Export a saved run as Markdown or standalone print-to-PDF HTML at $0. |
-| `--limit <TURNS>` | Set the shared turn limit (default `60`). |
-| `--workers <N>` | Run 1 to 8 workers per round (default `4`). |
-| `--max-cost <USD>`, `--max-tokens <N>` | Limit estimated spend or token usage with a 5% wrap-up reserve. |
+| `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. |
+| `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
+| `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` needs a model with a known price, so use `--max-tokens` with OpenAI models. |
 | `--threat-model <MODE>` | Use `pasta` (default) or `none`. |
 | `--no-sweep`, `--no-variant-analysis` | Skip the file sweep or the repository-wide search for related findings. |
 | `--plain`, `--json`, `--sarif` | Choose line-oriented output, benchmark JSON, or SARIF. `--json` and `--sarif` are mutually exclusive. |
-| `--data-dir <PATH>` | Override `SEKIWAKE_HOME` or the default `~/.sekiwake` directory. |
+| `--data-dir <PATH>` | Override `SEKIWAKE_HOME` or the default `~/.sekiwake` directory. Every command that uses saved runs takes it. |
 
 ## Development
 

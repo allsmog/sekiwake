@@ -1,10 +1,18 @@
 use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use rusqlite::params;
 
+use crate::governance::redact_secrets;
 use crate::investigation::TokenUsage;
-use crate::platform::Store;
-use crate::surface::{SymbolIndex, dir_coverage_summary_ranked, hub_files_summary_ranked};
+use crate::platform::{INTERRUPTED_REASON, Store, settle_interrupted_run};
+use crate::surface::{
+    SymbolIndex, dir_coverage_summary_ranked, find_git_dir, hub_files_summary_ranked,
+};
 
 /// Normalizes an intent direction summary by lowercasing, collapsing digits,
 /// and stripping punctuation so semantically identical rewordings match.
@@ -114,11 +122,25 @@ pub(crate) fn init_run_graph(
     provider: &str,
     limit_turns: u64,
 ) -> Result<(i64, i64), String> {
-    store.with_conn(|conn| {
+    store.with_tx(|conn| {
+        let repo_path: String = conn
+            .query_row(
+                "SELECT repo_path FROM targets WHERE id = ?1",
+                [target_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("read target path failed: {e}"))?;
         conn.execute(
-            "INSERT INTO runs(target_id, goal, model, provider, limit_turns)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![target_id, goal, model_id, provider, limit_turns as i64],
+            "INSERT INTO runs(target_id, goal, model, provider, limit_turns, commit_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                target_id,
+                goal,
+                model_id,
+                provider,
+                limit_turns as i64,
+                head_commit(Path::new(&repo_path)).unwrap_or_default()
+            ],
         )
         .map_err(|e| format!("insert run failed: {e}"))?;
         let run_id = conn.last_insert_rowid();
@@ -132,8 +154,8 @@ pub(crate) fn init_run_graph(
 
         let goal_payload = serde_json::json!({ "goal": goal }).to_string();
         conn.execute(
-            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
-             VALUES (?1, 'goal', 'open', 'planner', ?2)",
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload, last_heartbeat_at)
+             VALUES (?1, 'goal', 'open', 'planner', ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
             params![run_id, goal_payload],
         )
         .map_err(|e| format!("insert goal node failed: {e}"))?;
@@ -155,6 +177,134 @@ pub(crate) fn init_run_graph(
     })
 }
 
+/// Writes the totals of a run in progress. `spend` is read under the store lock, so a slower
+/// writer cannot put back older totals. A NULL cost means a model used in the run has no
+/// verified price.
+pub(crate) fn save_run_spend(
+    store: &Store,
+    run_id: i64,
+    spend: impl FnOnce() -> (TokenUsage, Option<f64>),
+) -> Result<(), String> {
+    store.with_conn(|conn| {
+        let (usage, cost_usd) = spend();
+        conn.execute(
+            "UPDATE runs
+             SET input_tokens = ?2, output_tokens = ?3, cache_read_tokens = ?4,
+                 cache_write_tokens = ?5, cost_usd = ?6
+             WHERE id = ?1 AND status = 'running'",
+            params![
+                run_id,
+                usage.input_tokens as i64,
+                usage.output_tokens as i64,
+                usage.cache_read_tokens as i64,
+                usage.cache_write_tokens as i64,
+                cost_usd
+            ],
+        )
+        .map_err(|e| format!("save run spend failed: {e}"))?;
+        Ok(())
+    })
+}
+
+/// Commit checked out at `repo_path`, read straight from the .git files because the target
+/// is untrusted and running git would honor its config. `None` when there is no readable commit.
+fn head_commit(repo_path: &Path) -> Option<String> {
+    let read = |p: PathBuf| {
+        let meta = fs::metadata(&p).ok()?;
+        (meta.is_file() && meta.len() < 64 << 20)
+            .then(|| fs::read_to_string(p).ok())
+            .flatten()
+    };
+    let (_, git_dir) = find_git_dir(repo_path)?;
+    let head = read(git_dir.join("HEAD"))?;
+    let commit = match head.trim().strip_prefix("ref:").map(str::trim) {
+        None => head.trim().to_owned(),
+        Some(name) if !name.starts_with("refs/") || name.contains("..") => return None,
+        Some(name) => {
+            let common = match read(git_dir.join("commondir")) {
+                Some(rel) => git_dir.join(rel.trim()),
+                None => git_dir,
+            };
+            match read(common.join(name)) {
+                Some(sha) => sha.trim().to_owned(),
+                None => read(common.join("packed-refs"))?
+                    .lines()
+                    .filter_map(|l| l.split_once(' '))
+                    .find(|(_, r)| *r == name)?
+                    .0
+                    .to_owned(),
+            }
+        }
+    };
+    (matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(commit)
+}
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Tells other processes that this run is alive, from a thread so that long blocking work
+/// cannot starve it. Dropping it before `finish_run` settles the run as interrupted.
+pub(crate) struct RunHeartbeat {
+    store: Store,
+    run_id: i64,
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RunHeartbeat {
+    pub(crate) fn start(store: &Store, run_id: i64, goal_node_id: i64) -> Self {
+        Self::every(HEARTBEAT_INTERVAL, store, run_id, goal_node_id)
+    }
+
+    fn every(interval: Duration, store: &Store, run_id: i64, goal_node_id: i64) -> Self {
+        let (stop, stopped) = channel();
+        let beat_store = store.clone();
+        let thread = std::thread::spawn(move || {
+            while stopped.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+                // A busy database is retried at the next beat.
+                let _ = beat(&beat_store, run_id, goal_node_id);
+            }
+        });
+        Self {
+            store: store.clone(),
+            run_id,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for RunHeartbeat {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = self
+            .store
+            .with_tx(|conn| settle_interrupted_run(conn, self.run_id).map_err(|e| e.to_string()));
+    }
+}
+
+fn beat(store: &Store, run_id: i64, goal_node_id: i64) -> Result<(), String> {
+    store.with_tx(|conn| {
+        conn.execute(
+            "UPDATE exploration_nodes SET last_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1",
+            [goal_node_id],
+        )
+        .map_err(|e| e.to_string())?;
+        // The machine may have slept long enough for another process to settle this run.
+        conn.execute(
+            "UPDATE runs SET status = 'running', stop_reason = '', finished_at = NULL
+             WHERE id = ?1 AND status = 'stopped' AND stop_reason = ?2",
+            params![run_id, INTERRUPTED_REASON],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
 pub(crate) fn finish_run(
     store: &Store,
     run_id: i64,
@@ -163,7 +313,7 @@ pub(crate) fn finish_run(
     stop_reason: &str,
     usage: TokenUsage,
 ) -> Result<(), String> {
-    store.with_conn(|conn| {
+    store.with_tx(|conn| {
         conn.execute(
             "UPDATE runs
              SET status = ?1, stop_reason = ?2,
@@ -182,6 +332,14 @@ pub(crate) fn finish_run(
             ],
         )
         .map_err(|e| format!("update run failed: {e}"))?;
+        // A worker that crashed could not settle its own intent.
+        conn.execute(
+            "UPDATE exploration_nodes
+             SET state = 'stopped', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE run_id = ?1 AND kind = 'intent' AND state = 'running'",
+            [run_id],
+        )
+        .map_err(|e| format!("settle intents failed: {e}"))?;
         if status == "completed" {
             conn.execute(
                 "UPDATE exploration_nodes SET state = 'met', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -189,6 +347,207 @@ pub(crate) fn finish_run(
                 params![goal_node_id],
             )
             .map_err(|e| format!("update goal node failed: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// How a finished run is reported: its status, and the one message the user sees
+/// when work was lost.
+pub(crate) struct RunOutcome {
+    pub status: &'static str,
+    pub message: Option<String>,
+}
+
+pub(crate) const RETRY_HINT: &str =
+    "Check the API key, model name, and provider status, then run the same command again.";
+
+/// Records that a whole step of the run failed, so `settle_run` counts it.
+pub(crate) fn log_step_error(store: &Store, run_id: i64, goal_node_id: i64, step: &str, err: &str) {
+    let _ = log_activity(
+        store,
+        run_id,
+        goal_node_id,
+        "core",
+        "step_error",
+        step,
+        "",
+        true,
+        err,
+    );
+}
+
+/// Ends a run whose workers have all returned. The status comes from the recorded
+/// work: `completed` only when nothing was lost, `failed` when work was lost and
+/// nothing usable came out, `partial` otherwise.
+pub(crate) fn settle_run(
+    store: &Store,
+    run_id: i64,
+    goal_node_id: i64,
+    stop_reason: &str,
+    limit: Option<&str>,
+    usage: TokenUsage,
+) -> Result<RunOutcome, String> {
+    let (lost, nothing_worked, first_error) = store.with_conn(|conn| {
+        // A worker that died without reporting back is still marked running.
+        conn.execute(
+            "UPDATE exploration_nodes SET state = 'blocked'
+             WHERE run_id = ?1 AND kind = 'intent' AND state = 'running'",
+            [run_id],
+        )
+        .map_err(|e| format!("settle intents failed: {e}"))?;
+        let count = |sql: &str| -> Result<i64, String> {
+            conn.query_row(sql, [run_id], |r| r.get(0))
+                .map_err(|e| format!("count run work failed: {e}"))
+        };
+        let intents =
+            "SELECT COUNT(*) FROM exploration_nodes WHERE run_id = ?1 AND kind = 'intent'";
+        let blocked = count(&format!("{intents} AND state = 'blocked'"))?;
+        let unstarted = count(&format!("{intents} AND state = 'open'"))?;
+        let worked = count(&format!("{intents} AND state IN ('done','exhausted')"))?;
+        let batches = "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'sweep_batch'";
+        let swept = count(&format!("{batches} AND is_error = 0"))?;
+        let unswept = count(&format!("{batches} AND is_error = 1"))?;
+        let findings = count("SELECT COUNT(*) FROM findings WHERE run_id = ?1")?;
+
+        let mut lost = Vec::new();
+        if blocked > 0 {
+            lost.push(format!("{blocked} of {} checks failed", blocked + worked));
+        }
+        let timed_out = count(
+            "SELECT COUNT(*) FROM activity
+             WHERE run_id = ?1 AND kind = 'worker_stop' AND tool = 'time_limit'",
+        )?;
+        if timed_out > 0 {
+            lost.push(format!(
+                "{timed_out} of {} checks ran out of time",
+                blocked + worked
+            ));
+        }
+        if unswept > 0 {
+            lost.push(format!(
+                "{unswept} of {} sweep batches failed",
+                unswept + swept
+            ));
+        }
+        let mut st = conn
+            .prepare(
+                "SELECT DISTINCT CASE kind WHEN 'planner_error' THEN 'planning'
+                                           WHEN 'outlier_matrix' THEN 'guard comparison'
+                                           ELSE tool END
+                 FROM activity
+                 WHERE run_id = ?1 AND is_error = 1
+                   AND kind IN ('step_error','planner_error','outlier_matrix')",
+            )
+            .map_err(|e| format!("query failed steps failed: {e}"))?;
+        let steps = st
+            .query_map([run_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("map failed steps failed: {e}"))?;
+        lost.extend(steps.flatten().map(|step| format!("{step} failed")));
+        if unstarted > 0 {
+            lost.push(format!("{unstarted} planned checks never started"));
+        }
+        let first_error: Option<String> = conn
+            .query_row(
+                "SELECT detail FROM activity
+                 WHERE run_id = ?1 AND is_error = 1
+                   AND kind IN ('worker_error','worker_stop','sweep_batch','step_error',
+                                'planner_error','outlier_matrix')
+                 ORDER BY id LIMIT 1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let nothing_worked = blocked + unswept > 0 && worked + swept + findings == 0;
+        Ok((lost, nothing_worked, first_error))
+    })?;
+
+    let limit_hit = stop_reason == "budget_exhausted";
+    let limit = limit.unwrap_or("raise the limit to cover more");
+    if lost.is_empty() && !limit_hit {
+        finish_run(store, run_id, goal_node_id, "completed", stop_reason, usage)?;
+        return Ok(RunOutcome {
+            status: "completed",
+            message: None,
+        });
+    }
+    let mut what = lost.join(", ");
+    if let Some(err) = &first_error {
+        let short: String = err.chars().take(300).collect();
+        what.push_str(&format!(" (first error: {short})"));
+    }
+    let (status, saved_reason, message) = if nothing_worked {
+        let message = format!("run #{run_id} produced no results: {what}. {RETRY_HINT}");
+        ("failed", message.clone(), message)
+    } else {
+        let (saved_reason, why) = match (limit_hit, what.is_empty()) {
+            (true, true) => (
+                format!("{stop_reason}: {limit}"),
+                format!("the limit was reached: {limit}"),
+            ),
+            (true, false) => (
+                format!("{stop_reason}: {limit}; {what}"),
+                format!("{what}, and the limit was reached: {limit}"),
+            ),
+            (false, _) => (format!("{stop_reason}; {what}"), what),
+        };
+        let next = if limit_hit {
+            ""
+        } else {
+            " Run the same command again to retry."
+        };
+        let message =
+            format!("run #{run_id} is incomplete: {why}. Findings recorded so far are kept.{next}");
+        ("partial", saved_reason, message)
+    };
+    finish_run(store, run_id, goal_node_id, status, &saved_reason, usage)?;
+    Ok(RunOutcome {
+        status,
+        message: Some(message),
+    })
+}
+
+/// Closes a run that is still marked running, along with its unfinished intents.
+/// A run that already ended keeps its status, except that the real ending replaces the
+/// generic interruption `RunHeartbeat` records when it is dropped. Usage never goes down.
+pub(crate) fn close_open_run(
+    store: &Store,
+    run_id: i64,
+    status: &str,
+    stop_reason: &str,
+    usage: TokenUsage,
+) -> Result<(), String> {
+    store.with_conn(|conn| {
+        let closed = conn
+            .execute(
+                "UPDATE runs
+                 SET status = ?1, stop_reason = ?2,
+                     input_tokens = MAX(input_tokens, ?3),
+                     output_tokens = MAX(output_tokens, ?4),
+                     cache_read_tokens = MAX(COALESCE(cache_read_tokens, 0), ?5),
+                     cache_write_tokens = MAX(COALESCE(cache_write_tokens, 0), ?6),
+                     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?7 AND (status = 'running'
+                     OR (status = 'stopped' AND stop_reason = ?8))",
+                params![
+                    status,
+                    stop_reason,
+                    usage.input_tokens as i64,
+                    usage.output_tokens as i64,
+                    usage.cache_read_tokens as i64,
+                    usage.cache_write_tokens as i64,
+                    run_id,
+                    INTERRUPTED_REASON
+                ],
+            )
+            .map_err(|e| format!("close run failed: {e}"))?;
+        if closed > 0 {
+            conn.execute(
+                "UPDATE exploration_nodes SET state = 'stopped'
+                 WHERE run_id = ?1 AND kind = 'intent' AND state IN ('open','running')",
+                [run_id],
+            )
+            .map_err(|e| format!("close intents failed: {e}"))?;
         }
         Ok(())
     })
@@ -228,7 +587,7 @@ fn insert_intent_inner(
     payload: &str,
     check_semantic_dup: bool,
 ) -> Result<i64, String> {
-    store.with_conn(|conn| {
+    store.with_tx(|conn| {
         let dup: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM exploration_nodes
@@ -274,11 +633,18 @@ fn insert_intent_inner(
         )
         .map_err(|e| format!("insert intent failed: {e}"))?;
         let id = conn.last_insert_rowid();
-        let _ = conn.execute(
+        match conn.execute(
             "INSERT OR IGNORE INTO exploration_edges(run_id, src_id, dst_id, rel)
              VALUES (?1, ?2, ?3, ?4)",
             params![run_id, src_id, id, rel],
-        );
+        ) {
+            // The planner model may name a node that does not exist; keep the intent anyway.
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {}
+            other => {
+                other.map_err(|e| format!("insert intent edge failed: {e}"))?;
+            }
+        }
         Ok(id)
     })
 }
@@ -309,7 +675,7 @@ pub(crate) fn insert_fact(
     state: &str,
     payload: &str,
 ) -> Result<i64, String> {
-    store.with_conn(|conn| {
+    store.with_tx(|conn| {
         conn.execute(
             "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
              VALUES (?1, 'fact', ?2, ?3, ?4)",
@@ -334,7 +700,7 @@ pub(crate) fn insert_digest(
     owner: &str,
     payload: &str,
 ) -> Result<i64, String> {
-    store.with_conn(|conn| {
+    store.with_tx(|conn| {
         conn.execute(
             "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
              VALUES (?1, 'digest', 'active', ?2, ?3)",
@@ -378,6 +744,28 @@ pub(crate) fn log_activity(
     )
 }
 
+/// Stores one line about work a cap or the diff scope left out of this run.
+pub(crate) fn log_skipped(store: &Store, run_id: i64, node_id: i64, what: &str) {
+    let _ = log_activity(
+        store, run_id, node_id, "core", "skipped", "", "", false, what,
+    );
+}
+
+pub(crate) fn skipped_work(store: &Store, run_id: i64) -> Result<Vec<String>, String> {
+    store.with_conn(|conn| {
+        let mut st = conn
+            .prepare(
+                "SELECT detail FROM activity WHERE run_id = ?1 AND kind = 'skipped' ORDER BY id",
+            )
+            .map_err(|e| format!("query skipped work failed: {e}"))?;
+        let rows = st
+            .query_map([run_id], |r| r.get(0))
+            .map_err(|e| format!("map skipped work failed: {e}"))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| format!("decode skipped work failed: {e}"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn log_activity_with_usage(
     store: &Store,
@@ -391,8 +779,10 @@ pub(crate) fn log_activity_with_usage(
     detail: &str,
     usage: TokenUsage,
 ) -> Result<(), String> {
+    // Every activity row passes here, whatever step wrote it.
+    let detail = redact_secrets(detail);
     let summary: String = detail.chars().take(240).collect();
-    store.with_conn(|conn| {
+    store.with_tx(|conn| {
         conn.execute(
             "INSERT INTO activity(
                  run_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail,
@@ -503,13 +893,31 @@ pub(crate) fn build_graph_overview(
             // Cold-node folding: fold older settled intents beyond the 14 most recent.
             let mut intent_lines = Vec::new();
             if all_intents.len() > 14 {
-                let folded_count = all_intents.len() - 14;
+                let older = &all_intents[..all_intents.len() - 14];
+                let done = older.iter().filter(|(_, s, _, _)| s == "done").count();
                 intent_lines.push(format!(
-                    "- [cold digest] {folded_count} older settled intents folded (already completed)"
+                    "- [cold digest] {} older intents folded ({done} completed)",
+                    older.len()
                 ));
+                for (id, state, summary, scope) in older
+                    .iter()
+                    .filter(|(_, s, _, _)| s == "exhausted" || s == "blocked")
+                    .take(8)
+                {
+                    intent_lines.push(format!("- intent #{id} [{state}]: {summary} (scope: {scope})"));
+                }
             }
             for (id, state, summary, scope) in all_intents.iter().rev().take(14).rev() {
                 intent_lines.push(format!("- intent #{id} [{state}]: {summary} (scope: {scope})"));
+            }
+            if all_intents
+                .iter()
+                .any(|(_, s, _, _)| s == "exhausted" || s == "blocked")
+            {
+                intent_lines.push(
+                    "Note: [exhausted] ran out of turns and [blocked] stopped on an error, so neither one is covered. Try a narrower scope or a different angle."
+                        .to_owned(),
+                );
             }
 
             // Extract open blindspots (scoped negative observations with untested_dimensions)
@@ -765,4 +1173,53 @@ pub(crate) fn build_worker_projection(
         parts.push(format!("Prior facts in scope:\n{}", facts.join("\n")));
     }
     Ok(parts.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_keeps_a_run_alive_and_restores_one_settled_while_it_slept() {
+        let dir = std::env::temp_dir().join(format!("sekiwake-heartbeat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let goal_id = store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "INSERT INTO targets(name, repo_path) VALUES ('t', '/nonexistent');
+                     INSERT INTO runs(target_id, goal, model, provider) VALUES (1, 'g', 'm', 'p');
+                     INSERT INTO exploration_nodes(run_id, kind, last_heartbeat_at)
+                     VALUES (1, 'goal', '2026-01-01T00:00:00.000Z');",
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        let status = || {
+            store
+                .with_conn(|c| {
+                    c.query_row("SELECT status FROM runs", [], |r| r.get::<_, String>(0))
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+
+        // Another process sees the old heartbeat and settles the run.
+        Store::open(&dir).unwrap();
+        assert_eq!(status(), "stopped");
+
+        let heartbeat = RunHeartbeat::every(Duration::from_millis(5), &store, 1, goal_id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while status() != "running" {
+            assert!(std::time::Instant::now() < deadline, "run was not restored");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Store::open(&dir).unwrap();
+        assert_eq!(status(), "running");
+
+        drop(heartbeat);
+        assert_eq!(status(), "stopped");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use strands::hooks::{AfterToolCallEvent, BeforeToolCallEvent};
 use strands::types::ToolResultContent;
 use strands::{Agent, AgentResult};
 
-use crate::governance::{confine_path, frame_untrusted};
+use crate::finding::FindingRecord;
+use crate::governance::{
+    confine_indexed, confine_path, frame_untrusted, redact_json, redact_secrets,
+};
+use crate::investigation::budget::split_usage;
 use crate::investigation::repo::log_activity;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -23,12 +27,7 @@ const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) fn extract_usage(res: &AgentResult) -> TokenUsage {
     res.metrics()
-        .map(|m| TokenUsage {
-            input_tokens: m.accumulated_usage.input_tokens,
-            output_tokens: m.accumulated_usage.output_tokens,
-            cache_read_tokens: m.accumulated_usage.cache_read_input_tokens.unwrap_or(0),
-            cache_write_tokens: m.accumulated_usage.cache_write_input_tokens.unwrap_or(0),
-        })
+        .map(|m| split_usage(&m.accumulated_usage))
         .unwrap_or_default()
 }
 
@@ -45,7 +44,7 @@ pub(crate) fn attach_activity_hooks(
     let worker_before = worker.to_owned();
     agent.add_hook(move |ev: &mut BeforeToolCallEvent| {
         let tu = ev.tool_use();
-        let detail = tu.input.to_string();
+        let detail = redact_json(&tu.input).to_string();
         let _ = log_activity(
             &store_before,
             run_id,
@@ -98,7 +97,7 @@ pub(crate) fn attach_activity_hooks(
             &tu.name,
             &tu.tool_use_id,
             is_err,
-            &err_detail,
+            &redact_secrets(&err_detail),
         );
     });
 }
@@ -165,14 +164,59 @@ pub(crate) fn attach_fail_loop_guard(agent: &mut Agent) {
     });
 }
 
+/// Resolves a repository path only when this run indexed it. Ignored and hidden
+/// files (`.env`, `.git/config`, private keys) must never reach the model
+/// provider or the database, however the model spells the path.
+pub(crate) fn indexed_path(
+    repo_root: &Path,
+    files: &[String],
+    file_path: &str,
+) -> Result<PathBuf, String> {
+    let abs = confine_path(repo_root, file_path)?;
+    let root = confine_path(repo_root, "")?;
+    let rel = abs.strip_prefix(&root).unwrap_or(&abs).to_string_lossy();
+    if files.iter().any(|f| *f == rel) {
+        return Ok(abs);
+    }
+    Err(format!(
+        "'{file_path}' is not in the file index for this run (ignored by .gitignore, in a hidden directory, or not a regular file). \
+         It may hold local secrets, so it stays on this machine. Use a path shown by a file listing or a search."
+    ))
+}
+
+/// A finding as prompt text. Its words and its path come from the repository or from
+/// a model that read it, so all of them stay inside one frame.
+pub(crate) fn frame_finding(nonce: &str, f: &FindingRecord) -> String {
+    let body = format!(
+        "Class: {}\nTitle: {}\nLocation: {}:{}-{}\nSummary: {}\nCounterevidence: {}",
+        f.vuln_class, f.name, f.file_path, f.line_start, f.line_end, f.summary, f.counterevidence
+    );
+    let framed = frame_untrusted(nonce, "finding", &body);
+    format!("Finding #{} [{}]\n{framed}", f.id, f.severity)
+}
+
 pub(crate) fn read_repo_slice(
     repo_root: &Path,
+    files: &[String],
     file_path: &str,
     line_start: Option<u32>,
     line_end: Option<u32>,
     nonce: &str,
 ) -> Result<String, String> {
-    let abs = confine_path(repo_root, file_path)?;
+    read_repo_lines(repo_root, files, file_path, line_start, line_end, nonce).map(|(text, _)| text)
+}
+
+/// `read_repo_slice`, plus the lines it returned after truncation as `(path, first, last)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_repo_lines(
+    repo_root: &Path,
+    files: &[String],
+    file_path: &str,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    nonce: &str,
+) -> Result<(String, Option<(String, i64, i64)>), String> {
+    let abs = indexed_path(repo_root, files, file_path)?;
     let content = fs::read_to_string(&abs).map_err(|e| format!("cannot read {file_path}: {e}"))?;
     let lines: Vec<&str> = content.lines().collect();
     let start = line_start.unwrap_or(1).max(1) as usize;
@@ -182,17 +226,26 @@ pub(crate) fn read_repo_slice(
         .max(start)
         .min(lines.len());
     let mut out = String::new();
+    let mut last = 0;
     if start <= lines.len() && start <= end {
         for (idx, line) in lines[start - 1..end].iter().enumerate() {
             use std::fmt::Write as _;
             let _ = writeln!(&mut out, "{}: {line}", start + idx);
+            last = start + idx;
             if out.len() >= MAX_READ_BYTES {
                 out.push_str("\n[truncated]");
                 break;
             }
         }
     }
-    Ok(frame_untrusted(nonce, file_path, &out))
+    let rel = repo_root
+        .canonicalize()
+        .ok()
+        .and_then(|root| Some(abs.strip_prefix(root).ok()?.to_string_lossy().into_owned()));
+    let read = rel
+        .filter(|_| last > 0)
+        .map(|rel| (rel.replace('\\', "/"), start as i64, last as i64));
+    Ok((frame_untrusted(nonce, file_path, &out), read))
 }
 
 pub(crate) fn read_spill_slice(
@@ -312,7 +365,7 @@ pub(crate) fn run_text_search(
             continue;
         }
         files_scanned += 1;
-        let Ok(abs) = confine_path(repo_root, rel) else {
+        let Ok(abs) = confine_indexed(repo_root, rel) else {
             continue;
         };
         let Ok(meta) = fs::metadata(&abs) else {

@@ -1,4 +1,5 @@
 mod evidence;
+mod identity;
 mod proof;
 mod quality;
 mod repo;
@@ -9,19 +10,23 @@ use std::path::Path;
 
 use serde::Serialize;
 
+pub(crate) use identity::{GENERAL_CLASS, class_key, classify};
 pub use proof::{
-    DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofOracle, ProofRunResult, ProofSpec, SessionStep,
-    commit_http_proof, execute_and_judge_proof, extract_session_credentials, populate_jwt_session,
-    replay_saved_proof,
+    DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec,
+    SessionStep, assert_fixed_proofs, commit_http_proof, execute_and_judge_proof,
+    extract_session_credentials, load_saved_proof, populate_jwt_session, replay_saved_proof,
 };
+pub(crate) use proof::{base_handle, load_saved_twin_proofs, worst_replay};
 pub use quality::{FindingQuality, evaluate_finding_quality};
 pub use repo::{
     VerificationInput, apply_verification, list_findings, list_findings_detailed, record_finding,
     record_verification, update_finding_status,
 };
+pub(crate) use report::read_blob_preview;
 pub use report::{
-    format_quality_badge, to_html_report, to_judge_findings, to_judge_findings_with_store,
-    to_markdown_report,
+    HttpExchange, ProofDetail, REPORT_CSP, SavedSpec, TwinLog, format_quality_badge,
+    load_proof_detail, to_html_report, to_judge_findings, to_judge_findings_with_store,
+    to_markdown_finding, to_markdown_report,
 };
 pub use sarif::to_sarif_json;
 
@@ -51,6 +56,10 @@ pub struct DetailedFinding {
     pub line_start: i64,
     pub line_end: i64,
     pub blob_sha256: String,
+    /// Enclosing function or route of the evidence, empty when unknown.
+    pub scope: String,
+    /// Earlier finding in this run that looks like the same root cause.
+    pub possible_duplicate_of: Option<i64>,
     pub code_slice: String,
     pub report_md: String,
     pub created_at: String,

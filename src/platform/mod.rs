@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 pub use blobs::hex_sha256;
 pub use db::Store;
+pub(crate) use db::{INTERRUPTED_REASON, settle_interrupted_run};
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
     if let Ok(dir) = std::env::var("SEKIWAKE_HOME")

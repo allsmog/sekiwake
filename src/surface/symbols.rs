@@ -5,14 +5,16 @@ use std::path::Path;
 use ast_grep_core::{Language, Node, tree_sitter::StrDoc};
 use ast_grep_language::{LanguageExt, SupportLang};
 
-use crate::governance::confine_path;
-use crate::surface::{is_in_submodule, is_low_priority_path};
+use crate::governance::confine_indexed;
+use crate::surface::{DiffScope, is_in_submodule, is_low_priority_path};
 
 const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_DEF_RESULTS: usize = 6;
 const MAX_DEF_BODY_LINES: usize = 55;
 const MAX_CALLER_RESULTS: usize = 40;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+/// A name defined in more files than this is too ambiguous to link two files.
+const MAX_NEIGHBOR_DEF_FILES: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct SymbolDef {
@@ -88,7 +90,7 @@ impl SymbolIndex {
             let Some(lang) = resolve_lang(rel, repo_has_cpp) else {
                 continue;
             };
-            let Ok(abs) = confine_path(repo_root, rel) else {
+            let Ok(abs) = confine_indexed(repo_root, rel) else {
                 continue;
             };
             let Ok(meta) = fs::metadata(&abs) else {
@@ -272,6 +274,28 @@ impl SymbolIndex {
         idx
     }
 
+    /// Resolves the changed files' direct callers and callees by symbol name.
+    pub fn diff_scope(&self, changed: &[String]) -> DiffScope {
+        let changed: HashSet<String> = changed.iter().cloned().collect();
+        let mut neighbors = HashSet::new();
+        for (name, calls) in &self.calls_by_name {
+            let Some(defs) = self.defs_by_name.get(name) else {
+                continue;
+            };
+            let def_files: HashSet<&String> = defs.iter().map(|d| &d.file_path).collect();
+            if def_files.len() > MAX_NEIGHBOR_DEF_FILES {
+                continue;
+            }
+            if def_files.iter().any(|f| changed.contains(*f)) {
+                neighbors.extend(calls.iter().map(|c| c.file_path.clone()));
+            } else if calls.iter().any(|c| changed.contains(&c.file_path)) {
+                neighbors.extend(def_files.into_iter().cloned());
+            }
+        }
+        neighbors.retain(|f| !changed.contains(f));
+        DiffScope { changed, neighbors }
+    }
+
     pub fn file_score(&self, rel: &str) -> u64 {
         self.file_scores.get(rel).copied().unwrap_or(0)
     }
@@ -438,7 +462,7 @@ impl SymbolIndex {
                 break;
             }
             out.push_str(&header);
-            if let Ok(abs) = confine_path(repo_root, &d.file_path)
+            if let Ok(abs) = confine_indexed(repo_root, &d.file_path)
                 && let Ok(text) = fs::read_to_string(&abs)
             {
                 let lines: Vec<&str> = text.lines().collect();
@@ -498,6 +522,11 @@ fn resolve_lang(rel: &str, repo_has_cpp: bool) -> Option<SupportLang> {
         return Some(SupportLang::Cpp);
     }
     SupportLang::from_path(rel)
+}
+
+/// True for paths in a language the symbol index parses (no markup or data formats).
+pub(crate) fn is_code_file(rel: &str) -> bool {
+    resolve_lang(rel, false).is_some()
 }
 
 fn is_minified_source(src: &str) -> bool {
@@ -811,5 +840,153 @@ fn compact_snippet(text: &str, max_chars: usize) -> String {
         format!("{taken}...")
     } else {
         taken
+    }
+}
+
+/// Names the function or route that encloses a line range, such as
+/// `Vault.withdraw` or `get /admin/users`. Empty when the range belongs to no
+/// single function or route, or the language is not supported.
+pub fn enclosing_scope(rel: &str, src: &str, line_start: usize, line_end: usize) -> String {
+    let Some(lang) = resolve_lang(rel, true) else {
+        return String::new();
+    };
+    if src.len() as u64 > MAX_INDEX_FILE_BYTES || is_minified_source(src) {
+        return String::new();
+    }
+    let mut scopes = Vec::new();
+    collect_scopes(lang.ast_grep(src).root(), "", false, &mut scopes);
+    let mut best: Option<&(String, usize, usize)> = None;
+    for s in &scopes {
+        if s.1 <= line_start && s.2 >= line_end && best.is_none_or(|b| s.2 - s.1 <= b.2 - b.1) {
+            best = Some(s);
+        }
+    }
+    if let Some((name, _, _)) = best {
+        return name.clone();
+    }
+    // The range may start above the function, on a comment or an attribute. That is
+    // still one function, unless the range also touches a second one.
+    let mut touched = scopes
+        .iter()
+        .filter(|s| s.1 <= line_end && s.2 >= line_start);
+    match touched.next() {
+        Some(outer) if touched.all(|s| s.1 >= outer.1 && s.2 <= outer.2) => outer.0.clone(),
+        _ => String::new(),
+    }
+}
+
+fn collect_scopes(
+    node: Node<'_, StrDoc<SupportLang>>,
+    parent: &str,
+    in_callable: bool,
+    out: &mut Vec<(String, usize, usize)>,
+) {
+    let kind = node.kind();
+    let found = match extract_definition(&node, &kind) {
+        Some((name, "fn" | "method" | "export")) => Some((name, true)),
+        Some((name, "class")) => Some((name, false)),
+        Some(_) => None,
+        None => extract_unindexed_scope(&node, &kind, in_callable),
+    };
+    let mut scope = parent.to_owned();
+    let mut callable = in_callable;
+    if let Some((name, is_callable)) = found {
+        let full = if parent.is_empty() {
+            name
+        } else {
+            format!("{parent}.{name}")
+        };
+        if is_callable {
+            let (start, end) = (node.start_pos().line() + 1, node.end_pos().line() + 1);
+            out.push((full.clone(), start, end));
+        }
+        // A decorated definition names its child, which adds the name itself.
+        if kind != "decorated_definition" {
+            scope = full;
+            callable |= is_callable;
+        }
+    }
+    for child in node.children() {
+        collect_scopes(child, &scope, callable, out);
+    }
+}
+
+/// Scopes that matter for finding identity but are not symbols anyone looks up:
+/// route registrations, wrapped handlers, constructors, and default exports.
+fn extract_unindexed_scope(
+    node: &Node<'_, StrDoc<SupportLang>>,
+    kind: &str,
+    in_callable: bool,
+) -> Option<(String, bool)> {
+    let is_fn = |n: &Node<'_, StrDoc<SupportLang>>| {
+        matches!(
+            n.kind().as_ref(),
+            "arrow_function" | "function_expression" | "function"
+        )
+    };
+    match kind {
+        "decorated_definition" => {
+            let inner = node.field("definition")?;
+            let (name, def_kind) = extract_definition(&inner, &inner.kind())?;
+            Some((name, def_kind == "fn"))
+        }
+        "impl_item" => Some((compact_snippet(&node.field("type")?.text(), 80), false)),
+        "constructor_declaration" | "constructor_definition" => {
+            Some(("constructor".to_owned(), true))
+        }
+        "fallback_receive_definition" => Some(("receive".to_owned(), true)),
+        "variable_declarator" if !in_callable => {
+            let value = node.field("value")?;
+            let wraps_fn = value.field("arguments")?.children().any(|a| is_fn(&a));
+            let name = node.field("name")?.text().trim().to_owned();
+            (wraps_fn && is_valid_ident(&name)).then_some((name, true))
+        }
+        "assignment_expression" => (node.field("left")?.text() == "module.exports"
+            && is_fn(&node.field("right")?))
+        .then(|| ("module.exports".to_owned(), true)),
+        "export_statement" => is_fn(&node.field("value")?).then(|| ("default".to_owned(), true)),
+        "call_expression"
+        | "call"
+        | "method_invocation"
+        | "member_call_expression"
+        | "scoped_call_expression" => {
+            let callee = node
+                .field("function")
+                .or_else(|| node.field("name"))
+                .or_else(|| node.field("method"))?
+                .text()
+                .to_ascii_lowercase();
+            let verb = callee.rsplit(['.', ':', '>']).next()?.trim();
+            if !matches!(
+                verb,
+                "get"
+                    | "post"
+                    | "put"
+                    | "patch"
+                    | "delete"
+                    | "head"
+                    | "options"
+                    | "all"
+                    | "any"
+                    | "use"
+                    | "match"
+                    | "route"
+                    | "handle"
+                    | "handlefunc"
+            ) {
+                return None;
+            }
+            let args = node.field("arguments")?;
+            let mut named = args.children().filter(|a| a.is_named());
+            let first = named.next()?.text().trim().to_owned();
+            let path = first.trim_matches(['"', '\'', '`']);
+            let is_route = path.len() < first.len()
+                && path.contains('/')
+                && path.len() <= 120
+                && !path.contains('\n')
+                && (named.next().is_some() || node.field("block").is_some());
+            is_route.then(|| (format!("{verb} {path}"), true))
+        }
+        _ => None,
     }
 }

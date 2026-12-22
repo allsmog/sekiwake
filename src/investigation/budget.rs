@@ -1,61 +1,229 @@
-use crate::investigation::TokenUsage;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use serde::Serialize;
+use strands::hooks::{
+    AfterModelCallEvent, BeforeModelCallEvent, BeforeToolCallEvent, ModelStreamUpdateEvent,
+};
+use strands::models::Model;
+use strands::{Agent, Error, ModelStreamEvent, Usage};
+
+use crate::investigation::repo::save_run_spend;
+use crate::investigation::{LiveHandle, TokenUsage, update_live};
+use crate::platform::Store;
+
+/// Default `--limit`. Before the limit was a real counter, saved benchmark runs at the old
+/// default of 60 took 56 to 205 model turns, and up to 261 with live or twin verification.
+pub const DEFAULT_LIMIT_TURNS: u64 = 300;
 
 const WRAPUP_RESERVE_PERCENT: f64 = 0.05;
 const WRAPUP_RESERVE_MIN_TOKENS: u64 = 20_000;
 const WRAPUP_RESERVE_MIN_USD: f64 = 0.05;
+const WRAPUP_RESERVE_MIN_TURNS: u64 = 4;
 
-/// Optional hierarchical budget caps for a review run (unset = unlimited).
+/// Tools that gather more context. Inside the reserve they are refused, so the remaining
+/// turns go to saving results. The prefix keeps the fail-loop guard from counting refusals.
+const READ_TOOLS: [&str; 9] = [
+    "list_files",
+    "read_file",
+    "search_code",
+    "ast_search",
+    "find_definition",
+    "find_callers",
+    "read_spill",
+    "load_playbook",
+    "list_untested_assets",
+];
+const LIMIT_WRAPUP_PROMPT: &str = "Read/search budget reached: the run is close to its limit. Do not read or search again. \
+Save every confirmed result now with your recording or submit tools, then stop.";
+
+/// Optional caps for a review run (unset = unlimited).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunBudget {
+    pub max_turns: Option<u64>,
     pub max_tokens: Option<u64>,
     pub max_cost_usd: Option<f64>,
 }
 
-/// Shared single-source pricing estimator (per million tokens) used by both
-/// runtime hierarchical budget enforcement and the `--ui` telemetry view.
-pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> f64 {
-    estimate_cost_usd_parts(
-        model,
-        usage.input_tokens as i64,
-        usage.output_tokens as i64,
-        usage.cache_read_tokens as i64,
-        usage.cache_write_tokens as i64,
+impl RunBudget {
+    /// Refuses caps that cannot be enforced, before any work starts.
+    pub fn validate(&self, models: &[&str]) -> Result<(), String> {
+        for (flag, cap) in [
+            ("--limit", self.max_turns),
+            ("--max-tokens", self.max_tokens),
+        ] {
+            if cap == Some(0) {
+                return Err(format!(
+                    "{flag} must be above 0: pass a positive number or leave it out"
+                ));
+            }
+        }
+        let Some(cap) = self.max_cost_usd else {
+            return Ok(());
+        };
+        if !(cap.is_finite() && cap > 0.0) {
+            return Err(
+                "--max-cost must be above 0: pass a USD amount such as 1.50 or leave it out"
+                    .to_owned(),
+            );
+        }
+        match models.iter().find(|m| price_for(m).is_none()) {
+            Some(model) => Err(format!(
+                "--max-cost cannot be enforced for '{model}' because Sekiwake has no verified price for it: use --max-tokens instead, or pick a priced model such as claude-haiku-5-5"
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// USD per million tokens as (model, input, output, cache read). A five-minute cache write
+/// costs 1.25 times input on every model. Checked 2026-12-21 against
+/// https://platform.claude.com/docs/en/about-claude/pricing. OpenAI models are left out
+/// because their prices have not been verified.
+const PRICES: [(&str, f64, f64, f64); 23] = [
+    ("claude-fable-5-2", 8.0, 40.0, 0.20),
+    ("claude-mythos-5-2", 8.0, 40.0, 0.20),
+    ("claude-fable-5-1", 10.0, 50.0, 0.25),
+    ("claude-mythos-5-1", 10.0, 50.0, 0.25),
+    ("claude-fable-5", 10.0, 50.0, 1.0),
+    ("claude-mythos-5", 10.0, 50.0, 1.0),
+    ("claude-opus-5-6", 4.0, 20.0, 0.20),
+    ("claude-opus-5-5", 4.0, 20.0, 0.20),
+    ("claude-opus-5", 5.0, 25.0, 0.50),
+    ("claude-opus-4-8", 5.0, 25.0, 0.50),
+    ("claude-opus-4-7", 5.0, 25.0, 0.50),
+    ("claude-opus-4-6", 5.0, 25.0, 0.50),
+    ("claude-opus-4-5", 5.0, 25.0, 0.50),
+    ("claude-opus-4-1", 15.0, 75.0, 1.50),
+    ("claude-opus-4", 15.0, 75.0, 1.50),
+    ("claude-sonnet-5-6", 2.0, 10.0, 0.10),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+    ("claude-sonnet-5", 2.0, 10.0, 0.20),
+    ("claude-sonnet-4-6", 3.0, 15.0, 0.30),
+    ("claude-sonnet-4-5", 3.0, 15.0, 0.30),
+    ("claude-sonnet-4", 3.0, 15.0, 0.30),
+    (LONG_PROMPT_MODEL, 0.10, 0.50, 0.01),
+    ("claude-haiku-4-5", 1.0, 5.0, 0.10),
+];
+
+/// The one model priced by prompt length: every price is five times higher for a request
+/// whose prompt, cache reads and writes included, is over 100,000 tokens.
+const LONG_PROMPT_MODEL: &str = "claude-haiku-5-5";
+const LONG_PROMPT_TOKENS: u64 = 100_000;
+const LONG_PROMPT_MULTIPLIER: f64 = 5.0;
+
+/// Finds a price by exact model name, allowing a trailing `-YYYYMMDD` snapshot date.
+fn price_for(model: &str) -> Option<&'static (&'static str, f64, f64, f64)> {
+    let id = model.trim().to_ascii_lowercase();
+    let name = match id.rsplit_once('-') {
+        Some((name, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => id.as_str(),
+    };
+    PRICES.iter().find(|price| price.0 == name)
+}
+
+/// Prices summed usage at list prices, or `None` when the model has no verified price.
+/// Totals hide the size of each prompt, so for Haiku 5.5 this is the short-prompt price and
+/// can be low. A run's own cost is priced per request instead, see `BudgetTracker`.
+pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> Option<f64> {
+    let (_, input, output, cache_read) = price_for(model)?;
+    Some(
+        (usage.input_tokens as f64 * input
+            + usage.output_tokens as f64 * output
+            + usage.cache_read_tokens as f64 * cache_read
+            + usage.cache_write_tokens as f64 * input * 1.25)
+            / 1_000_000.0,
     )
 }
 
-pub fn estimate_cost_usd_parts(
-    model: &str,
-    in_tok: i64,
-    out_tok: i64,
-    cr_tok: i64,
-    cw_tok: i64,
-) -> f64 {
-    let m = model.to_ascii_lowercase();
-    let (p_in, p_out, p_cr, p_cw) = if m.contains("opus") {
-        (15.0, 75.0, 1.5, 18.75)
-    } else if m.contains("sonnet") {
-        (3.0, 15.0, 0.3, 3.75)
-    } else if m.contains("haiku") {
-        (1.0, 5.0, 0.1, 1.25)
-    } else if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") {
-        (2.5, 10.0, 0.25, 2.5)
-    } else {
-        (1.0, 5.0, 0.1, 1.25)
-    };
-    (in_tok.max(0) as f64 * p_in
-        + out_tok.max(0) as f64 * p_out
-        + cr_tok.max(0) as f64 * p_cr
-        + cw_tok.max(0) as f64 * p_cw)
-        / 1_000_000.0
+/// Prices one request, applying the long-prompt price where the model has one.
+fn request_cost_usd(model: &str, usage: TokenUsage) -> Option<f64> {
+    let long = price_for(model)?.0 == LONG_PROMPT_MODEL
+        && usage.total() - usage.output_tokens > LONG_PROMPT_TOKENS;
+    let multiplier = if long { LONG_PROMPT_MULTIPLIER } else { 1.0 };
+    estimate_usage_cost_usd(model, usage).map(|cost| cost * multiplier)
 }
 
-/// Tracks cumulative spend against a `RunBudget` while reserving a 5% wrap-up
-/// margin so exhausting budget triggers clean settlement instead of mid-flight abort.
+/// Splits provider usage into four buckets that do not overlap. OpenAI counts cached tokens
+/// inside the prompt (input plus output is the total); Anthropic reports them separately.
+pub(crate) fn split_usage(usage: &Usage) -> TokenUsage {
+    let cache_read_tokens = usage.cache_read_input_tokens.unwrap_or(0);
+    let cache_write_tokens = usage.cache_write_input_tokens.unwrap_or(0);
+    let cache_inside_input =
+        usage.total_tokens <= usage.input_tokens.saturating_add(usage.output_tokens);
+    let inside = if cache_inside_input {
+        cache_read_tokens.saturating_add(cache_write_tokens)
+    } else {
+        0
+    };
+    TokenUsage {
+        input_tokens: usage.input_tokens.saturating_sub(inside),
+        output_tokens: usage.output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Ledger {
+    usage: TokenUsage,
+    cost_usd: f64,
+    turns: u64,
+    unpriced_models: BTreeSet<String>,
+    unreported_calls: u64,
+    stopped: Option<String>,
+}
+
+/// What a run has spent, for display.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SpendSummary {
+    pub turns: u64,
+    pub max_turns: Option<u64>,
+    /// Estimate at list prices. `None` when a model used in the run has no verified price.
+    pub cost_usd: Option<f64>,
+    pub unpriced_models: Vec<String>,
+    /// Calls that failed or ended without usage. Above zero, tokens and cost are lower bounds.
+    pub unreported_calls: u64,
+    /// Why the run stopped early, when a cap stopped it.
+    pub stopped: Option<String>,
+}
+
+impl fmt::Display for SpendSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "turns: {}", self.turns)?;
+        if let Some(cap) = self.max_turns {
+            write!(f, "/{cap}")?;
+        }
+        let bound = if self.unreported_calls > 0 {
+            "at least "
+        } else {
+            ""
+        };
+        match self.cost_usd {
+            Some(cost) => write!(f, " | est. cost: {bound}${cost:.4}")?,
+            None => write!(
+                f,
+                " | est. cost: unpriced (no verified price for {})",
+                self.unpriced_models.join(", ")
+            )?,
+        }
+        if self.unreported_calls > 0 {
+            write!(f, " ({} calls reported no usage)", self.unreported_calls)?;
+        }
+        Ok(())
+    }
+}
+
+/// The one shared counter of turns, tokens, and estimated cost for a run. Clones share it.
+/// A 5% reserve is held back so agents near a cap can save results instead of being cut off.
 #[derive(Debug, Clone)]
 pub struct BudgetTracker {
     model_id: String,
     budget: RunBudget,
-    spent: TokenUsage,
+    live: Option<LiveHandle>,
+    ledger: Arc<Mutex<Ledger>>,
+    saved_run: Arc<OnceLock<(Store, i64)>>,
 }
 
 impl BudgetTracker {
@@ -63,97 +231,259 @@ impl BudgetTracker {
         Self {
             model_id: model_id.into(),
             budget,
-            spent: TokenUsage::default(),
+            live: None,
+            ledger: Arc::default(),
+            saved_run: Arc::default(),
         }
     }
 
-    pub fn record(&mut self, usage: TokenUsage) {
-        self.spent.add(usage);
+    /// Keeps the totals of `run_id` current in the store, so a killed run still shows what it
+    /// spent. This is the only writer of a run's usage and cost while the run is going.
+    pub(crate) fn save_to(&self, store: &Store, run_id: i64) {
+        let _ = self.saved_run.set((store.clone(), run_id));
+        self.save();
     }
 
-    pub fn total_tokens_spent(&self) -> u64 {
-        self.spent
-            .input_tokens
-            .saturating_add(self.spent.output_tokens)
-            .saturating_add(self.spent.cache_read_tokens)
-            .saturating_add(self.spent.cache_write_tokens)
+    fn save(&self) {
+        if let Some((store, run_id)) = self.saved_run.get() {
+            // The next call retries a failed write, and `finish_run` writes the final usage.
+            let _ = save_run_spend(store, *run_id, || (self.usage(), self.spend().cost_usd));
+        }
     }
 
-    pub fn estimated_cost_usd(&self) -> f64 {
-        estimate_usage_cost_usd(&self.model_id, self.spent)
+    /// Shows spend in the live view as each model call finishes.
+    pub(crate) fn with_live(mut self, live: Option<LiveHandle>) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// A model whose calls are counted here and priced as `model_id`.
+    pub(crate) fn meter(&self, model: Arc<dyn Model>, model_id: &str) -> MeteredModel {
+        let mut budget = self.clone();
+        budget.model_id = model_id.to_owned();
+        MeteredModel { model, budget }
+    }
+
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the usage of one model request.
+    pub fn record(&self, usage: TokenUsage) {
+        {
+            let mut ledger = self.ledger();
+            ledger.usage.add(usage);
+            match request_cost_usd(&self.model_id, usage) {
+                Some(cost) => ledger.cost_usd += cost,
+                None => {
+                    ledger.unpriced_models.insert(self.model_id.clone());
+                }
+            }
+        }
+        self.save();
+        let (usage, spend) = (self.usage(), self.spend());
+        update_live(&self.live, |s| {
+            s.usage = usage;
+            s.spend = Some(spend);
+        });
+    }
+
+    pub fn usage(&self) -> TokenUsage {
+        self.ledger().usage
+    }
+
+    pub fn spend(&self) -> SpendSummary {
+        let ledger = self.ledger();
+        SpendSummary {
+            turns: ledger.turns,
+            max_turns: self.budget.max_turns,
+            cost_usd: ledger.unpriced_models.is_empty().then_some(ledger.cost_usd),
+            unpriced_models: ledger.unpriced_models.iter().cloned().collect(),
+            unreported_calls: ledger.unreported_calls,
+            stopped: ledger.stopped.clone(),
+        }
+    }
+
+    pub fn wrapup_reserve_turns(&self) -> u64 {
+        self.budget.max_turns.map_or(0, |cap| {
+            let pct = ((cap as f64) * WRAPUP_RESERVE_PERCENT).ceil() as u64;
+            pct.max(WRAPUP_RESERVE_MIN_TURNS).min(cap / 4)
+        })
     }
 
     pub fn wrapup_reserve_tokens(&self) -> u64 {
-        match self.budget.max_tokens {
-            Some(cap) if cap > 0 => {
-                let pct = ((cap as f64) * WRAPUP_RESERVE_PERCENT).ceil() as u64;
-                pct.max(WRAPUP_RESERVE_MIN_TOKENS).min(cap / 2)
-            }
-            _ => 0,
-        }
+        self.budget.max_tokens.map_or(0, |cap| {
+            let pct = ((cap as f64) * WRAPUP_RESERVE_PERCENT).ceil() as u64;
+            pct.max(WRAPUP_RESERVE_MIN_TOKENS).min(cap / 2)
+        })
     }
 
     pub fn wrapup_reserve_cost_usd(&self) -> f64 {
-        match self.budget.max_cost_usd {
-            Some(cap) if cap > 0.0 => (cap * WRAPUP_RESERVE_PERCENT)
+        self.budget.max_cost_usd.map_or(0.0, |cap| {
+            (cap * WRAPUP_RESERVE_PERCENT)
                 .max(WRAPUP_RESERVE_MIN_USD)
-                .min(cap * 0.5),
-            _ => 0.0,
+                .min(cap * 0.5)
+        })
+    }
+
+    /// The first cap reached when `reserves` times the wrap-up reserve is held back.
+    fn reached(&self, ledger: &Ledger, reserves: u64) -> Option<String> {
+        if let Some(cap) = self.budget.max_turns
+            && ledger.turns + self.wrapup_reserve_turns() * reserves >= cap
+        {
+            return Some(format!(
+                "turn limit reached ({} of {cap} used, {} held to save results); raise --limit to review more",
+                ledger.turns,
+                self.wrapup_reserve_turns()
+            ));
+        }
+        if let Some(cap) = self.budget.max_tokens
+            && ledger.usage.total() + self.wrapup_reserve_tokens() * reserves >= cap
+        {
+            return Some(format!(
+                "token limit reached ({} of {cap} used, {} held to save results); raise --max-tokens to review more",
+                ledger.usage.total(),
+                self.wrapup_reserve_tokens()
+            ));
+        }
+        if let Some(cap) = self.budget.max_cost_usd
+            && ledger.cost_usd + self.wrapup_reserve_cost_usd() * reserves as f64 >= cap
+        {
+            return Some(format!(
+                "cost limit reached (${:.3} of ${cap:.2} used, ${:.2} held to save results); raise --max-cost to review more",
+                ledger.cost_usd,
+                self.wrapup_reserve_cost_usd()
+            ));
+        }
+        None
+    }
+
+    fn check(&self, ledger: &mut Ledger, reserves: u64) -> Result<(), String> {
+        match self.reached(ledger, reserves) {
+            Some(reason) => {
+                ledger.stopped.get_or_insert_with(|| reason.clone());
+                Err(reason)
+            }
+            None => Ok(()),
         }
     }
 
-    /// Returns `Ok(())` if the run still has spend above its wrap-up reserve to
-    /// dispatch another planner round, worker batch, sweep, or variant pass.
+    /// Returns `Ok(())` while spend is above the wrap-up reserve. Ask before every planner
+    /// round, worker, sweep batch, and verifier.
     pub fn can_dispatch_work(&self) -> Result<(), String> {
-        if let Some(cap) = self.budget.max_tokens
-            && cap > 0
-        {
-            let spent = self.total_tokens_spent();
-            let reserve = self.wrapup_reserve_tokens();
-            if spent.saturating_add(reserve) >= cap {
-                return Err(format!(
-                    "token budget reserve reached ({spent}/{cap} tokens, reserve {reserve})"
-                ));
-            }
-        }
-        if let Some(cap) = self.budget.max_cost_usd
-            && cap > 0.0
-        {
-            let spent = self.estimated_cost_usd();
-            let reserve = self.wrapup_reserve_cost_usd();
-            if spent + reserve >= cap {
-                return Err(format!(
-                    "cost budget reserve reached (${spent:.3}/${cap:.2}, reserve ${reserve:.2})"
-                ));
-            }
-        }
+        self.check(&mut self.ledger(), 1)
+    }
+
+    /// Takes one turn for a model call, or refuses it once a cap is used up. Overshoot is
+    /// bounded by the calls already in flight, because every call asks first.
+    fn start_call(&self) -> Result<(), String> {
+        let mut ledger = self.ledger();
+        self.check(&mut ledger, 0)?;
+        ledger.turns += 1;
         Ok(())
     }
 
     /// Scales down per-worker turn caps when remaining budget approaches 2x the
     /// wrap-up reserve so active workers settle cleanly instead of overshooting.
     pub fn effective_worker_turns(&self, default_turns: u64) -> u64 {
-        let mut tight = false;
-        if let Some(cap) = self.budget.max_tokens
-            && cap > 0
-        {
-            let rem = cap.saturating_sub(self.total_tokens_spent());
-            if rem <= self.wrapup_reserve_tokens().saturating_mul(2) {
-                tight = true;
-            }
-        }
-        if let Some(cap) = self.budget.max_cost_usd
-            && cap > 0.0
-        {
-            let rem = (cap - self.estimated_cost_usd()).max(0.0);
-            if rem <= self.wrapup_reserve_cost_usd() * 2.0 {
-                tight = true;
-            }
-        }
-        if tight {
+        if self.reached(&self.ledger(), 2).is_some() {
             default_turns.clamp(4, 6)
         } else {
             default_turns
         }
+    }
+}
+
+/// A model bound to the run's shared budget. Attach it to every agent built on it.
+#[derive(Clone)]
+pub(crate) struct MeteredModel {
+    model: Arc<dyn Model>,
+    budget: BudgetTracker,
+}
+
+/// What one agent used, including calls that ended in an error.
+#[derive(Clone, Default)]
+pub(crate) struct AgentMeter(Arc<Mutex<AgentCalls>>);
+
+#[derive(Default)]
+struct AgentCalls {
+    usage: TokenUsage,
+    /// The call in progress took a turn and has not reported usage yet.
+    awaiting_usage: bool,
+    cut_off: bool,
+}
+
+impl AgentMeter {
+    fn calls(&self) -> MutexGuard<'_, AgentCalls> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn usage(&self) -> TokenUsage {
+        self.calls().usage
+    }
+
+    /// Whether a cap refused one of this agent's model calls.
+    pub(crate) fn cut_off(&self) -> bool {
+        self.calls().cut_off
+    }
+}
+
+impl MeteredModel {
+    pub(crate) fn model(&self) -> Arc<dyn Model> {
+        self.model.clone()
+    }
+
+    pub(crate) fn budget(&self) -> &BudgetTracker {
+        &self.budget
+    }
+
+    /// Checks and records every model call `agent` makes. Usage is read from the response
+    /// stream, so a call that fails after reporting usage is still counted.
+    pub(crate) fn attach(&self, agent: &mut Agent) -> AgentMeter {
+        let meter = AgentMeter::default();
+
+        let (budget, calls) = (self.budget.clone(), meter.clone());
+        agent.add_hook(move |ev: &mut BeforeModelCallEvent| {
+            let started = budget.start_call();
+            let mut calls = calls.calls();
+            calls.awaiting_usage = started.is_ok();
+            if let Err(reason) = started {
+                calls.cut_off = true;
+                ev.set_cancel(reason);
+            }
+        });
+
+        let (budget, calls) = (self.budget.clone(), meter.clone());
+        agent.add_hook(move |ev: &mut ModelStreamUpdateEvent| {
+            if let ModelStreamEvent::Metadata(metadata) = ev.event()
+                && let Some(usage) = &metadata.usage
+            {
+                let usage = split_usage(usage);
+                budget.record(usage);
+                let mut calls = calls.calls();
+                calls.usage.add(usage);
+                calls.awaiting_usage = false;
+            }
+        });
+
+        let (budget, calls) = (self.budget.clone(), meter.clone());
+        agent.add_hook(move |ev: &mut AfterModelCallEvent| {
+            let missing = std::mem::take(&mut calls.calls().awaiting_usage);
+            // A throttled request was turned away, so it has no usage to miss.
+            if missing && !matches!(ev.error(), Some(Error::ModelThrottled(_))) {
+                budget.ledger().unreported_calls += 1;
+            }
+        });
+
+        let budget = self.budget.clone();
+        agent.add_hook(move |ev: &mut BeforeToolCallEvent| {
+            if READ_TOOLS.contains(&ev.tool_use().name.as_str())
+                && budget.can_dispatch_work().is_err()
+            {
+                ev.set_cancel(LIMIT_WRAPUP_PROMPT);
+            }
+        });
+
+        meter
     }
 }

@@ -8,473 +8,617 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use clap::Parser;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rusqlite::params;
 use serde_json::json;
 
 use crate::finding::{
-    NewFinding, ProofOracle, ProofRunResult, ProofSpec, commit_http_proof, format_quality_badge,
-    list_findings, list_findings_detailed, record_finding, replay_saved_proof, to_html_report,
+    NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec, assert_fixed_proofs,
+    commit_http_proof, format_quality_badge, list_findings, list_findings_detailed,
+    load_saved_proof, record_finding, replay_saved_proof, to_html_report,
     to_judge_findings_with_store, to_markdown_report, to_sarif_json,
 };
 use crate::governance::{
-    ProbeRequest, RawExchange, TwinOutput, admit_url, git_diff_changed_files, has_local_image,
+    ProbeRequest, RawExchange, ScopedTarget, TwinOutput, admit_url, git_diff_changed_files,
+    has_local_image,
 };
 use crate::investigation::{
-    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, LiveState,
-    RunBudget, RunConfig, ThreatModelMode, TwinVerifyConfig, commit_twin_proof, default_goal,
-    replay_run_twins, run_review_with_diff, verify_existing_run_live, verify_existing_run_twin,
+    DEFAULT_LIMIT_TURNS, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
+    LiveHandle, LiveState, RunBudget, RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig,
+    assert_fixed_twins, commit_twin_proof, default_goal, replay_run_twins, run_review_with_diff,
+    stop_run, verify_existing_run_live, verify_existing_run_twin,
 };
 use crate::platform::{Store, default_data_dir};
 use crate::runtime::{DEFAULT_MODEL, build_live_model};
-use crate::surface::{index_repo, mark_file_audited};
+use crate::surface::{index_repo, mark_lines_read};
 
 pub use mcp::{handle_mcp_request, serve_mcp};
-pub use tui::run_tui;
-pub use web::{HttpResponse, handle_api_request, serve_ui, validate_ui_request_headers};
+pub use tui::{BrowseContext, browse, run_tui};
+pub use web::{
+    HttpResponse, handle_api_request, handle_api_request_for, serve_ui, validate_ui_request_headers,
+};
+
+/// Shown for `sekiwake` alone: the first four things to try.
+const FIRST_STEPS: &str = "\
+Sekiwake reviews code you are authorized to test and shows proof for what it finds.
+
+Try these first:
+  sekiwake demo        look around a sample run (free, no API key)
+  sekiwake check       see what is ready on this machine
+  sekiwake ./my-app    review a repository (paid, needs an API key)
+  sekiwake open        open your latest run
+
+Every command and option: sekiwake --help
+";
+
+/// Flags of earlier releases that are commands now. `RUN` stands for the number typed.
+const MOVED_FLAGS: &[(&str, &str)] = &[
+    ("--ui", "sekiwake ui"),
+    ("--port", "sekiwake ui --port PORT"),
+    ("--mcp", "sekiwake mcp"),
+    ("--check", "sekiwake check"),
+    ("--demo", "sekiwake demo"),
+    ("--verify-run", "sekiwake verify RUN --url URL"),
+    ("--twin-run", "sekiwake verify RUN --twin"),
+    ("--replay-run", "sekiwake replay RUN"),
+    ("--assert-fixed", "sekiwake replay RUN --assert-fixed"),
+    ("--markdown-run", "sekiwake report RUN"),
+    ("--report-run", "sekiwake report RUN --format html"),
+    ("--sarif-run", "sekiwake report RUN --format sarif"),
+];
 
 #[derive(Parser)]
 #[command(
     name = "sekiwake",
     version,
-    about = "Security review for authorized repositories."
+    about = "Security review for code you are authorized to test.",
+    override_usage = "sekiwake <REPO> [OPTIONS]\n       sekiwake <COMMAND>",
+    after_help = "To review a folder named like a command, write it as a path: sekiwake ./open",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Path to the repository to review (optional when launching --ui on existing runs).
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    review: ReviewArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Open a saved run in the terminal UI (the latest run without a number).
+    Open {
+        /// Run number, as listed by `sekiwake runs`.
+        run: Option<i64>,
+        /// Running copy of the app to replay proofs against, for example http://127.0.0.1:3000.
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// List saved runs, one line each.
+    Runs {
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// Try to prove the findings of a saved run (paid).
+    Verify(VerifyArgs),
+    /// Recheck the saved proofs of a run (free, no API key).
+    Replay(ReplayArgs),
+    /// Export a saved run as Markdown, HTML, or SARIF.
+    Report {
+        /// Run number, as listed by `sekiwake runs`.
+        run: i64,
+        /// Report format.
+        #[arg(long, value_enum, default_value_t = ReportFormat::Markdown)]
+        format: ReportFormat,
+        /// Write the report to this file instead of standard output.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// Open the local web workbench on 127.0.0.1.
+    Ui {
+        /// Port to listen on.
+        #[arg(long, default_value_t = 7777)]
+        port: u16,
+        /// Running copy of the app to replay proofs against, for example http://127.0.0.1:3000.
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// Serve saved runs to coding agents over MCP (stdin and stdout, no API key).
+    Mcp {
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// Show what is ready here: version, API keys, Digital Twin images, CodeQL.
+    Check,
+    /// Save a sample run to look around in (free, no API key).
+    Demo {
+        #[command(flatten)]
+        data: DataArgs,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReportFormat {
+    Markdown,
+    Html,
+    Sarif,
+}
+
+#[derive(Args)]
+struct ReviewArgs {
+    /// Folder of the repository to review.
     repo: Option<PathBuf>,
 
-    /// Launch the local Sekiwake web workbench UI on 127.0.0.1:<port>.
-    #[arg(long)]
-    ui: bool,
-
-    /// Port for the local --ui web workbench (defaults to 7777).
-    #[arg(long, default_value_t = 7777)]
-    port: u16,
-
-    /// Model name (Anthropic claude-* or OpenAI gpt-*/o*).
-    #[arg(long, default_value = DEFAULT_MODEL)]
-    model: String,
-
-    /// Optional stronger model for threat modeling and planning (defaults to --model).
-    #[arg(long)]
-    planner_model: Option<String>,
-
-    /// Pre-planning threat model mode: pasta (default) or none.
-    #[arg(long, default_value = "pasta")]
-    threat_model: String,
-
-    /// Disable the single-shot file extract sweep, missing-guard outlier matrix, and fresh verifier.
-    #[arg(long)]
-    no_sweep: bool,
-
-    /// Disable repo-wide ast-grep variant analysis from confirmed findings.
-    #[arg(long)]
-    no_variant_analysis: bool,
-
-    /// Maximum parallel workers per round (1 to 8).
-    #[arg(long, default_value_t = 4)]
-    workers: usize,
-
-    /// Maximum total turns across planner and workers for this run.
-    #[arg(long, default_value_t = 60)]
-    limit: u64,
-
-    /// Optional hard token budget across the run (holds a 5% wrap-up reserve).
-    #[arg(long)]
-    max_tokens: Option<u64>,
-
-    /// Optional hard estimated USD spend cap across the run (holds a 5% wrap-up reserve).
-    #[arg(long)]
-    max_cost: Option<f64>,
-
-    /// Optional loopback target URL (e.g. http://127.0.0.1:3000) for Phase-1 executed-proof verification.
-    #[arg(long)]
-    url: Option<String>,
-
-    /// Run Phase-1 live --url verification over an existing run's static findings without re-scanning.
-    #[arg(long)]
-    verify_run: Option<i64>,
-
-    /// Replay saved ProofSpecs from an existing run deterministically at $0 LLM cost (requires --url).
-    #[arg(long)]
-    replay_run: Option<i64>,
-
-    /// Replay saved proofs from an existing run at $0 and exit 0 only if all replayed proofs are verified_fixed.
-    #[arg(long)]
-    assert_fixed: Option<i64>,
-
-    /// Start the native MCP stdio JSON-RPC 2.0 server over stdin/stdout (zero API keys required).
-    #[arg(long)]
-    mcp: bool,
-
-    /// Check local environment readiness: version, API key presence, Digital Twin images, and CodeQL.
-    #[arg(long)]
-    check: bool,
-
-    /// Seed a realistic zero-key local demo repository and SQLite run (combine with --ui to open workbench).
-    #[arg(long)]
-    demo: bool,
-
-    /// Enable Phase-2 offline Digital Twin verification on eligible findings (--network none).
-    #[arg(long)]
-    twin: bool,
-
-    /// Run Phase-2 offline Digital Twin verification over an existing run's findings without re-scanning.
-    #[arg(long)]
-    twin_run: Option<i64>,
-
-    /// Local Docker image for offline C/C++ ASan/UBSan Digital Twin verification.
-    #[arg(long, default_value = DEFAULT_TWIN_C_IMAGE)]
-    twin_c_image: String,
-
-    /// Local Docker image for offline Solidity Foundry Digital Twin verification.
-    #[arg(long, default_value = DEFAULT_TWIN_FOUNDRY_IMAGE)]
-    twin_foundry_image: String,
-
     /// Custom security review goal.
-    #[arg(long)]
+    #[arg(long, help_heading = "What to review")]
     goal: Option<String>,
 
-    /// Scope review focus to files changed in a git diff range (for example main..HEAD), while keeping full-repo symbol resolution.
-    #[arg(long)]
+    /// Focus on files changed in a git diff range (for example main..HEAD), while keeping full-repo symbol resolution.
+    #[arg(long, value_name = "RANGE", help_heading = "What to review")]
     diff: Option<String>,
 
-    /// Scope review focus to currently staged git changes, while keeping full-repo symbol resolution.
-    #[arg(long)]
+    /// Focus on staged git changes, while keeping full-repo symbol resolution.
+    #[arg(long, help_heading = "What to review")]
     staged: bool,
 
-    /// Emit findings in structured benchmark JSON format.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    limits: LimitArgs,
 
-    /// Emit findings in SARIF 2.1.0 JSON format to stdout.
-    #[arg(long)]
-    sarif: bool,
+    /// Maximum parallel workers (1 to 8). A planning round has at most 4 investigations,
+    /// so values above 4 only speed up the sweep and verification passes.
+    #[arg(long, default_value_t = 4, help_heading = "Limits")]
+    workers: usize,
 
-    /// Export an existing run's findings as SARIF 2.1.0 JSON to stdout at $0 LLM cost.
-    #[arg(long)]
-    sarif_run: Option<i64>,
+    #[command(flatten)]
+    proof: ProofArgs,
 
-    /// Export an existing run as a shareable Markdown report to stdout at $0 LLM cost.
-    #[arg(long)]
-    markdown_run: Option<i64>,
+    #[command(flatten)]
+    model: ModelArgs,
 
-    /// Export an existing run as a standalone print-to-PDF HTML report to stdout at $0 LLM cost.
-    #[arg(long)]
-    report_run: Option<i64>,
+    /// Optional stronger model for threat modeling and planning (defaults to --model).
+    #[arg(long, value_name = "MODEL", help_heading = "Model and method")]
+    planner_model: Option<String>,
 
-    /// Force line-oriented plain CLI output instead of the terminal UI.
-    #[arg(long)]
+    /// Threat model before planning: pasta or none.
+    #[arg(
+        long,
+        value_name = "MODE",
+        default_value = "pasta",
+        help_heading = "Model and method"
+    )]
+    threat_model: String,
+
+    /// Skip the single-shot file sweep, the missing-guard comparison, and the fresh verifier.
+    #[arg(long, help_heading = "Model and method")]
+    no_sweep: bool,
+
+    /// Skip the repo-wide search for variants of confirmed findings.
+    #[arg(long, help_heading = "Model and method")]
+    no_variant_analysis: bool,
+
+    /// Print plain lines instead of opening the terminal UI.
+    #[arg(long, help_heading = "Output")]
     plain: bool,
 
-    /// Override the data directory (defaults to ~/.sekiwake).
+    #[command(flatten)]
+    output: OutputArgs,
+
+    #[command(flatten)]
+    data: DataArgs,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    /// Run number, as listed by `sekiwake runs`.
+    run: i64,
+
+    #[command(flatten)]
+    proof: ProofArgs,
+
+    #[command(flatten)]
+    source: SourceArgs,
+
+    #[command(flatten)]
+    model: ModelArgs,
+
+    #[command(flatten)]
+    limits: LimitArgs,
+
+    #[command(flatten)]
+    output: OutputArgs,
+
+    #[command(flatten)]
+    data: DataArgs,
+}
+
+#[derive(Args)]
+struct ReplayArgs {
+    /// Run number, as listed by `sekiwake runs`.
+    run: i64,
+
+    /// Fail unless every saved proof now shows its bug as fixed.
     #[arg(long)]
+    assert_fixed: bool,
+
+    #[command(flatten)]
+    proof: ProofArgs,
+
+    #[command(flatten)]
+    source: SourceArgs,
+
+    #[command(flatten)]
+    data: DataArgs,
+}
+
+#[derive(Args)]
+struct LimitArgs {
+    /// Maximum model turns for the whole run, shared by every phase.
+    #[arg(long, value_name = "TURNS", default_value_t = DEFAULT_LIMIT_TURNS, help_heading = "Limits")]
+    limit: u64,
+
+    /// Hard cap on estimated spend in USD (holds a 5% wrap-up reserve).
+    #[arg(
+        long,
+        value_name = "USD",
+        allow_negative_numbers = true,
+        help_heading = "Limits"
+    )]
+    max_cost: Option<f64>,
+
+    /// Hard cap on tokens (holds a 5% wrap-up reserve).
+    #[arg(long, value_name = "N", help_heading = "Limits")]
+    max_tokens: Option<u64>,
+}
+
+impl LimitArgs {
+    fn budget(&self) -> RunBudget {
+        RunBudget {
+            max_turns: Some(self.limit),
+            max_tokens: self.max_tokens,
+            max_cost_usd: self.max_cost,
+        }
+    }
+}
+
+#[derive(Args)]
+struct ProofArgs {
+    /// Address of a running copy of the app on this machine, for example http://127.0.0.1:3000.
+    #[arg(long, help_heading = "Proof")]
+    url: Option<String>,
+
+    /// Use the offline Digital Twin sandbox (Docker, no network).
+    #[arg(long, help_heading = "Proof")]
+    twin: bool,
+
+    /// Local Docker image for C/C++ Digital Twin checks.
+    #[arg(long, value_name = "IMAGE", default_value = DEFAULT_TWIN_C_IMAGE, help_heading = "Proof")]
+    twin_c_image: String,
+
+    /// Local Docker image for Solidity Digital Twin checks.
+    #[arg(long, value_name = "IMAGE", default_value = DEFAULT_TWIN_FOUNDRY_IMAGE, help_heading = "Proof")]
+    twin_foundry_image: String,
+}
+
+impl ProofArgs {
+    fn twin_config(&self) -> TwinVerifyConfig {
+        TwinVerifyConfig {
+            c_image: self.twin_c_image.clone(),
+            foundry_image: self.twin_foundry_image.clone(),
+            ..TwinVerifyConfig::default()
+        }
+    }
+
+    fn live_url(&self) -> Result<Option<ScopedTarget>, String> {
+        live_url(self.url.as_deref())
+    }
+}
+
+/// Admits --url BEFORE any API key check or DB work so invalid/non-loopback URLs fail at $0.
+fn live_url(raw: Option<&str>) -> Result<Option<ScopedTarget>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let admitted = admit_url(raw, &[])?;
+    eprintln!(
+        "warning: --url sends verification probes to {}; run the target inside Docker/OrbStack if testing code/command injection.",
+        admitted.origin()
+    );
+    Ok(Some(admitted))
+}
+
+#[derive(Args)]
+struct SourceArgs {
+    /// Folder that holds the code now (defaults to the folder the run reviewed).
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+}
+
+impl SourceArgs {
+    fn path(self, store: &Store, run_id: i64) -> Result<PathBuf, String> {
+        match self.repo {
+            Some(repo) => Ok(repo),
+            None => store.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT t.repo_path FROM runs r JOIN targets t ON t.id = r.target_id WHERE r.id = ?1",
+                    [run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map(PathBuf::from)
+                .map_err(|_| format!("run #{run_id} not found"))
+            }),
+        }
+    }
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// Model name (Anthropic claude-* or OpenAI gpt-*/o*).
+    #[arg(long, default_value = DEFAULT_MODEL, help_heading = "Model and method")]
+    model: String,
+}
+
+#[derive(Args)]
+struct OutputArgs {
+    /// Print findings as benchmark JSON.
+    #[arg(long, help_heading = "Output")]
+    json: bool,
+
+    /// Print findings as SARIF 2.1.0 JSON.
+    #[arg(long, help_heading = "Output")]
+    sarif: bool,
+}
+
+impl OutputArgs {
+    fn check(&self) -> Result<(), String> {
+        if self.json && self.sarif {
+            return Err(
+                "--json and --sarif cannot be combined; choose one output format".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Prints the findings of a run in the format asked for, if any.
+    fn print(&self, store: &Store, run_id: i64) -> Result<(), String> {
+        if self.sarif {
+            println!("{}", sarif_text(store, run_id)?);
+        } else if self.json {
+            let judge_rows = to_judge_findings_with_store(store, &list_findings(store, run_id)?);
+            let text = serde_json::to_string_pretty(&judge_rows)
+                .map_err(|e| format!("cannot serialize findings: {e}"))?;
+            println!("{text}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+struct DataArgs {
+    /// Folder for saved runs (defaults to ~/.sekiwake).
+    #[arg(long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
+}
+
+impl DataArgs {
+    fn path(self) -> Result<PathBuf, String> {
+        self.data_dir.map_or_else(default_data_dir, Ok)
+    }
+
+    fn store(self) -> Result<Store, String> {
+        Store::open(&self.path()?)
+    }
 }
 
 /// Thin CLI adapter: parses arguments, delegates all decisions to core contexts,
 /// and formats output for TUI, plain CLI, or structured JSON.
 pub async fn run_cli() -> Result<(), String> {
-    let cli = Cli::parse();
-    if cli.check {
-        print!("{}", format_environment_check());
+    if std::env::args_os().len() == 1 {
+        print!("{FIRST_STEPS}");
         return Ok(());
     }
-
-    let data_dir = match cli.data_dir {
-        Some(dir) => dir,
-        None => default_data_dir()?,
-    };
-
-    if cli.json && cli.sarif {
-        return Err("--json and --sarif cannot be combined; choose one output format".to_owned());
-    }
-
-    if cli.mcp {
-        let store = Store::open(&data_dir)?;
-        return serve_mcp(store).await;
-    }
-
-    if cli.demo {
-        let seeded = seed_demo_run(&data_dir)?;
-        let store = Store::open(&data_dir)?;
-        let detailed = list_findings_detailed(&store, seeded.run_id)?;
-        println!(
-            "Sekiwake demo seeded (run #{}, $0 API keys) -> {}",
-            seeded.run_id,
-            seeded.repo_dir.display()
-        );
-        for f in &detailed {
-            println!(
-                "- [#{} {}] {} ({}:{}-{}) [{}]",
-                f.id,
-                f.severity,
-                f.name,
-                f.file_path,
-                f.line_start,
-                f.line_end,
-                format_quality_badge(&f.quality)
-            );
+    let cli = Cli::try_parse().unwrap_or_else(|err| {
+        if let Some(hint) = moved_flag_hint(&err) {
+            eprintln!("error: {hint}");
+            std::process::exit(2);
         }
-        println!();
-        println!("Next steps:");
-        println!(
-            "  sekiwake --markdown-run {} --data-dir {}",
-            seeded.run_id,
-            data_dir.display()
-        );
-        println!(
-            "  sekiwake --report-run {} --data-dir {} > report.html",
-            seeded.run_id,
-            data_dir.display()
-        );
-        println!(
-            "  sekiwake --sarif-run {} --data-dir {}",
-            seeded.run_id,
-            data_dir.display()
-        );
-        println!(
-            "  sekiwake --ui --port {} --data-dir {}",
-            cli.port,
-            data_dir.display()
-        );
-        if cli.ui {
-            return serve_ui(store, cli.port).await;
-        }
-        return Ok(());
-    }
-
-    if let Some(sarif_id) = cli.sarif_run {
-        let store = Store::open(&data_dir)?;
-        let exists = store.with_conn(|conn| {
-            conn.query_row("SELECT id FROM runs WHERE id = ?1", [sarif_id], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map_err(|_| format!("run #{sarif_id} not found"))
-        })?;
-        let detailed = list_findings_detailed(&store, exists)?;
-        let sarif = to_sarif_json(&store, exists, &detailed);
-        let text = serde_json::to_string_pretty(&sarif)
-            .map_err(|e| format!("cannot serialize SARIF findings: {e}"))?;
-        println!("{text}");
-        return Ok(());
-    }
-
-    if let Some(md_id) = cli.markdown_run {
-        let store = Store::open(&data_dir)?;
-        let md = to_markdown_report(&store, md_id)?;
-        print!("{md}");
-        return Ok(());
-    }
-
-    if let Some(report_id) = cli.report_run {
-        let store = Store::open(&data_dir)?;
-        let html = to_html_report(&store, report_id)?;
-        print!("{html}");
-        return Ok(());
-    }
-
-    let budget = RunBudget {
-        max_tokens: cli.max_tokens,
-        max_cost_usd: cli.max_cost,
+        err.exit()
+    });
+    let Some(command) = cli.command else {
+        return review(cli.review).await;
     };
-
-    let twin_cfg = TwinVerifyConfig {
-        c_image: cli.twin_c_image,
-        foundry_image: cli.twin_foundry_image,
-        ..TwinVerifyConfig::default()
-    };
-    let twin = cli.twin.then(|| twin_cfg.clone());
-
-    // Admit --url BEFORE any API key check or DB work so invalid/non-loopback URLs fail at $0.
-    let live_url = match cli.url.as_deref() {
-        Some(raw) => {
-            let admitted = admit_url(raw, &[])?;
-            eprintln!(
-                "warning: --url sends verification probes to {}; run the target inside Docker/OrbStack if testing code/command injection.",
-                admitted.origin()
-            );
-            Some(admitted)
-        }
-        None => None,
-    };
-
-    if let Some(assert_id) = cli.assert_fixed {
-        let store = Store::open(&data_dir)?;
-        let repo_path: PathBuf = match cli.repo {
-            Some(r) => r,
-            None => store.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT t.repo_path FROM runs r JOIN targets t ON t.id = r.target_id WHERE r.id = ?1",
-                    [assert_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(PathBuf::from)
-                .map_err(|_| format!("run #{assert_id} not found"))
-            })?,
-        };
-        let findings = list_findings(&store, assert_id)?;
-        let mut replayed = 0usize;
-        let mut fixed_count = 0usize;
-        if let Some(target_url) = &live_url {
-            for f in &findings {
-                if let Ok(res) = replay_saved_proof(&store, f.id, target_url, &repo_path).await {
-                    replayed += 1;
-                    let label = if res.verified_fixed {
-                        fixed_count += 1;
-                        "VERIFIED_FIXED"
-                    } else if res.reproduced {
-                        "STILL_VULNERABLE"
-                    } else {
-                        "INCONCLUSIVE"
-                    };
-                    println!(
-                        "assert-fixed finding #{} ({}): {} ({})",
-                        f.id, f.name, label, res.reason
-                    );
+    match command {
+        Command::Open { run, url, data } => {
+            // Checked here so a wrong address is an error before the screen opens.
+            live_url(url.as_deref())?;
+            let store = data.store()?;
+            let run_id = match run {
+                Some(id) => {
+                    mcp::ensure_run_exists(&store, id)?;
+                    id
                 }
+                None => mcp::tool_list_runs(&store, 1)?["runs"][0]["id"]
+                    .as_i64()
+                    .ok_or_else(|| format!("no saved runs yet. {FIRST_RUN}"))?,
+            };
+            if !std::io::stdout().is_terminal() {
+                return Err(format!(
+                    "`sekiwake open` needs a terminal. For text, run `sekiwake report {run_id}`"
+                ));
             }
+            browse(BrowseContext { store, url }, run_id).await
         }
-        if cli.twin || live_url.is_none() {
-            let outcomes = replay_run_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
-            for res in outcomes {
-                replayed += 1;
-                let label = if res.verified_fixed {
-                    fixed_count += 1;
-                    "VERIFIED_FIXED"
-                } else if res.reproduced {
-                    "STILL_VULNERABLE"
-                } else {
-                    "INCONCLUSIVE"
-                };
-                let fname = findings
-                    .iter()
-                    .find(|f| f.id == res.finding_id)
-                    .map(|f| f.name.as_str())
-                    .unwrap_or("finding");
-                println!(
-                    "assert-fixed twin finding #{} [{}] ({}): {} ({})",
-                    res.finding_id, res.recipe, fname, label, res.reason
-                );
-            }
-        }
-        println!(
-            "assert-fixed run #{assert_id}: {fixed_count}/{replayed} VERIFIED_FIXED ($0 LLM cost)"
-        );
-        if replayed == 0 {
-            return Err(format!(
-                "assert-fixed failed for run #{assert_id}: 0 saved proofs were replayed"
-            ));
-        }
-        if fixed_count < replayed {
-            return Err(format!(
-                "assert-fixed failed for run #{assert_id}: {fixed_count}/{replayed} proofs verified_fixed"
-            ));
-        }
-        return Ok(());
-    }
-
-    if let Some(replay_id) = cli.replay_run {
-        let store = Store::open(&data_dir)?;
-        let repo_path: PathBuf = match cli.repo {
-            Some(r) => r,
-            None => store.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT t.repo_path FROM runs r JOIN targets t ON t.id = r.target_id WHERE r.id = ?1",
-                    [replay_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(PathBuf::from)
-                .map_err(|_| format!("run #{replay_id} not found"))
-            })?,
-        };
-        let findings = list_findings(&store, replay_id)?;
-        let mut replayed = 0usize;
-        let mut passed = 0usize;
-        let mut fixed = 0usize;
-        if let Some(target_url) = &live_url {
-            for f in &findings {
-                if let Ok(res) = replay_saved_proof(&store, f.id, target_url, &repo_path).await {
-                    replayed += 1;
-                    if res.reproduced {
-                        passed += 1;
-                    } else if res.verified_fixed {
-                        fixed += 1;
-                    }
-                    let label = if res.reproduced {
-                        "EXECUTED"
-                    } else if res.verified_fixed {
-                        "VERIFIED_FIXED"
-                    } else {
-                        "INCONCLUSIVE"
-                    };
-                    println!(
-                        "replay finding #{} ({}): {} ({})",
-                        f.id, f.name, label, res.reason
-                    );
+        Command::Runs { data } => print_runs(&data.store()?),
+        Command::Verify(args) => verify(args).await,
+        Command::Replay(args) if args.assert_fixed => assert_fixed(args).await,
+        Command::Replay(args) => replay(args).await,
+        Command::Report {
+            run,
+            format,
+            output,
+            data,
+        } => {
+            let store = data.store()?;
+            let text = match format {
+                ReportFormat::Markdown => to_markdown_report(&store, run)?,
+                ReportFormat::Html => to_html_report(&store, run)?,
+                ReportFormat::Sarif => {
+                    mcp::ensure_run_exists(&store, run)?;
+                    sarif_text(&store, run)? + "\n"
                 }
-            }
-        }
-        if cli.twin || live_url.is_none() {
-            let outcomes = replay_run_twins(&store, replay_id, &repo_path, &twin_cfg).await?;
-            for res in outcomes {
-                replayed += 1;
-                if res.reproduced {
-                    passed += 1;
-                } else if res.verified_fixed {
-                    fixed += 1;
+            };
+            match output {
+                Some(file) => {
+                    fs::write(&file, text)
+                        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+                    eprintln!("wrote {}", file.display());
                 }
-                let fname = findings
-                    .iter()
-                    .find(|f| f.id == res.finding_id)
-                    .map(|f| f.name.as_str())
-                    .unwrap_or("finding");
-                let label = if res.reproduced {
-                    "EXECUTED"
-                } else if res.verified_fixed {
-                    "VERIFIED_FIXED"
-                } else {
-                    "INCONCLUSIVE"
-                };
-                println!(
-                    "replay twin finding #{} [{}] ({}): {} ({})",
-                    res.finding_id, res.recipe, fname, label, res.reason
-                );
+                None => print!("{text}"),
             }
+            Ok(())
         }
-        println!(
-            "replayed {replayed} saved proof(s): {passed} still vulnerable, {fixed} verified_fixed ($0 LLM cost)"
-        );
-        return Ok(());
+        Command::Ui { port, url, data } => {
+            let target = live_url(url.as_deref())?;
+            serve_ui(data.store()?, port, target).await
+        }
+        Command::Mcp { data } => serve_mcp(data.store()?).await,
+        Command::Check => {
+            print!("{}", format_environment_check());
+            Ok(())
+        }
+        Command::Demo { data } => demo(&data.path()?),
     }
+}
 
-    if let Some(verify_id) = cli.verify_run {
-        let Some(target_url) = &live_url else {
-            return Err(
-                "--verify-run requires --url (e.g. --url http://127.0.0.1:3000)".to_owned(),
-            );
-        };
-        let (_, model) = build_live_model(&cli.model)?;
-        let store = Store::open(&data_dir)?;
-        let repo_path: PathBuf = match cli.repo {
-            Some(r) => r,
-            None => store.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT t.repo_path FROM runs r JOIN targets t ON t.id = r.target_id WHERE r.id = ?1",
-                    [verify_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(PathBuf::from)
-                .map_err(|_| format!("run #{verify_id} not found"))
-            })?,
-        };
+const FIRST_RUN: &str =
+    "Review a repository with `sekiwake <repo>`, or save a sample run with `sekiwake demo`";
+
+/// One sentence naming the command that replaced a flag of an earlier release.
+fn moved_flag_hint(err: &clap::Error) -> Option<String> {
+    if err.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    let ContextValue::String(unknown) = err.get(ContextKind::InvalidArg)? else {
+        return None;
+    };
+    let (flag, command) = MOVED_FLAGS.iter().find(|(flag, _)| flag == unknown)?;
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let run = args
+        .iter()
+        .enumerate()
+        .find_map(|(i, arg)| match arg.split_once('=') {
+            Some((name, value)) if name == *flag => Some(value.to_owned()),
+            _ if arg == flag => args.get(i + 1).cloned(),
+            _ => None,
+        })
+        .filter(|value| value.parse::<i64>().is_ok())
+        .unwrap_or_else(|| "RUN".to_owned());
+    Some(format!(
+        "{flag} is now a command: run `{}`",
+        command.replace("RUN", &run)
+    ))
+}
+
+fn sarif_text(store: &Store, run_id: i64) -> Result<String, String> {
+    let detailed = list_findings_detailed(store, run_id)?;
+    serde_json::to_string_pretty(&to_sarif_json(store, run_id, &detailed))
+        .map_err(|e| format!("cannot serialize SARIF findings: {e}"))
+}
+
+fn print_runs(store: &Store) -> Result<(), String> {
+    let listed = mcp::tool_list_runs(store, i64::MAX)?;
+    let runs = listed["runs"].as_array().map_or(&[][..], Vec::as_slice);
+    if runs.is_empty() {
+        println!("No saved runs yet. {FIRST_RUN}");
+    }
+    for run in runs {
+        let text = |key: &str| run[key].as_str().unwrap_or_default();
+        println!(
+            "#{:<4} {} UTC  {:<9}  {:>3} finding(s), {} open  {}",
+            run["id"].as_i64().unwrap_or_default(),
+            text("created_at").replace('T', " ").get(..16).unwrap_or(""),
+            text("status"),
+            run["findings_total"].as_i64().unwrap_or_default(),
+            run["findings_active"],
+            text("repo_path")
+        );
+    }
+    Ok(())
+}
+
+/// ` --data-dir <path>` for a printed command, or nothing when the default folder is used.
+fn data_dir_flag(data_dir: &Path) -> String {
+    if default_data_dir().is_ok_and(|default| default == data_dir) {
+        return String::new();
+    }
+    let path = data_dir.display().to_string();
+    if path.contains(|c: char| !(c.is_alphanumeric() || "/._-".contains(c))) {
+        return format!(" --data-dir '{}'", path.replace('\'', r"'\''"));
+    }
+    format!(" --data-dir {path}")
+}
+
+fn demo(data_dir: &Path) -> Result<(), String> {
+    let seeded = seed_demo_run(data_dir)?;
+    let store = Store::open(data_dir)?;
+    println!(
+        "Sekiwake demo seeded (run #{}, $0 API keys) -> {}",
+        seeded.run_id,
+        seeded.repo_dir.display()
+    );
+    for f in &list_findings_detailed(&store, seeded.run_id)? {
+        println!(
+            "- [#{} {}] {} ({}:{}-{}) [{}]",
+            f.id,
+            f.severity,
+            f.name,
+            f.file_path,
+            f.line_start,
+            f.line_end,
+            format_quality_badge(&f.quality)
+        );
+    }
+    let (run, dir) = (seeded.run_id, data_dir_flag(data_dir));
+    println!();
+    println!("Next steps:");
+    println!("  sekiwake open {run}{dir}");
+    println!("  sekiwake report {run}{dir}");
+    println!("  sekiwake report {run} --format html --output report.html{dir}");
+    println!("  sekiwake ui{dir}");
+    Ok(())
+}
+
+/// Tries to prove the findings of a saved run, live or in the Digital Twin.
+async fn verify(args: VerifyArgs) -> Result<(), String> {
+    args.output.check()?;
+    let run_id = args.run;
+    if args.proof.url.is_some() == args.proof.twin {
+        return Err(format!(
+            "choose one way to verify: `sekiwake verify {run_id} --url http://127.0.0.1:3000` for a running copy of the app, or `sekiwake verify {run_id} --twin` for the offline sandbox"
+        ));
+    }
+    let model_id = args.model.model;
+    let budget = args.limits.budget();
+    budget.validate(&[&model_id])?;
+    let live_url = args.proof.live_url()?;
+    let (_, model) = build_live_model(&model_id)?;
+    let store = args.data.store()?;
+    let repo_path = args.source.path(&store, run_id)?;
+    if let Some(target_url) = &live_url {
         let lv = verify_existing_run_live(
-            &store, verify_id, &repo_path, &cli.model, model, target_url, budget,
+            &store, run_id, &repo_path, &model_id, model, target_url, budget,
         )
         .await?;
-        let findings = list_findings(&store, verify_id)?;
         eprintln!(
-            "live verify run #{verify_id} | attempted: {} | executed_proofs: {} | skipped_static_only: {} | tokens: {} in / {} out (cache: {}r / {}w)",
+            "live verify run #{run_id} | attempted: {} | executed_proofs: {} | skipped_static_only: {} | tokens: {} in / {} out (cache: {}r / {}w)",
             lv.attempted,
             lv.executed_proofs,
             lv.skipped_static_only,
@@ -483,43 +627,15 @@ pub async fn run_cli() -> Result<(), String> {
             lv.usage.cache_read_tokens,
             lv.usage.cache_write_tokens
         );
-        if cli.sarif {
-            let detailed = list_findings_detailed(&store, verify_id)?;
-            let sarif = to_sarif_json(&store, verify_id, &detailed);
-            let text = serde_json::to_string_pretty(&sarif)
-                .map_err(|e| format!("cannot serialize SARIF findings: {e}"))?;
-            println!("{text}");
-        } else if cli.json {
-            let judge_rows = to_judge_findings_with_store(&store, &findings);
-            let text = serde_json::to_string_pretty(&judge_rows)
-                .map_err(|e| format!("cannot serialize findings: {e}"))?;
-            println!("{text}");
-        }
-        return Ok(());
-    }
-
-    if let Some(twin_id) = cli.twin_run {
-        let (_, model) = build_live_model(&cli.model)?;
-        let store = Store::open(&data_dir)?;
-        let repo_path: PathBuf = match cli.repo {
-            Some(r) => r,
-            None => store.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT t.repo_path FROM runs r JOIN targets t ON t.id = r.target_id WHERE r.id = ?1",
-                    [twin_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(PathBuf::from)
-                .map_err(|_| format!("run #{twin_id} not found"))
-            })?,
-        };
+        warn_failed_proofs(lv.attempted, &lv.failures);
+    } else {
+        let twin_cfg = args.proof.twin_config();
         let tv = verify_existing_run_twin(
-            &store, twin_id, &repo_path, &cli.model, model, &twin_cfg, budget,
+            &store, run_id, &repo_path, &model_id, model, &twin_cfg, budget,
         )
         .await?;
-        let findings = list_findings(&store, twin_id)?;
         eprintln!(
-            "digital twin run #{twin_id} | attempted: {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | tokens: {} in / {} out (cache: {}r / {}w)",
+            "digital twin run #{run_id} | attempted: {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | tokens: {} in / {} out (cache: {}r / {}w)",
             tv.attempted,
             tv.executed_proofs,
             tv.blocked,
@@ -529,94 +645,216 @@ pub async fn run_cli() -> Result<(), String> {
             tv.usage.cache_read_tokens,
             tv.usage.cache_write_tokens
         );
-        if cli.sarif {
-            let detailed = list_findings_detailed(&store, twin_id)?;
-            let sarif = to_sarif_json(&store, twin_id, &detailed);
-            let text = serde_json::to_string_pretty(&sarif)
-                .map_err(|e| format!("cannot serialize SARIF: {e}"))?;
-            println!("{text}");
-        } else if cli.json {
-            let judge_rows = to_judge_findings_with_store(&store, &findings);
-            let text = serde_json::to_string_pretty(&judge_rows)
-                .map_err(|e| format!("cannot serialize findings: {e}"))?;
-            println!("{text}");
-        }
-        return Ok(());
+        warn_failed_proofs(tv.attempted, &tv.failures);
     }
+    args.output.print(&store, run_id)
+}
 
-    if cli.ui {
-        let store = Store::open(&data_dir)?;
-        if let Some(repo) = cli.repo {
-            if !repo.is_dir() {
-                return Err(format!("target repository not found: {}", repo.display()));
-            }
-            let threat_model = ThreatModelMode::parse(&cli.threat_model)?;
-            let (provider, model) = build_live_model(&cli.model)?;
-            let planner_model = match cli.planner_model.as_deref() {
-                Some(pm) if pm.trim() != cli.model.trim() => Some(build_live_model(pm)?.1),
-                _ => None,
-            };
-            let diff_scope = if cli.diff.is_some() || cli.staged {
-                git_diff_changed_files(&repo, cli.diff.as_deref(), cli.staged)?
-            } else {
-                Vec::new()
-            };
-            let goal = cli.goal.unwrap_or_else(|| default_goal(&repo));
-            let bg_store = store.clone();
-            let cfg = RunConfig {
-                repo_root: repo,
-                goal,
-                model_id: cli.model,
-                provider_name: provider.as_str().to_owned(),
-                model,
-                planner_model,
-                threat_model,
-                enable_sweep: !cli.no_sweep,
-                enable_variant_analysis: !cli.no_variant_analysis,
-                max_parallel_workers: cli.workers,
-                limit_turns: cli.limit,
-                budget,
-                live_url: live_url.clone(),
-                twin: twin.clone(),
-                live: None,
-            };
-            tokio::spawn(async move {
-                if let Err(e) = run_review_with_diff(&bg_store, cfg, diff_scope).await {
-                    eprintln!("background review error: {e}");
-                }
-            });
-        }
-        return serve_ui(store, cli.port).await;
-    }
-
-    let Some(repo) = cli.repo else {
-        return Err(
-            "provide a repository path (sekiwake <repo>), pass --demo for a zero-key walkthrough, --check to inspect local readiness, --ui to browse existing runs, or --mcp to start the MCP server"
-                .to_owned(),
+fn warn_failed_proofs(attempted: usize, failures: &[String]) {
+    if let Some(first) = failures.first() {
+        eprintln!(
+            "warning: {} of {attempted} proof attempts failed (first error: {first}). Run the same command again.",
+            failures.len()
         );
+    }
+}
+
+/// Replays the saved proofs of a run without a model.
+async fn replay(args: ReplayArgs) -> Result<(), String> {
+    let replay_id = args.run;
+    let twin_cfg = args.proof.twin_config();
+    let live_url = args.proof.live_url()?;
+    let store = args.data.store()?;
+    let repo_path = args.source.path(&store, replay_id)?;
+    let findings = list_findings(&store, replay_id)?;
+    let mut replayed = 0usize;
+    let mut passed = 0usize;
+    let mut fixed = 0usize;
+    let mut errors = 0usize;
+    for f in &findings {
+        let (label, reason) =
+            match replay_http_proof(&store, f.id, live_url.as_ref(), &repo_path).await {
+                None => continue,
+                Some(Err(e)) => {
+                    errors += 1;
+                    ("ERROR", e)
+                }
+                Some(Ok(res)) => {
+                    replayed += 1;
+                    let label = if res.reproduced {
+                        passed += 1;
+                        "REPRODUCED"
+                    } else if res.verified_fixed {
+                        fixed += 1;
+                        "VERIFIED_FIXED"
+                    } else {
+                        "INCONCLUSIVE"
+                    };
+                    (label, res.reason)
+                }
+            };
+        println!("replay finding #{} ({}): {label} ({reason})", f.id, f.name);
+    }
+    if args.proof.twin || live_url.is_none() {
+        let outcomes = replay_run_twins(&store, replay_id, &repo_path, &twin_cfg).await?;
+        for res in outcomes {
+            replayed += 1;
+            if res.reproduced {
+                passed += 1;
+            } else if res.verified_fixed {
+                fixed += 1;
+            }
+            let fname = findings
+                .iter()
+                .find(|f| f.id == res.finding_id)
+                .map(|f| f.name.as_str())
+                .unwrap_or("finding");
+            let label = if res.reproduced {
+                "EXECUTED"
+            } else if res.verified_fixed {
+                "VERIFIED_FIXED"
+            } else {
+                "INCONCLUSIVE"
+            };
+            println!(
+                "replay twin finding #{} [{}] ({}): {} ({})",
+                res.finding_id, res.recipe, fname, label, res.reason
+            );
+        }
+    }
+    println!(
+        "replayed {replayed} saved proof(s): {passed} still vulnerable, {fixed} verified_fixed ($0 LLM cost)"
+    );
+    if errors > 0 {
+        eprintln!("warning: {errors} saved HTTP proof(s) could not be replayed");
+    }
+    if errors > 0 && replayed == 0 {
+        return Err(format!(
+            "no saved proof of run #{replay_id} could be replayed"
+        ));
+    }
+    Ok(())
+}
+
+/// Replays the saved proofs of a run and fails unless every one is verified_fixed.
+async fn assert_fixed(args: ReplayArgs) -> Result<(), String> {
+    let assert_id = args.run;
+    let twin_cfg = args.proof.twin_config();
+    let live_url = args.proof.live_url()?;
+    let store = args.data.store()?;
+    let repo_path = args.source.path(&store, assert_id)?;
+    let findings = list_findings(&store, assert_id)?;
+    let mut replayed = 0usize;
+    let mut fixed_count = 0usize;
+    let run_twins = args.proof.twin || live_url.is_none();
+    for f in &findings {
+        let results =
+            assert_fixed_proofs(&store, f, live_url.as_ref(), &repo_path, run_twins).await?;
+        for res in results {
+            let (label, reason) = match res {
+                Ok(res) if res.verified_fixed => {
+                    fixed_count += 1;
+                    ("VERIFIED_FIXED", res.reason)
+                }
+                Ok(res) if res.reproduced => ("STILL_VULNERABLE", res.reason),
+                Ok(res) => ("INCONCLUSIVE", res.reason),
+                Err(e) => ("ERROR", e),
+            };
+            replayed += 1;
+            println!(
+                "assert-fixed finding #{} ({}): {label} ({reason})",
+                f.id, f.name
+            );
+        }
+    }
+    if run_twins {
+        let outcomes = assert_fixed_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
+        for res in outcomes {
+            replayed += 1;
+            let label = if res.verified_fixed {
+                fixed_count += 1;
+                "VERIFIED_FIXED"
+            } else if res.reproduced {
+                "STILL_VULNERABLE"
+            } else {
+                "INCONCLUSIVE"
+            };
+            let fname = findings
+                .iter()
+                .find(|f| f.id == res.finding_id)
+                .map(|f| f.name.as_str())
+                .unwrap_or("finding");
+            println!(
+                "assert-fixed twin finding #{} [{}] ({}): {} ({})",
+                res.finding_id, res.recipe, fname, label, res.reason
+            );
+        }
+    }
+    println!(
+        "assert-fixed run #{assert_id}: {fixed_count}/{replayed} VERIFIED_FIXED ($0 LLM cost)"
+    );
+    if replayed == 0 {
+        return Err(format!(
+            "assert-fixed failed for run #{assert_id}: 0 saved proofs were replayed"
+        ));
+    }
+    if fixed_count < replayed {
+        return Err(format!(
+            "assert-fixed failed for run #{assert_id}: {fixed_count}/{replayed} proofs verified_fixed"
+        ));
+    }
+    Ok(())
+}
+
+/// Reviews a repository.
+async fn review(cli: ReviewArgs) -> Result<(), String> {
+    let data_dir = cli.data.path()?;
+    cli.output.check()?;
+    let budget = cli.limits.budget();
+    budget.validate(&[
+        &cli.model.model,
+        cli.planner_model.as_deref().unwrap_or(&cli.model.model),
+    ])?;
+    let live_url = cli.proof.live_url()?;
+    let twin = cli.proof.twin.then(|| cli.proof.twin_config());
+    let Some(repo) = cli.repo else {
+        return Err("name the repository to review, for example `sekiwake ./my-app`".to_owned());
     };
+    let named = repo.to_string_lossy();
+    if Cli::command().find_subcommand(named.as_ref()).is_some() {
+        return Err(format!(
+            "put the command first, as in `sekiwake {named} --help`, or write ./{named} to review the folder of that name"
+        ));
+    }
     if !repo.is_dir() {
-        return Err(format!("target repository not found: {}", repo.display()));
+        return Err(format!(
+            "target repository not found: {named}. For the list of commands, run `sekiwake --help`"
+        ));
     }
 
     let threat_model = ThreatModelMode::parse(&cli.threat_model)?;
 
     // Check provider key(s) before opening DB or starting any work.
-    let (provider, model) = build_live_model(&cli.model)?;
+    let (provider, model) = build_live_model(&cli.model.model)?;
     let planner_model = match cli.planner_model.as_deref() {
-        Some(pm) if pm.trim() != cli.model.trim() => Some(build_live_model(pm)?.1),
+        Some(pm) if pm.trim() != cli.model.model.trim() => Some(build_live_model(pm)?.1),
         _ => None,
     };
 
     let diff_scope = if cli.diff.is_some() || cli.staged {
-        git_diff_changed_files(&repo, cli.diff.as_deref(), cli.staged)?
+        Some(git_diff_changed_files(
+            &repo,
+            cli.diff.as_deref(),
+            cli.staged,
+        )?)
     } else {
-        Vec::new()
+        None
     };
 
     let store = Store::open(&data_dir)?;
     let goal = cli.goal.unwrap_or_else(|| default_goal(&repo));
-    let use_tui = !cli.json && !cli.sarif && !cli.plain && std::io::stdout().is_terminal();
+    let use_tui =
+        !cli.output.json && !cli.output.sarif && !cli.plain && std::io::stdout().is_terminal();
 
     if use_tui {
         let live = Arc::new(Mutex::new(LiveState {
@@ -627,11 +865,11 @@ pub async fn run_cli() -> Result<(), String> {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| repo.display().to_string());
-        let model_id = cli.model.clone();
+        let model_id = cli.model.model.clone();
         let cfg = RunConfig {
             repo_root: repo,
             goal,
-            model_id: cli.model,
+            model_id: cli.model.model,
             provider_name: provider.as_str().to_owned(),
             model,
             planner_model,
@@ -639,27 +877,35 @@ pub async fn run_cli() -> Result<(), String> {
             enable_sweep: !cli.no_sweep,
             enable_variant_analysis: !cli.no_variant_analysis,
             max_parallel_workers: cli.workers,
-            limit_turns: cli.limit,
+            limit_turns: cli.limits.limit,
             budget,
             live_url: live_url.clone(),
             twin: twin.clone(),
             live: Some(live.clone()),
         };
-        let worker =
-            tokio::spawn(async move { run_review_with_diff(&store, cfg, diff_scope).await });
-        let tui_res = tokio::task::spawn_blocking(move || run_tui(&target_name, &model_id, live))
-            .await
-            .map_err(|e| format!("tui task failed: {e}"))?;
-        worker.abort();
-        return tui_res;
+        let run_store = store.clone();
+        let review =
+            tokio::spawn(async move { run_review_with_diff(&run_store, cfg, diff_scope).await });
+        let tui_live = live.clone();
+        let ctx = BrowseContext {
+            store: store.clone(),
+            url: live_url.as_ref().map(|u| u.origin().to_owned()),
+        };
+        let tui_res =
+            tokio::task::spawn_blocking(move || run_tui(ctx, &target_name, &model_id, tui_live))
+                .await
+                .map_err(|e| format!("tui task failed: {e}"));
+        let closing = close_tui_run(&store, &live, review, &data_dir).await?;
+        println!("{closing}");
+        return tui_res?;
     }
 
-    let summary = run_review_with_diff(
+    let summary = run_until_ctrl_c(
         &store,
         RunConfig {
             repo_root: repo,
             goal,
-            model_id: cli.model,
+            model_id: cli.model.model,
             provider_name: provider.as_str().to_owned(),
             model,
             planner_model,
@@ -667,7 +913,7 @@ pub async fn run_cli() -> Result<(), String> {
             enable_sweep: !cli.no_sweep,
             enable_variant_analysis: !cli.no_variant_analysis,
             max_parallel_workers: cli.workers,
-            limit_turns: cli.limit,
+            limit_turns: cli.limits.limit,
             budget,
             live_url,
             twin,
@@ -676,19 +922,23 @@ pub async fn run_cli() -> Result<(), String> {
         diff_scope,
     )
     .await?;
+    print_warning(&summary);
 
-    if cli.sarif {
+    if !summary.skipped.is_empty() {
+        eprintln!("not reviewed: {}", summary.skipped.join("; "));
+    }
+    if cli.output.sarif {
         eprintln!(
-            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | stop: {}",
+            "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
             summary.run_id,
             summary.indexed_files,
-            summary.coverage.entry_points_audited,
-            summary.coverage.entry_points_total,
+            summary.coverage,
             summary.findings.len(),
             summary.usage.input_tokens,
             summary.usage.output_tokens,
             summary.usage.cache_read_tokens,
             summary.usage.cache_write_tokens,
+            summary.spend,
             summary.stop_reason
         );
         let detailed = list_findings_detailed(&store, summary.run_id)?;
@@ -699,18 +949,18 @@ pub async fn run_cli() -> Result<(), String> {
         return Ok(());
     }
 
-    if cli.json {
+    if cli.output.json {
         eprintln!(
-            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | stop: {}",
+            "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
             summary.run_id,
             summary.indexed_files,
-            summary.coverage.entry_points_audited,
-            summary.coverage.entry_points_total,
+            summary.coverage,
             summary.findings.len(),
             summary.usage.input_tokens,
             summary.usage.output_tokens,
             summary.usage.cache_read_tokens,
             summary.usage.cache_write_tokens,
+            summary.spend,
             summary.stop_reason
         );
         let judge_rows = to_judge_findings_with_store(&store, &summary.findings);
@@ -721,22 +971,22 @@ pub async fn run_cli() -> Result<(), String> {
     }
 
     println!(
-        "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | stop: {}",
+        "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
         summary.run_id,
         summary.indexed_files,
-        summary.coverage.entry_points_audited,
-        summary.coverage.entry_points_total,
+        summary.coverage,
         summary.findings.len(),
         summary.usage.input_tokens,
         summary.usage.output_tokens,
         summary.usage.cache_read_tokens,
         summary.usage.cache_write_tokens,
+        summary.spend,
         summary.stop_reason
     );
     let detailed = list_findings_detailed(&store, summary.run_id)?;
     for f in &detailed {
         println!(
-            "- [#{} {}] {} ({}:{}-{}) [{}]\n  {}",
+            "- [#{} {}] {} ({}:{}-{}) [{}]{}\n  {}",
             f.id,
             f.severity,
             f.name,
@@ -744,10 +994,73 @@ pub async fn run_cli() -> Result<(), String> {
             f.line_start,
             f.line_end,
             format_quality_badge(&f.quality),
+            f.possible_duplicate_of
+                .map(|id| format!(" [possible duplicate of #{id}]"))
+                .unwrap_or_default(),
             f.summary
         );
     }
     Ok(())
+}
+
+/// Runs a review without a live view. Ctrl-C ends the run now: dropping the review settles
+/// its record, so the next command does not find a run that looks alive.
+pub async fn run_until_ctrl_c(
+    store: &Store,
+    cfg: RunConfig,
+    diff_scope: Option<Vec<String>>,
+) -> Result<RunSummary, String> {
+    tokio::select! {
+        res = run_review_with_diff(store, cfg, diff_scope) => res,
+        Ok(()) = tokio::signal::ctrl_c() => Err(
+            "stopped by Ctrl-C. Findings recorded so far are kept; open them with `sekiwake open`".to_owned(),
+        ),
+    }
+}
+
+fn print_warning(summary: &RunSummary) {
+    if let Some(warning) = &summary.warning {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// Ends the review once the terminal UI has closed. Returns the closing message, or
+/// the error that failed the run. A run that was still going is recorded as stopped.
+pub async fn close_tui_run(
+    store: &Store,
+    live: &LiveHandle,
+    review: tokio::task::JoinHandle<Result<RunSummary, String>>,
+    data_dir: &Path,
+) -> Result<String, String> {
+    review.abort();
+    let (run_id, ending, warning) = match review.await {
+        Ok(res) => {
+            let summary = res?;
+            (summary.run_id, summary.status, summary.warning)
+        }
+        Err(join) => {
+            if join.is_panic() {
+                let msg = format!("the review crashed: {join}. Run the same command again.");
+                stop_run(store, live, Some(&msg))?;
+                return Err(msg);
+            }
+            match stop_run(store, live, None)? {
+                Some(id) => (id, "stopped".to_owned(), None),
+                None => return Ok("Stopped before the run started. Nothing was saved.".to_owned()),
+            }
+        }
+    };
+    let mut out = String::new();
+    if let Some(warning) = warning {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    let count = list_findings(store, run_id)?.len();
+    let _ = write!(
+        out,
+        "Run #{run_id} {ending}, {count} finding(s) recorded. View them with:\n  sekiwake open {run_id}{}",
+        data_dir_flag(data_dir)
+    );
+    Ok(out)
 }
 
 /// Result returned by `seed_demo_run` for CLI and integration tests.
@@ -799,7 +1112,7 @@ fn env_key_present(name: &str) -> bool {
         .is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Formats the zero-key `--check` environment readiness report.
+/// Formats the zero-key `sekiwake check` environment readiness report.
 /// Reports ONLY `set`/`unset` for API keys (never key values).
 pub fn format_environment_check() -> String {
     let mut out = String::new();
@@ -858,10 +1171,28 @@ pub fn format_environment_check() -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Tip: run `sekiwake --demo` (or `sekiwake --demo --ui`) for a zero-key local walkthrough."
+            "Tip: run `sekiwake demo` for a sample run that needs no API key."
         );
     }
     out
+}
+
+/// Replays the saved HTTP proof of one finding. `None` means it never had one; a
+/// proof that exists but cannot be replayed is an error, so no caller loses count of it.
+async fn replay_http_proof(
+    store: &Store,
+    finding_id: i64,
+    target: Option<&ScopedTarget>,
+    repo_root: &Path,
+) -> Option<Result<ProofRunResult, String>> {
+    match (load_saved_proof(store, finding_id), target) {
+        (Ok(None), _) => None,
+        (Err(e), _) => Some(Err(e)),
+        (Ok(Some(_)), Some(t)) => Some(replay_saved_proof(store, finding_id, t, repo_root).await),
+        (Ok(Some(_)), None) => Some(Err(
+            "this HTTP proof needs --url, for example --url http://127.0.0.1:3000".to_owned(),
+        )),
+    }
 }
 
 /// Seeds a realistic, self-contained local demo repository and SQLite run
@@ -1024,7 +1355,14 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
             Ok((rid, gid, i_http, i_c))
         })?;
 
-    mark_file_audited(&store, indexed.target_id, goal_id, "lib/auth.js")?;
+    mark_lines_read(
+        &store,
+        indexed.target_id,
+        goal_id,
+        "lib/auth.js",
+        1,
+        i64::MAX,
+    )?;
 
     // Finding 1: Critical SQLi with executed HTTP proof + redacted http_exchange + replayable ProofSpec.
     let f1 = record_finding(
@@ -1049,9 +1387,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
     )?;
 
     let demo_http_spec = ProofSpec {
-        oracle: ProofOracle::AuthBypass {
-            expected_field: "admin_internal_item".to_owned(),
-        },
+        oracle: ProofOracle::Computed,
         auth_sessions: vec![],
         jwt_sessions: vec![],
         setup: None,
@@ -1064,25 +1400,26 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         },
         probe: ProbeRequest {
             method: "GET".to_owned(),
-            path: "/api/search?q=%27%20OR%201=1--".to_owned(),
+            path: "/api/search?q=%27%20UNION%20SELECT%20{{A}}*{{B}},%27x%27--".to_owned(),
             headers: vec![("Accept".to_owned(), "application/json".to_owned())],
             body: String::new(),
             cred_ref: None,
         },
-        rationale: "Differential negative-control query returns normal catalog items while SQL predicate probe returns restricted admin_internal_item row.".to_owned(),
+        witness: None,
+        rationale: "Differential negative-control query returns normal catalog items while the UNION probe returns a product that only the database computed.".to_owned(),
     };
     let probe_ex = RawExchange {
         method: "GET".to_owned(),
-        path: "/api/search?q=%27%20OR%201=1--".to_owned(),
-        url: "http://127.0.0.1:3000/api/search?q=%27%20OR%201=1--".to_owned(),
+        path: "/api/search?q=%27%20UNION%20SELECT%201009*1013,%27x%27--".to_owned(),
+        url: "http://127.0.0.1:3000/api/search?q=%27%20UNION%20SELECT%201009*1013,%27x%27--".to_owned(),
         peer_addr: "127.0.0.1:3000".to_owned(),
         status: 200,
         location: String::new(),
-        req_head_redacted: "GET /api/search?q=%27%20OR%201=1-- HTTP/1.1\r\nHost: 127.0.0.1:3000\r\nAuthorization: [REDACTED]\r\nAccept: application/json\r\n".to_owned(),
+        req_head_redacted: "GET /api/search?q=%27%20UNION%20SELECT%201009*1013,%27x%27-- HTTP/1.1\r\nHost: 127.0.0.1:3000\r\nAuthorization: [REDACTED]\r\nAccept: application/json\r\n".to_owned(),
         resp_head_redacted: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: [REDACTED]\r\n".to_owned(),
         req_body_bytes: Vec::new(),
-        resp_body: "{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":99,\"title\":\"admin_internal_item\"}]}".to_owned(),
-        resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":99,\"title\":\"admin_internal_item\"}]}".to_vec(),
+        resp_body: "{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":1022117,\"title\":\"x\"}]}".to_owned(),
+        resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":1022117,\"title\":\"x\"}]}".to_vec(),
         set_cookies: Vec::new(),
     };
     let ctrl_ex = RawExchange {
@@ -1099,6 +1436,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"}]}".to_vec(),
         set_cookies: Vec::new(),
     };
+    let baseline = ProofBaseline::of(None, &ctrl_ex);
     commit_http_proof(
         &store,
         f1.id,
@@ -1108,14 +1446,15 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
             verified_fixed: false,
             passed_replays: 3,
             total_replays: 3,
-            reason: "executed proof verified (3/3 fresh-nonce replays passed)".to_owned(),
+            reason: "The proof worked 3 out of 3 times".to_owned(),
             audit_log: vec![
-                "trial 1/3: auth_bypass field='admin_internal_item': probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
-                "trial 2/3: auth_bypass field='admin_internal_item': probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
-                "trial 3/3: auth_bypass field='admin_internal_item': probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
+                "trial 1/3: computed 1019*1031=1050589: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
+                "trial 2/3: computed 1021*1033=1054693: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
+                "trial 3/3: computed 1009*1013=1022117: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
             ],
             last_probe: Some(probe_ex),
             last_control: Some(ctrl_ex),
+            baseline: Some(baseline),
         },
     )?;
 
@@ -1150,7 +1489,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         "control_input": "demo-tag",
         "rationale": "32-byte input overflows 16-byte stack buffer in src/parser.c while 8-byte control exits 0 cleanly.",
         "reproduced": true,
-        "reason": "ASan/UBSan reproduced defect in parser.c (control clean)"
+        "reason": "The sanitizer reported the overflow in parser.c. The normal input ran without a report"
     })
     .to_string();
     let twin_probe_out = TwinOutput {
@@ -1173,7 +1512,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         &twin_probe_out,
         &twin_ctrl_out,
         true,
-        "ASan/UBSan reproduced defect in parser.c (control clean)",
+        "The sanitizer reported the overflow in parser.c. The normal input ran without a report",
     )?;
 
     // Finding 3: Medium static source_trace finding in routes/eval.js.
