@@ -11,10 +11,11 @@ use std::path::Path;
 use serde::Serialize;
 
 pub(crate) use identity::class_key;
+pub(crate) use proof::base_handle;
 pub use proof::{
-    DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofOracle, ProofRunResult, ProofSpec, SessionStep,
-    commit_http_proof, execute_and_judge_proof, extract_session_credentials, populate_jwt_session,
-    replay_saved_proof,
+    DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec,
+    SessionStep, commit_http_proof, execute_and_judge_proof, extract_session_credentials,
+    load_saved_proof, populate_jwt_session, replay_saved_proof,
 };
 pub use quality::{FindingQuality, evaluate_finding_quality};
 pub use repo::{

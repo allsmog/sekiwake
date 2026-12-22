@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -25,9 +25,12 @@ pub enum ProofOracle {
     /// Rust mints two random 4-digit primes `{{A}}` and `{{B}}`; probe response
     /// must contain their product `A*B` (absent from request) and control must not.
     Computed,
-    /// Rust mints a random 16-hex `{{NONCE}}` planted via `setup`; probe response
-    /// must contain `{{NONCE}}` and control must not.
+    /// Rust mints a random 16-hex `{{NONCE}}` planted via a required `setup`; the
+    /// probe must not carry it, its response must contain it, and control must not.
     Planted,
+    /// `setup` is the unauthorized write of `{{NONCE}}`, and `probe` is a read-back
+    /// by a different identity (the owner) that must return the nonce.
+    CrossUserWrite,
     /// Probe response must contain both first and last non-empty lines of a
     /// repo-confined file (e.g. `package.json`), and control must not.
     RepoFile { file_path: String },
@@ -35,7 +38,9 @@ pub enum ProofOracle {
     /// probe must return 3xx with `Location` starting with that origin and control must not.
     RedirectTarget,
     /// Auth/SQLi login bypass or unauthorized data leak: probe must return 2xx
-    /// containing `expected_field` (len >= 4) that is absent from benign control.
+    /// containing `expected_field` (len >= 4) that is absent from benign control on
+    /// the same route. The field is static text, so it counts as executed proof only
+    /// when Rust controls the credential (see `ProofSpec::shows_bug`).
     AuthBypass { expected_field: String },
 }
 
@@ -46,6 +51,9 @@ pub enum ProofOracle {
 pub struct SessionStep {
     pub cred_ref: String,
     pub request: ProbeRequest,
+    /// Status the login answered with when the proof was made; replay must match it.
+    #[serde(default)]
+    pub status: Option<u16>,
 }
 
 /// Declarative JWT verification token step stored in `ProofSpec::jwt_sessions`
@@ -76,6 +84,246 @@ pub struct ProofSpec {
     pub probe: ProbeRequest,
     #[serde(default)]
     pub rationale: String,
+}
+
+impl ProofSpec {
+    /// Whether a passing `result` shows the bug itself. Nonce, product, file, and
+    /// redirect oracles always do. `AuthBypass` matches text the model chose, so it
+    /// does only when Rust made the credential: a login accepted with a random value
+    /// in front of its password, or a forged token accepted where the control gets 401/403.
+    pub fn shows_bug(&self, result: &ProofRunResult) -> bool {
+        let refused = result
+            .last_control
+            .as_ref()
+            .is_some_and(|c| matches!(c.status, 401 | 403));
+        result.reproduced
+            && (!matches!(self.oracle, ProofOracle::AuthBypass { .. })
+                || self.is_password_login()
+                || (refused && self.is_forged_token()))
+    }
+
+    fn same_request_line(&self) -> bool {
+        let (p, c) = (&self.probe, &self.control);
+        p.method.eq_ignore_ascii_case(&c.method) && p.path == c.path && p.headers == c.headers
+    }
+
+    fn is_password_login(&self) -> bool {
+        matches!(self.oracle, ProofOracle::AuthBypass { .. })
+            && self.same_request_line()
+            && self.probe.cred_ref.is_none()
+            && self.control.cred_ref.is_none()
+            // A fresh value elsewhere could register a new account on every trial.
+            && !self.probe.body.contains("{{")
+            && salt_password(&self.probe.body, "x").is_some()
+            && salt_password(&self.control.body, "x").is_some()
+    }
+
+    fn is_forged_token(&self) -> bool {
+        let handle = self.probe.cred_ref.as_deref().map(base_handle);
+        self.same_request_line()
+            && self.probe.body == self.control.body
+            && self
+                .jwt_sessions
+                .iter()
+                .any(|j| Some(j.cred_ref.as_str()) == handle)
+    }
+
+    /// Same method and path, where only the query and numbered segments may differ.
+    fn same_route(&self) -> bool {
+        let segments = |r: &ProbeRequest| -> Vec<String> {
+            let path = r.path.split('?').next().unwrap_or("");
+            path.split('/').map(str::to_owned).collect()
+        };
+        let has_digit = |s: &str| s.bytes().any(|b| b.is_ascii_digit());
+        let (p, c) = (segments(&self.probe), segments(&self.control));
+        self.probe.method.eq_ignore_ascii_case(&self.control.method)
+            && p.len() == c.len()
+            && p.iter()
+                .zip(&c)
+                .all(|(a, b)| a == b || (has_digit(a) && has_digit(b)))
+    }
+}
+
+/// Credential handle behind a `cookie:<name>:<handle>` or plain reference.
+pub(crate) fn base_handle(raw: &str) -> &str {
+    let t = raw.trim();
+    match t.strip_prefix("cookie:").and_then(|r| r.split_once(':')) {
+        Some((_, handle)) => handle.trim(),
+        None => t,
+    }
+}
+
+/// Puts `salt` in front of every password in a JSON or form body, so a login that
+/// still succeeds cannot have used a valid password. `None` when there is none.
+fn salt_password(body: &str, salt: &str) -> Option<String> {
+    fn is_password(key: &str) -> bool {
+        let k = key.to_ascii_lowercase().replace(['_', '-'], "");
+        matches!(
+            k.as_str(),
+            "password" | "passwd" | "pass" | "pwd" | "userpassword" | "loginpassword"
+        )
+    }
+    fn walk(v: &mut serde_json::Value, salt: &str) -> bool {
+        let mut found = false;
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if is_password(k)
+                        && let Some(s) = val.as_str()
+                    {
+                        *val = format!("{salt}{s}").into();
+                        found = true;
+                    } else {
+                        found |= walk(val, salt);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    found |= walk(item, salt);
+                }
+            }
+            _ => {}
+        }
+        found
+    }
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(body) {
+        return walk(&mut v, salt).then(|| v.to_string());
+    }
+    let mut found = false;
+    let pairs: Vec<String> = body
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) if is_password(k) => {
+                found = true;
+                format!("{k}={salt}{v}")
+            }
+            _ => pair.to_owned(),
+        })
+        .collect();
+    found.then(|| pairs.join("&"))
+}
+
+/// What a response looked like, coarse enough to survive a healthy redeploy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ResponseShape {
+    status: u16,
+    kind: String,
+    #[serde(default)]
+    json_keys: Vec<String>,
+    #[serde(default)]
+    location: String,
+}
+
+impl ResponseShape {
+    fn of(ex: &RawExchange) -> Self {
+        let body = ex.resp_body.trim_start();
+        let json = serde_json::from_str::<serde_json::Value>(body).ok();
+        let kind = match &json {
+            _ if body.is_empty() => "empty",
+            Some(_) => "json",
+            None if body.starts_with('<') => "html",
+            None => "text",
+        };
+        Self {
+            status: ex.status,
+            kind: kind.to_owned(),
+            json_keys: json
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default(),
+            // Stored, so masked. A replay is masked the same way before the comparison.
+            location: redact_secrets(ex.location.split('?').next().unwrap_or("")),
+        }
+    }
+
+    /// Whether `ex` still answers this way. New JSON fields are allowed.
+    fn matches(&self, ex: &RawExchange) -> bool {
+        let now = Self::of(ex);
+        self.status == now.status
+            && self.kind == now.kind
+            && self.location == now.location
+            && self.json_keys.iter().all(|k| now.json_keys.contains(k))
+    }
+}
+
+/// How the requests behaved when the proof was made. A replay may call the bug
+/// fixed only while the control (and setup) still behave this way.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProofBaseline {
+    control: ResponseShape,
+    probe: ResponseShape,
+    setup: Option<ResponseShape>,
+}
+
+impl ProofBaseline {
+    pub fn of(setup: Option<&RawExchange>, control: &RawExchange, probe: &RawExchange) -> Self {
+        Self {
+            control: ResponseShape::of(control),
+            probe: ResponseShape::of(probe),
+            setup: setup.map(ResponseShape::of),
+        }
+    }
+
+    /// Why a replay trial whose probe missed is not evidence of a fix, if it is not.
+    fn fix_blocker(
+        &self,
+        spec: &ProofSpec,
+        setup: Option<&RawExchange>,
+        ctrl: &RawExchange,
+        probe: &RawExchange,
+    ) -> Option<String> {
+        let missing = |s: u16| matches!(s, 404 | 405 | 410);
+        if !self.control.matches(ctrl) {
+            return Some(format!(
+                "the control no longer behaves as it did when the proof was made (HTTP {} then, HTTP {} now); check the login, route, and rate limits",
+                self.control.status, ctrl.status
+            ));
+        }
+        if !(200..=499).contains(&probe.status) || probe.status == 429 {
+            return Some(format!("the probe got HTTP {}", probe.status));
+        }
+        if missing(ctrl.status) && missing(probe.status) {
+            return Some("control and probe are both missing, so the route may have moved".into());
+        }
+        // A refused session is a fix only if the same session still works on the control.
+        let handle = |r: &ProbeRequest| r.cred_ref.as_deref().map(|c| base_handle(c).to_owned());
+        let probe_handle = handle(&spec.probe);
+        let has_session = spec
+            .auth_sessions
+            .iter()
+            .any(|s| Some(&s.cred_ref) == probe_handle.as_ref());
+        let session_works = handle(&spec.control) == probe_handle && ctrl.status < 300;
+        if probe.status == 401 && has_session && !session_works {
+            return Some("the probe's session was not accepted (HTTP 401)".to_owned());
+        }
+        let setup_ok = match (&self.setup, setup) {
+            (Some(then), Some(now)) => then.matches(now),
+            (then, now) => then.is_none() && now.is_none(),
+        };
+        match spec.oracle {
+            // The owner must still be able to read; the write may now be forbidden.
+            ProofOracle::CrossUserWrite if !self.probe.matches(probe) => {
+                Some("the owner's read-back no longer works".to_owned())
+            }
+            ProofOracle::CrossUserWrite if setup.is_some_and(|s| s.status == 403) => None,
+            _ if !setup_ok => Some(format!(
+                "the setup request no longer works (HTTP {})",
+                setup.map_or(0, |s| s.status)
+            )),
+            ProofOracle::AuthBypass { .. }
+                if (200..=299).contains(&probe.status)
+                    && !(spec.is_password_login() && ResponseShape::of(ctrl).matches(probe)) =>
+            {
+                Some(format!(
+                    "the probe still gets HTTP {}; missing text alone does not show access is closed",
+                    probe.status
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn base64url_encode(data: &[u8]) -> String {
@@ -212,6 +460,8 @@ pub struct ProofRunResult {
     pub last_probe: Option<RawExchange>,
     #[serde(skip)]
     pub last_control: Option<RawExchange>,
+    #[serde(skip)]
+    pub baseline: Option<ProofBaseline>,
 }
 
 const FOUR_DIGIT_PRIMES: &[u64] = &[
@@ -258,6 +508,31 @@ fn substitute_req(req: &ProbeRequest, replacements: &[(&str, &str)]) -> ProbeReq
     }
 }
 
+/// Whether `req` itself carries `needle`, also when percent-encoded or JSON-escaped,
+/// so an echo of the request cannot pass for proof.
+fn request_carries(req: &ProbeRequest, needle: &str) -> bool {
+    let mut raw = format!("{}\n{}", req.path, req.body);
+    for (_, v) in &req.headers {
+        raw.push('\n');
+        raw.push_str(v);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = raw.get(i + 1..i + 3).filter(|_| bytes[i] == b'%');
+        if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&out).replace('\\', "");
+    raw.contains(needle) || decoded.contains(&needle.replace('\\', ""))
+}
+
 fn requests_identical(a: &ProbeRequest, b: &ProbeRequest) -> bool {
     a.method.eq_ignore_ascii_case(&b.method)
         && a.path == b.path
@@ -276,7 +551,7 @@ pub async fn execute_and_judge_proof(
     vault: &CredentialVault,
     replays: usize,
 ) -> ProofRunResult {
-    execute_and_judge_proof_inner(target, repo_root, spec, vault, replays, false).await
+    execute_and_judge_proof_inner(target, repo_root, spec, vault, replays, None).await
 }
 
 async fn execute_and_judge_proof_inner(
@@ -285,7 +560,7 @@ async fn execute_and_judge_proof_inner(
     spec: &ProofSpec,
     vault: &CredentialVault,
     replays: usize,
-    is_replay: bool,
+    baseline: Option<&ProofBaseline>,
 ) -> ProofRunResult {
     let total = replays.max(1);
     if requests_identical(&spec.probe, &spec.control) {
@@ -300,6 +575,7 @@ async fn execute_and_judge_proof_inner(
             audit_log: vec![],
             last_probe: None,
             last_control: None,
+            baseline: None,
         };
     }
 
@@ -339,17 +615,25 @@ async fn execute_and_judge_proof_inner(
                     "auth_bypass expected_field must be at least 4 characters",
                 );
             }
+            if !spec.same_route() {
+                return fail_result(
+                    total,
+                    "auth_bypass control must use the probe's method and route; only the query, body, credential, or a numbered path segment may differ",
+                );
+            }
             None
         }
         _ => None,
     };
+    let salted_login = spec.is_password_login();
 
     let mut passed = 0usize;
-    let mut healthy_trials = 0usize;
+    let mut fixed_trials = 0usize;
     let mut audit_log = Vec::new();
     let mut last_probe = None;
     let mut last_control = None;
     let mut fail_reason = String::new();
+    let mut observed = None;
 
     for trial in 1..=total {
         let e1 = fresh_entropy_u64();
@@ -370,33 +654,66 @@ async fn execute_and_judge_proof_inner(
             ("{{REDIRECT_URL}}", redir_url.as_str()),
         ];
 
-        let mut setup_healthy = true;
-        if let Some(setup_tpl) = &spec.setup {
-            let setup_req = substitute_req(setup_tpl, &reps);
-            match send_probe(target, &setup_req, vault).await {
-                Ok(ex) => {
-                    if !(200..=499).contains(&ex.status) {
-                        setup_healthy = false;
-                    }
-                }
+        let setup_req = spec.setup.as_ref().map(|s| substitute_req(s, &reps));
+        let ctrl_req = substitute_req(&spec.control, &reps);
+        let mut probe_req = substitute_req(&spec.probe, &reps);
+        if salted_login && let Some(body) = salt_password(&probe_req.body, &fresh_nonce_hex()) {
+            probe_req.body = body;
+        }
+
+        // Refuse any spec whose probe already carries what its response must show.
+        let handle = |r: &ProbeRequest| r.cred_ref.as_deref().map(|c| base_handle(c).to_owned());
+        let refusal = match &spec.oracle {
+            ProofOracle::Computed if request_carries(&probe_req, &prod) => {
+                "computed oracle product appeared literally in request"
+            }
+            ProofOracle::Planted | ProofOracle::CrossUserWrite
+                if !setup_req
+                    .as_ref()
+                    .is_some_and(|s| request_carries(s, &nonce)) =>
+            {
+                "this oracle needs a setup request that writes {{NONCE}}"
+            }
+            ProofOracle::Planted | ProofOracle::CrossUserWrite
+                if request_carries(&probe_req, &nonce) =>
+            {
+                "the probe must not contain {{NONCE}}, because an echo of the request would pass; write it in setup and read it back in probe"
+            }
+            ProofOracle::CrossUserWrite
+                if setup_req.as_ref().and_then(handle) == handle(&probe_req) =>
+            {
+                "cross_user_write needs a setup and probe with different credentials"
+            }
+            ProofOracle::RepoFile { .. }
+                if repo_markers.as_ref().is_some_and(|(head, tail)| {
+                    request_carries(&probe_req, head) && request_carries(&probe_req, tail)
+                }) =>
+            {
+                "the probe already contains the file content it should read"
+            }
+            ProofOracle::AuthBypass { expected_field }
+                if request_carries(&probe_req, expected_field.trim()) =>
+            {
+                "the probe already contains expected_field, so an echo would pass"
+            }
+            _ => "",
+        };
+        if !refusal.is_empty() {
+            fail_reason = refusal.to_owned();
+            audit_log.push(fail_reason.clone());
+            break;
+        }
+
+        let mut setup_ex = None;
+        if let Some(setup_req) = &setup_req {
+            match send_probe(target, setup_req, vault).await {
+                Ok(ex) => setup_ex = Some(ex),
                 Err(e) => {
                     fail_reason = format!("trial {trial} setup failed: {e}");
                     audit_log.push(fail_reason.clone());
                     break;
                 }
             }
-        }
-
-        let ctrl_req = substitute_req(&spec.control, &reps);
-        let probe_req = substitute_req(&spec.probe, &reps);
-
-        // Computed oracle safety check: product MUST NOT appear in the probe request itself.
-        if matches!(spec.oracle, ProofOracle::Computed)
-            && (probe_req.path.contains(&prod) || probe_req.body.contains(&prod))
-        {
-            fail_reason = "computed oracle product appeared literally in request".to_owned();
-            audit_log.push(fail_reason.clone());
-            break;
         }
 
         let ctrl_ex = match send_probe(target, &ctrl_req, vault).await {
@@ -416,30 +733,25 @@ async fn execute_and_judge_proof_inner(
             }
         };
 
-        if setup_healthy
-            && (200..=499).contains(&ctrl_ex.status)
-            && (200..=499).contains(&probe_ex.status)
-        {
-            healthy_trials += 1;
-        }
-
-        let (trial_ok, detail) = match &spec.oracle {
+        let (p_hit, c_hit, detail) = match &spec.oracle {
             ProofOracle::Computed => {
                 let p_hit = probe_ex.resp_body.contains(&prod);
                 let c_hit = ctrl_ex.resp_body.contains(&prod);
                 (
-                    p_hit && !c_hit,
+                    p_hit,
+                    c_hit,
                     format!(
                         "computed {p_a}*{p_b}={prod}: probe_hit={p_hit} (status {}), ctrl_hit={c_hit} (status {})",
                         probe_ex.status, ctrl_ex.status
                     ),
                 )
             }
-            ProofOracle::Planted => {
+            ProofOracle::Planted | ProofOracle::CrossUserWrite => {
                 let p_hit = probe_ex.resp_body.contains(&nonce);
                 let c_hit = ctrl_ex.resp_body.contains(&nonce);
                 (
-                    p_hit && !c_hit,
+                    p_hit,
+                    c_hit,
                     format!(
                         "planted nonce={nonce}: probe_hit={p_hit} (status {}), ctrl_hit={c_hit} (status {})",
                         probe_ex.status, ctrl_ex.status
@@ -451,7 +763,8 @@ async fn execute_and_judge_proof_inner(
                 let p_hit = probe_ex.resp_body.contains(head) && probe_ex.resp_body.contains(tail);
                 let c_hit = ctrl_ex.resp_body.contains(head) && ctrl_ex.resp_body.contains(tail);
                 (
-                    p_hit && !c_hit,
+                    p_hit,
+                    c_hit,
                     format!(
                         "repo_file head+tail: probe_hit={p_hit} (status {}), ctrl_hit={c_hit} (status {})",
                         probe_ex.status, ctrl_ex.status
@@ -464,7 +777,8 @@ async fn execute_and_judge_proof_inner(
                 let c_hit = (300..=399).contains(&ctrl_ex.status)
                     && ctrl_ex.location.starts_with(&redir_origin);
                 (
-                    p_hit && !c_hit,
+                    p_hit,
+                    c_hit,
                     format!(
                         "redirect_target: probe_status={} loc='{}', ctrl_status={} loc='{}'",
                         probe_ex.status, probe_ex.location, ctrl_ex.status, ctrl_ex.location
@@ -478,7 +792,8 @@ async fn execute_and_judge_proof_inner(
                 let c_hit =
                     (200..=299).contains(&ctrl_ex.status) && ctrl_ex.resp_body.contains(needle);
                 (
-                    p_hit && !c_hit,
+                    p_hit,
+                    c_hit,
                     format!(
                         "auth_bypass field='{needle}': probe_hit={p_hit} (status {}), ctrl_hit={c_hit} (status {})",
                         probe_ex.status, ctrl_ex.status
@@ -488,22 +803,30 @@ async fn execute_and_judge_proof_inner(
         };
 
         audit_log.push(format!("trial {trial}/{total}: {detail}"));
-        last_probe = Some(probe_ex);
-        last_control = Some(ctrl_ex);
-        if trial_ok {
+        if p_hit && !c_hit {
             passed += 1;
+        } else if p_hit {
+            fail_reason = detail;
+        } else if let Some(base) = baseline {
+            match base.fix_blocker(spec, setup_ex.as_ref(), &ctrl_ex, &probe_ex) {
+                None => fixed_trials += 1,
+                Some(why) => fail_reason = format!("not proof of a fix: {why}"),
+            }
         } else {
             fail_reason = detail;
         }
+        observed = Some(ProofBaseline::of(setup_ex.as_ref(), &ctrl_ex, &probe_ex));
+        last_probe = Some(probe_ex);
+        last_control = Some(ctrl_ex);
     }
 
     let reproduced = passed == total;
-    let verified_fixed = is_replay && !reproduced && passed == 0 && healthy_trials == total;
+    let verified_fixed = fixed_trials == total;
     let reason = if reproduced {
         format!("executed proof verified ({passed}/{total} fresh-nonce replays passed)")
     } else if verified_fixed {
         format!(
-            "verified_fixed: saved proof passed 0/{total} replays across {healthy_trials}/{total} healthy negative-control trials (2xx-4xx)"
+            "verified_fixed: saved proof passed 0/{total} replays while the control behaved as it did when the proof was made"
         )
     } else if fail_reason.is_empty() {
         format!("inconclusive ({passed}/{total} replays passed)")
@@ -511,7 +834,7 @@ async fn execute_and_judge_proof_inner(
         format!("inconclusive ({passed}/{total}): {fail_reason}")
     };
 
-    ProofRunResult {
+    let mut result = ProofRunResult {
         reproduced,
         verified_fixed,
         passed_replays: passed,
@@ -520,7 +843,14 @@ async fn execute_and_judge_proof_inner(
         audit_log,
         last_probe,
         last_control,
+        baseline: baseline.cloned().or(observed),
+    };
+    if reproduced && !spec.shows_bug(&result) {
+        result.reason = format!(
+            "probe differed from its control in {passed}/{total} replays, but static text cannot show the access was unauthorized"
+        );
     }
+    result
 }
 
 fn fail_result(total: usize, msg: &str) -> ProofRunResult {
@@ -533,23 +863,34 @@ fn fail_result(total: usize, msg: &str) -> ProofRunResult {
         audit_log: vec![msg.to_owned()],
         last_probe: None,
         last_control: None,
+        baseline: None,
     }
 }
 
-/// Atomically persists redacted `http_exchange` evidence snapshots (probe as
-/// `reproducer`, control as `supporting`), updates `evidence_version`, and
-/// applies the monotonic verification verdict + replayable `ProofSpec`.
+/// Persists redacted `http_exchange` evidence snapshots, updates `evidence_version`,
+/// and applies the monotonic verification verdict + replayable `ProofSpec`. Only a
+/// probe that showed the bug is a `reproducer`; an inconclusive attempt binds nothing.
 pub fn commit_http_proof(
     store: &Store,
     finding_id: i64,
     spec: &ProofSpec,
     result: &ProofRunResult,
 ) -> Result<i64, String> {
-    if let Some(probe) = &result.last_probe {
-        bind_http_exchange(store, finding_id, probe, "reproducer", "verified probe")?;
-    }
-    if let Some(ctrl) = &result.last_control {
-        bind_http_exchange(store, finding_id, ctrl, "supporting", "negative control")?;
+    let shows_bug = spec.shows_bug(result);
+    let (role, note) = if shows_bug {
+        ("reproducer", "verified probe")
+    } else if result.verified_fixed {
+        ("supporting", "probe after the fix")
+    } else {
+        ("supporting", "probe that differs from its control")
+    };
+    if result.reproduced || result.verified_fixed {
+        if let Some(probe) = &result.last_probe {
+            bind_http_exchange(store, finding_id, probe, role, note)?;
+        }
+        if let Some(ctrl) = &result.last_control {
+            bind_http_exchange(store, finding_id, ctrl, "supporting", "negative control")?;
+        }
     }
     let replay_verdict = if result.reproduced {
         "reproduced"
@@ -566,6 +907,7 @@ pub fn commit_http_proof(
         "passed_replays": result.passed_replays,
         "total_replays": result.total_replays,
         "audit_log": result.audit_log.iter().map(|l| redact_secrets(l)).collect::<Vec<_>>(),
+        "baseline": result.baseline,
     })
     .to_string();
 
@@ -580,18 +922,26 @@ pub fn commit_http_proof(
         VerificationInput {
             finding_id,
             mode: "live_url",
-            verdict: if result.reproduced {
+            verdict: if shows_bug {
                 "reproduced"
             } else {
                 "inconclusive"
             },
             notes: &redact_secrets(&notes),
             twin_spec_json: &twin_spec_json,
-            promote_executed: result.reproduced,
+            promote_executed: shows_bug,
         },
     )?;
     if result.verified_fixed {
         update_finding_status(store, finding_id, "fixed")?;
+    } else if result.reproduced {
+        store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE findings SET status = 'open' WHERE id = ?1 AND status = 'fixed'",
+                params![finding_id],
+            )
+            .map_err(|e| format!("reopen finding failed: {e}"))
+        })?;
     }
     Ok(vid)
 }
@@ -663,51 +1013,86 @@ fn bind_http_exchange(
     })
 }
 
-/// Loads the latest saved `ProofSpec` from `finding_verifications.twin_spec` and
-/// replays it deterministically against `target` with ZERO LLM calls ($0).
+/// Loads the latest `ProofSpec` that reproduced for a finding, with the behavior
+/// recorded at that time. `None` means no HTTP proof was ever made.
+pub fn load_saved_proof(
+    store: &Store,
+    finding_id: i64,
+) -> Result<Option<(ProofSpec, Option<ProofBaseline>)>, String> {
+    let raw: Option<String> = store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT twin_spec FROM finding_verifications
+             WHERE finding_id = ?1 AND mode = 'live_url' AND twin_spec LIKE '%\"spec\"%'
+               AND twin_spec LIKE '%\"reproduced\":true%'
+             ORDER BY id DESC LIMIT 1",
+            params![finding_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("cannot load saved proof for finding #{finding_id}: {e}"))
+    })?;
+    let Some(raw) = raw else { return Ok(None) };
+    let mut val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid twin_spec JSON: {e}"))?;
+    let spec = serde_json::from_value(val["spec"].take())
+        .map_err(|e| format!("cannot decode saved ProofSpec: {e}"))?;
+    let baseline = serde_json::from_value(val["baseline"].take())
+        .map_err(|e| format!("cannot decode saved proof baseline: {e}"))?;
+    Ok(Some((spec, baseline)))
+}
+
+/// Replays the latest saved `ProofSpec` that reproduced against `target` with ZERO
+/// LLM calls ($0). A login, key, or token that no longer works is an error, never a verdict.
 pub async fn replay_saved_proof(
     store: &Store,
     finding_id: i64,
     target: &ScopedTarget,
     repo_root: &Path,
 ) -> Result<ProofRunResult, String> {
-    let raw_spec: String = store.with_conn(|conn| {
-        conn.query_row(
-            "SELECT twin_spec FROM finding_verifications
-             WHERE finding_id = ?1 AND twin_spec LIKE '%\"spec\"%'
-             ORDER BY id DESC LIMIT 1",
-            params![finding_id],
-            |r| r.get(0),
-        )
-        .map_err(|_| format!("no saved ProofSpec found for finding #{finding_id}"))
-    })?;
-    let val: serde_json::Value =
-        serde_json::from_str(&raw_spec).map_err(|e| format!("invalid twin_spec JSON: {e}"))?;
-    let spec: ProofSpec = serde_json::from_value(
-        val.get("spec")
-            .cloned()
-            .ok_or_else(|| "twin_spec missing 'spec' field".to_owned())?,
-    )
-    .map_err(|e| format!("cannot decode saved ProofSpec: {e}"))?;
+    let (spec, baseline) = load_saved_proof(store, finding_id)?
+        .ok_or_else(|| format!("no saved HTTP proof found for finding #{finding_id}"))?;
 
     let mut vault = CredentialVault::default();
     for step in &spec.auth_sessions {
-        if let Ok(ex) = send_probe(target, &step.request, &vault).await {
-            extract_session_credentials(&ex, &step.cred_ref, &mut vault);
+        let failed = |why: String| format!("login for session '{}' failed: {why}", step.cred_ref);
+        let ex = send_probe(target, &step.request, &vault)
+            .await
+            .map_err(failed)?;
+        let stored = extract_session_credentials(&ex, &step.cred_ref, &mut vault);
+        if stored.is_empty() || step.status.is_some_and(|s| s != ex.status) {
+            return Err(failed(format!("HTTP {}", ex.status)));
         }
     }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
     for jstep in &spec.jwt_sessions {
         populate_jwt_session(repo_root, jstep, &mut vault)?;
+        let exp = serde_json::from_str::<serde_json::Value>(&jstep.claims_json)
+            .ok()
+            .and_then(|c| c["exp"].as_f64());
+        if exp.is_some_and(|e| e <= now) {
+            return Err(format!(
+                "saved token '{}' has expired, so this proof can no longer be replayed",
+                jstep.cred_ref
+            ));
+        }
     }
-    let res = execute_and_judge_proof_inner(
+    let mut res = execute_and_judge_proof_inner(
         target,
         repo_root,
         &spec,
         &vault,
         DEFAULT_PROOF_REPLAYS,
-        true,
+        baseline.as_ref(),
     )
     .await;
+    if baseline.is_none() && !res.reproduced {
+        res.reason.push_str(
+            "; this proof was saved without a record of its control, so it cannot show a fix until it is replayed once on a build that still has the bug",
+        );
+    }
     commit_http_proof(store, finding_id, &spec, &res)?;
     Ok(res)
 }

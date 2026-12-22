@@ -658,7 +658,8 @@ async fn tool_replay_proof(
             let http_cnt: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM finding_verifications
-                     WHERE finding_id = ?1 AND twin_spec LIKE '%\"spec\"%'",
+                     WHERE finding_id = ?1 AND mode = 'live_url' AND twin_spec LIKE '%\"spec\"%'
+                       AND twin_spec LIKE '%\"reproduced\":true%'",
                     params![finding_id],
                     |r| r.get(0),
                 )

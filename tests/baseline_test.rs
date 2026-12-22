@@ -6618,3 +6618,427 @@ async fn candidates_on_neighboring_lines_all_reach_a_verifier() {
     assert_eq!(brief.matches("src/a.js:3-3").count(), 1, "{brief}");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Small stateful app for HTTP proof tests. `mode` is "live" (every bug present),
+/// "fixed" (every bug patched), or an outage that answers the same for all requests.
+struct ProofApp {
+    url: String,
+    mode: std::sync::Arc<std::sync::Mutex<String>>,
+    store: Store,
+    run_id: i64,
+    goal_id: i64,
+    target_id: i64,
+    root: PathBuf,
+}
+
+impl ProofApp {
+    async fn start(name: &str) -> Self {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = temp_dir(name);
+        fs::create_dir_all(root.join("repo")).unwrap();
+        fs::write(root.join("repo/app.js"), "app.get('/note/:id', show);\n").unwrap();
+        fs::write(root.join("repo/jwt.key"), "demo-signing-key").unwrap();
+        let store = Store::open(&root.join("data")).unwrap();
+        let target_id = index_repo(&store, &root.join("repo")).unwrap().target_id;
+        let (run_id, goal_id) = store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO runs(target_id, goal, model, provider, status)
+                     VALUES (?1, 'proofs', 'claude-haiku-5-5', 'anthropic', 'completed')",
+                    [target_id],
+                )
+                .unwrap();
+                let run = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO exploration_nodes(run_id, kind) VALUES (?1, 'goal')",
+                    [run],
+                )
+                .unwrap();
+                Ok((run, c.last_insert_rowid()))
+            })
+            .unwrap();
+        let mode = Arc::new(Mutex::new("live".to_owned()));
+        let notes = Arc::new(Mutex::new(
+            std::collections::HashMap::<String, String>::new(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_mode = mode.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mode = srv_mode.lock().unwrap().clone();
+                let notes = notes.clone();
+                tokio::spawn(async move {
+                    let (mut raw, mut buf) = (String::new(), [0u8; 4096]);
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        raw.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        let want = raw
+                            .split("Content-Length: ")
+                            .nth(1)
+                            .and_then(|r| r.lines().next()?.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let have = raw.split_once("\r\n\r\n").map(|(_, b)| b.len());
+                        if n == 0 || have.is_some_and(|h| h >= want) {
+                            break;
+                        }
+                    }
+                    let (status, body) = proof_app_reply(&raw, &mode, &notes);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Self {
+            url,
+            mode,
+            store,
+            run_id,
+            goal_id,
+            target_id,
+            root,
+        }
+    }
+
+    fn set_mode(&self, mode: &str) {
+        *self.mode.lock().unwrap() = mode.to_owned();
+    }
+
+    fn finding(&self, name: &str) -> i64 {
+        sekiwake::finding::record_finding(
+            &self.store,
+            sekiwake::finding::NewFinding {
+                run_id: self.run_id,
+                target_id: self.target_id,
+                parent_node_id: self.goal_id,
+                worker: "w1",
+                repo_root: &self.root.join("repo"),
+                vuln_class: name,
+                name,
+                severity: "high",
+                summary: "s",
+                counterevidence: "Checked app.js line 1; no guard.",
+                file_path: "app.js",
+                line_start: 1,
+                line_end: 1,
+                report_md: "r",
+                force_register: true,
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    /// Judges `spec` as the live verifier does and saves the outcome on finding `id`.
+    async fn prove(&self, id: i64, spec: serde_json::Value) -> sekiwake::finding::ProofRunResult {
+        let spec: sekiwake::finding::ProofSpec = serde_json::from_value(spec).unwrap();
+        let mut vault = sekiwake::governance::CredentialVault::default();
+        for user in ["a", "b"] {
+            vault.insert(user, "Authorization", format!("Bearer {user}"));
+        }
+        for step in &spec.jwt_sessions {
+            sekiwake::finding::populate_jwt_session(&self.root.join("repo"), step, &mut vault)
+                .unwrap();
+        }
+        let target = sekiwake::governance::admit_url(&self.url, &[]).unwrap();
+        let repo = self.root.join("repo");
+        let res =
+            sekiwake::finding::execute_and_judge_proof(&target, &repo, &spec, &vault, 3).await;
+        sekiwake::finding::commit_http_proof(&self.store, id, &spec, &res).unwrap();
+        res
+    }
+
+    async fn replay(&self, id: i64) -> Result<sekiwake::finding::ProofRunResult, String> {
+        let target = sekiwake::governance::admit_url(&self.url, &[]).unwrap();
+        sekiwake::finding::replay_saved_proof(&self.store, id, &target, &self.root.join("repo"))
+            .await
+    }
+
+    /// Reads one text expression from the row of finding `id`.
+    fn col(&self, id: i64, expr: &str) -> String {
+        let sql = format!("SELECT {expr} FROM findings f WHERE f.id = ?1");
+        self.store
+            .with_conn(|c| Ok(c.query_row(&sql, [id], |r| r.get(0)).unwrap()))
+            .unwrap()
+    }
+
+    fn cli(&self, args: &[&str]) -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+            .args(args)
+            .args(["--data-dir", self.root.join("data").to_str().unwrap()])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    }
+}
+
+fn proof_app_reply(
+    raw: &str,
+    mode: &str,
+    notes: &std::sync::Mutex<std::collections::HashMap<String, String>>,
+) -> (u16, String) {
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+    let mut line = head.split_whitespace();
+    let (method, path) = (line.next().unwrap_or(""), line.next().unwrap_or("/"));
+    let user = head
+        .split("Authorization: Bearer ")
+        .nth(1)
+        .and_then(|t| t.lines().next())
+        .unwrap_or("");
+    let fixed = mode == "fixed";
+    if path == "/login" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let email = v["email"].as_str().unwrap_or("");
+        let right = v["password"].as_str() == Some(&format!("pw-{email}"));
+        let bypass = !fixed && (email.contains("' OR 1=1") || email == "skip");
+        return if mode != "login_down" && (bypass || (right && "a b".contains(email))) {
+            (200, json!({"authentication": {"token": email}}).to_string())
+        } else {
+            (401, json!({"error": "bad login"}).to_string())
+        };
+    }
+    match mode {
+        "expired" => return (401, json!({"error": "expired"}).to_string()),
+        "limited" => return (429, "slow down".to_owned()),
+        "moved" => return (404, format!("Cannot {method} {path}")),
+        _ => {}
+    }
+    if let Some(id) = path.strip_prefix("/note/") {
+        let foreign = user.is_empty() || !path.ends_with(if user == "a" { "1" } else { "2" });
+        if fixed && foreign {
+            return (403, json!({"error": "not yours"}).to_string());
+        }
+        let mut notes = notes.lock().unwrap();
+        if method == "PUT" {
+            notes.insert(id.to_owned(), body.to_owned());
+        }
+        let note = notes.get(id).cloned().unwrap_or_default();
+        return (
+            200,
+            json!({"owner": format!("user-{id}"), "note": note}).to_string(),
+        );
+    }
+    match path {
+        "/about" => (200, "about our company".to_owned()),
+        "/home" => (200, "welcome home".to_owned()),
+        "/admin" if !fixed && user.starts_with("eyJhbGciOi") => (200, "admin panel".to_owned()),
+        "/admin" => (401, "sign in".to_owned()),
+        _ => (404, format!("Cannot {method} {path}")),
+    }
+}
+
+fn proof_req(method: &str, path: &str, body: &str, cred: Option<&str>) -> serde_json::Value {
+    json!({"method": method, "path": path, "headers": [], "body": body, "cred_ref": cred})
+}
+
+/// User B reads the note that its owner A planted.
+fn cross_user_read_spec() -> serde_json::Value {
+    let login = |u: &str| {
+        json!({"cred_ref": u, "request": proof_req("POST", "/login",
+        &json!({"email": u, "password": format!("pw-{u}")}).to_string(), None)})
+    };
+    json!({
+        "oracle": {"kind": "planted"},
+        "auth_sessions": [login("a"), login("b")],
+        "setup": proof_req("PUT", "/note/1", "{{NONCE}}", Some("a")),
+        "control": proof_req("GET", "/note/2", "", Some("b")),
+        "probe": proof_req("GET", "/note/1", "", Some("b")),
+    })
+}
+
+fn login_spec(probe: serde_json::Value) -> serde_json::Value {
+    let control = json!({"email": "nobody", "password": "x"}).to_string();
+    json!({
+        "oracle": {"kind": "auth_bypass", "expected_field": "\"authentication\":"},
+        "control": proof_req("POST", "/login", &control, None),
+        "probe": proof_req("POST", "/login", &probe.to_string(), None),
+    })
+}
+
+fn forged_token_spec(alg: &str) -> serde_json::Value {
+    json!({
+        "oracle": {"kind": "auth_bypass", "expected_field": "admin panel"},
+        "jwt_sessions": [{"cred_ref": "j", "alg": alg, "key_repo_path": "jwt.key",
+                          "claims_json": "{\"role\":\"admin\"}"}],
+        "control": proof_req("GET", "/admin", "", None),
+        "probe": proof_req("GET", "/admin", "", Some("j")),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planted_proof_refuses_reflection_and_still_proves_cross_user_access() {
+    let app = ProofApp::start("proof-planted").await;
+    let id = app.finding("reflection");
+    let mut spec = json!({
+        "oracle": {"kind": "planted"},
+        "control": proof_req("GET", "/other", "", None),
+        "probe": proof_req("GET", "/{{NONCE}}", "", None),
+    });
+    let res = app.prove(id, spec.clone()).await;
+    assert!(!res.reproduced, "404 page echo: {}", res.reason);
+    spec["setup"] = proof_req("PUT", "/note/1", "{{NONCE}}", None);
+    let res = app.prove(id, spec.clone()).await;
+    assert!(!res.reproduced, "echo behind a setup: {}", res.reason);
+    spec["probe"] = proof_req("GET", "/{{REDIRECT_URL}}", "", None);
+    let res = app.prove(id, spec).await;
+    assert!(!res.reproduced, "nonce inside a URL: {}", res.reason);
+    assert_eq!(app.col(id, "proof_level"), "source_trace");
+
+    let read = app.finding("cross user read");
+    let res = app.prove(read, cross_user_read_spec()).await;
+    assert!(res.reproduced, "{}", res.reason);
+    assert_eq!(app.col(read, "proof_level"), "executed");
+
+    // B writes into A's note, and A (the owner) reads it back.
+    let mut write_spec = cross_user_read_spec();
+    write_spec["oracle"]["kind"] = json!("cross_user_write");
+    write_spec["setup"]["cred_ref"] = json!("b");
+    write_spec["control"] = proof_req("GET", "/note/11", "", Some("a"));
+    write_spec["probe"] = proof_req("GET", "/note/1", "", Some("a"));
+    let write = app.finding("cross user write");
+    let res = app.prove(write, write_spec.clone()).await;
+    assert!(res.reproduced, "{}", res.reason);
+    assert_eq!(app.col(write, "proof_level"), "executed");
+    app.set_mode("fixed");
+    let res = app.replay(write).await.unwrap();
+    assert!(res.verified_fixed, "refused write: {}", res.reason);
+    app.set_mode("live");
+    write_spec["setup"]["cred_ref"] = json!("a");
+    let own = app.finding("own write");
+    let res = app.prove(own, write_spec).await;
+    assert!(!res.reproduced, "own write is no bug: {}", res.reason);
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_bypass_is_executed_only_when_rust_controls_the_credential() {
+    let app = ProofApp::start("proof-auth").await;
+    let id = app.finding("not a bug");
+    let pages = json!({
+        "oracle": {"kind": "auth_bypass", "expected_field": "company"},
+        "control": proof_req("GET", "/home", "", None),
+        "probe": proof_req("GET", "/about", "", None),
+    });
+    let res = app.prove(id, pages).await;
+    assert!(!res.reproduced, "two public pages: {}", res.reason);
+    let valid = login_spec(json!({"email": "a", "password": "pw-a"}));
+    let res = app.prove(id, valid).await;
+    assert!(!res.reproduced, "a valid login: {}", res.reason);
+
+    // Reading a numbered object with a static field may be normal access.
+    let idor = json!({
+        "oracle": {"kind": "auth_bypass", "expected_field": "user-1"},
+        "control": proof_req("GET", "/note/2", "", Some("b")),
+        "probe": proof_req("GET", "/note/1", "", Some("b")),
+    });
+    let res = app.prove(id, idor).await;
+    assert!(res.reproduced, "{}", res.reason);
+    assert_eq!(app.col(id, "proof_level"), "source_trace");
+    assert!(!res.reason.contains("executed"), "{}", res.reason);
+
+    for (name, login) in [
+        ("sql login", json!({"email": "' OR 1=1--", "password": "x"})),
+        ("skipped check", json!({"email": "skip", "password": "x"})),
+    ] {
+        let f = app.finding(name);
+        let res = app.prove(f, login_spec(login)).await;
+        assert!(res.reproduced, "{name}: {}", res.reason);
+        assert_eq!(app.col(f, "proof_level"), "executed", "{name}");
+    }
+    let forged = app.finding("forged token");
+    let spec = forged_token_spec("none");
+    let res = app.prove(forged, spec).await;
+    assert!(res.reproduced, "{}", res.reason);
+    assert_eq!(app.col(forged, "proof_level"), "executed");
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_verdict_needs_a_control_that_behaves_as_it_did_when_proved() {
+    let app = ProofApp::start("proof-fixed").await;
+    let id = app.finding("cross user read");
+    assert!(app.prove(id, cross_user_read_spec()).await.reproduced);
+    let reproducers = "(SELECT group_concat(e.http_status || ' ' || b.note, ';')
+         FROM finding_evidence_bindings b JOIN evidence_snapshots e ON e.id = b.snapshot_id
+         WHERE b.finding_id = f.id AND b.role = 'reproducer')";
+    let good_evidence = app.col(id, reproducers);
+
+    for mode in ["expired", "moved", "limited", "login_down"] {
+        app.set_mode(mode);
+        let fixed = app.replay(id).await.is_ok_and(|r| r.verified_fixed);
+        assert!(!fixed, "{mode} is not a fix");
+        assert_eq!(app.col(id, "status"), "open", "{mode}");
+    }
+    // A failed probe is no reproducer.
+    assert_eq!(app.col(id, reproducers), good_evidence);
+
+    // A proof saved before the control was recorded cannot tell a fix from an outage.
+    let strip = "UPDATE finding_verifications SET twin_spec = json_remove(twin_spec, '$.baseline')";
+    app.store
+        .with_conn(|c| Ok(c.execute(strip, []).unwrap()))
+        .unwrap();
+    app.set_mode("fixed");
+    let res = app.replay(id).await.unwrap();
+    assert!(!res.verified_fixed && !res.reproduced, "{}", res.reason);
+
+    // Reproducing again records the control, and then the real fix is recognised.
+    app.set_mode("live");
+    assert!(app.replay(id).await.unwrap().reproduced);
+    app.set_mode("fixed");
+    let res = app.replay(id).await.unwrap();
+    assert!(res.verified_fixed, "{}", res.reason);
+    assert_eq!(app.col(id, "status"), "fixed");
+    app.set_mode("live");
+    assert!(app.replay(id).await.unwrap().reproduced);
+    assert_eq!(app.col(id, "status"), "open", "the bug came back");
+
+    // A spec that never reproduced is not a saved proof.
+    app.set_mode("fixed");
+    let never = app.finding("never proved");
+    assert!(!app.prove(never, cross_user_read_spec()).await.reproduced);
+    assert!(app.replay(never).await.is_err());
+    assert_eq!(app.col(never, "status"), "open");
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assert_fixed_fails_when_a_saved_proof_cannot_be_replayed() {
+    let app = ProofApp::start("proof-gate").await;
+    let login = app.finding("sql login");
+    let spec = login_spec(json!({"email": "' OR 1=1--", "password": "x"}));
+    assert!(app.prove(login, spec).await.reproduced);
+    let forged = app.finding("forged token");
+    let spec = forged_token_spec("HS256");
+    assert!(app.prove(forged, spec).await.reproduced);
+    let run = app.run_id.to_string();
+
+    app.set_mode("fixed");
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(ok && out.contains("2/2 VERIFIED_FIXED"), "{out}");
+
+    fs::remove_file(app.root.join("repo/jwt.key")).unwrap();
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(!ok && out.contains("1/2 VERIFIED_FIXED"), "{out}");
+    assert!(
+        out.contains(&format!("finding #{forged} (forged token): ERROR")),
+        "{out}"
+    );
+    let (_, out) = app.cli(&["--replay-run", &run, "--url", &app.url]);
+    assert!(
+        out.contains(&format!("finding #{forged} (forged token): ERROR")),
+        "{out}"
+    );
+    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    assert!(!ok && out.contains("--url"), "{out}");
+    let _ = fs::remove_dir_all(&app.root);
+}

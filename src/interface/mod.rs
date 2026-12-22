@@ -13,12 +13,14 @@ use rusqlite::params;
 use serde_json::json;
 
 use crate::finding::{
-    NewFinding, ProofOracle, ProofRunResult, ProofSpec, commit_http_proof, format_quality_badge,
-    list_findings, list_findings_detailed, record_finding, replay_saved_proof, to_html_report,
-    to_judge_findings_with_store, to_markdown_report, to_sarif_json,
+    NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec, commit_http_proof,
+    format_quality_badge, list_findings, list_findings_detailed, load_saved_proof, record_finding,
+    replay_saved_proof, to_html_report, to_judge_findings_with_store, to_markdown_report,
+    to_sarif_json,
 };
 use crate::governance::{
-    ProbeRequest, RawExchange, TwinOutput, admit_url, git_diff_changed_files, has_local_image,
+    ProbeRequest, RawExchange, ScopedTarget, TwinOutput, admit_url, git_diff_changed_files,
+    has_local_image,
 };
 use crate::investigation::{
     DEFAULT_LIMIT_TURNS, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
@@ -323,24 +325,23 @@ pub async fn run_cli() -> Result<(), String> {
         let findings = list_findings(&store, assert_id)?;
         let mut replayed = 0usize;
         let mut fixed_count = 0usize;
-        if let Some(target_url) = &live_url {
-            for f in &findings {
-                if let Ok(res) = replay_saved_proof(&store, f.id, target_url, &repo_path).await {
-                    replayed += 1;
-                    let label = if res.verified_fixed {
+        for f in &findings {
+            let (label, reason) =
+                match replay_http_proof(&store, f.id, live_url.as_ref(), &repo_path).await {
+                    None => continue,
+                    Some(Ok(res)) if res.verified_fixed => {
                         fixed_count += 1;
-                        "VERIFIED_FIXED"
-                    } else if res.reproduced {
-                        "STILL_VULNERABLE"
-                    } else {
-                        "INCONCLUSIVE"
-                    };
-                    println!(
-                        "assert-fixed finding #{} ({}): {} ({})",
-                        f.id, f.name, label, res.reason
-                    );
-                }
-            }
+                        ("VERIFIED_FIXED", res.reason)
+                    }
+                    Some(Ok(res)) if res.reproduced => ("STILL_VULNERABLE", res.reason),
+                    Some(Ok(res)) => ("INCONCLUSIVE", res.reason),
+                    Some(Err(e)) => ("ERROR", e),
+                };
+            replayed += 1;
+            println!(
+                "assert-fixed finding #{} ({}): {label} ({reason})",
+                f.id, f.name
+            );
         }
         if cli.twin || live_url.is_none() {
             let outcomes = replay_run_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
@@ -399,28 +400,30 @@ pub async fn run_cli() -> Result<(), String> {
         let mut replayed = 0usize;
         let mut passed = 0usize;
         let mut fixed = 0usize;
-        if let Some(target_url) = &live_url {
-            for f in &findings {
-                if let Ok(res) = replay_saved_proof(&store, f.id, target_url, &repo_path).await {
-                    replayed += 1;
-                    if res.reproduced {
-                        passed += 1;
-                    } else if res.verified_fixed {
-                        fixed += 1;
+        let mut errors = 0usize;
+        for f in &findings {
+            let (label, reason) =
+                match replay_http_proof(&store, f.id, live_url.as_ref(), &repo_path).await {
+                    None => continue,
+                    Some(Err(e)) => {
+                        errors += 1;
+                        ("ERROR", e)
                     }
-                    let label = if res.reproduced {
-                        "EXECUTED"
-                    } else if res.verified_fixed {
-                        "VERIFIED_FIXED"
-                    } else {
-                        "INCONCLUSIVE"
-                    };
-                    println!(
-                        "replay finding #{} ({}): {} ({})",
-                        f.id, f.name, label, res.reason
-                    );
-                }
-            }
+                    Some(Ok(res)) => {
+                        replayed += 1;
+                        let label = if res.reproduced {
+                            passed += 1;
+                            "REPRODUCED"
+                        } else if res.verified_fixed {
+                            fixed += 1;
+                            "VERIFIED_FIXED"
+                        } else {
+                            "INCONCLUSIVE"
+                        };
+                        (label, res.reason)
+                    }
+                };
+            println!("replay finding #{} ({}): {label} ({reason})", f.id, f.name);
         }
         if cli.twin || live_url.is_none() {
             let outcomes = replay_run_twins(&store, replay_id, &repo_path, &twin_cfg).await?;
@@ -452,6 +455,14 @@ pub async fn run_cli() -> Result<(), String> {
         println!(
             "replayed {replayed} saved proof(s): {passed} still vulnerable, {fixed} verified_fixed ($0 LLM cost)"
         );
+        if errors > 0 {
+            eprintln!("warning: {errors} saved HTTP proof(s) could not be replayed");
+        }
+        if errors > 0 && replayed == 0 {
+            return Err(format!(
+                "no saved proof of run #{replay_id} could be replayed"
+            ));
+        }
         return Ok(());
     }
 
@@ -936,6 +947,24 @@ pub fn format_environment_check() -> String {
     out
 }
 
+/// Replays the saved HTTP proof of one finding. `None` means it never had one; a
+/// proof that exists but cannot be replayed is an error, so no caller loses count of it.
+async fn replay_http_proof(
+    store: &Store,
+    finding_id: i64,
+    target: Option<&ScopedTarget>,
+    repo_root: &Path,
+) -> Option<Result<ProofRunResult, String>> {
+    match (load_saved_proof(store, finding_id), target) {
+        (Ok(None), _) => None,
+        (Err(e), _) => Some(Err(e)),
+        (Ok(Some(_)), Some(t)) => Some(replay_saved_proof(store, finding_id, t, repo_root).await),
+        (Ok(Some(_)), None) => Some(Err(
+            "this HTTP proof needs --url, for example --url http://127.0.0.1:3000".to_owned(),
+        )),
+    }
+}
+
 /// Seeds a realistic, self-contained local demo repository and SQLite run
 /// inside `data_dir` with zero API keys, zero network traffic, and zero Docker calls.
 pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
@@ -1128,9 +1157,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
     )?;
 
     let demo_http_spec = ProofSpec {
-        oracle: ProofOracle::AuthBypass {
-            expected_field: "admin_internal_item".to_owned(),
-        },
+        oracle: ProofOracle::Computed,
         auth_sessions: vec![],
         jwt_sessions: vec![],
         setup: None,
@@ -1143,25 +1170,25 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         },
         probe: ProbeRequest {
             method: "GET".to_owned(),
-            path: "/api/search?q=%27%20OR%201=1--".to_owned(),
+            path: "/api/search?q=%27%20UNION%20SELECT%20{{A}}*{{B}},%27x%27--".to_owned(),
             headers: vec![("Accept".to_owned(), "application/json".to_owned())],
             body: String::new(),
             cred_ref: None,
         },
-        rationale: "Differential negative-control query returns normal catalog items while SQL predicate probe returns restricted admin_internal_item row.".to_owned(),
+        rationale: "Differential negative-control query returns normal catalog items while the UNION probe returns a product that only the database computed.".to_owned(),
     };
     let probe_ex = RawExchange {
         method: "GET".to_owned(),
-        path: "/api/search?q=%27%20OR%201=1--".to_owned(),
-        url: "http://127.0.0.1:3000/api/search?q=%27%20OR%201=1--".to_owned(),
+        path: "/api/search?q=%27%20UNION%20SELECT%201009*1013,%27x%27--".to_owned(),
+        url: "http://127.0.0.1:3000/api/search?q=%27%20UNION%20SELECT%201009*1013,%27x%27--".to_owned(),
         peer_addr: "127.0.0.1:3000".to_owned(),
         status: 200,
         location: String::new(),
-        req_head_redacted: "GET /api/search?q=%27%20OR%201=1-- HTTP/1.1\r\nHost: 127.0.0.1:3000\r\nAuthorization: [REDACTED]\r\nAccept: application/json\r\n".to_owned(),
+        req_head_redacted: "GET /api/search?q=%27%20UNION%20SELECT%201009*1013,%27x%27-- HTTP/1.1\r\nHost: 127.0.0.1:3000\r\nAuthorization: [REDACTED]\r\nAccept: application/json\r\n".to_owned(),
         resp_head_redacted: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: [REDACTED]\r\n".to_owned(),
         req_body_bytes: Vec::new(),
-        resp_body: "{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":99,\"title\":\"admin_internal_item\"}]}".to_owned(),
-        resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":99,\"title\":\"admin_internal_item\"}]}".to_vec(),
+        resp_body: "{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":1022117,\"title\":\"x\"}]}".to_owned(),
+        resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"},{\"id\":1022117,\"title\":\"x\"}]}".to_vec(),
         set_cookies: Vec::new(),
     };
     let ctrl_ex = RawExchange {
@@ -1178,6 +1205,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"}]}".to_vec(),
         set_cookies: Vec::new(),
     };
+    let baseline = ProofBaseline::of(None, &ctrl_ex, &probe_ex);
     commit_http_proof(
         &store,
         f1.id,
@@ -1189,12 +1217,13 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
             total_replays: 3,
             reason: "executed proof verified (3/3 fresh-nonce replays passed)".to_owned(),
             audit_log: vec![
-                "trial 1/3: auth_bypass field='admin_internal_item': probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
-                "trial 2/3: auth_bypass field='admin_internal_item': probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
-                "trial 3/3: auth_bypass field='admin_internal_item': probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
+                "trial 1/3: computed 1019*1031=1050589: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
+                "trial 2/3: computed 1021*1033=1054693: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
+                "trial 3/3: computed 1009*1013=1022117: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
             ],
             last_probe: Some(probe_ex),
             last_control: Some(ctrl_ex),
+            baseline: Some(baseline),
         },
     )?;
 

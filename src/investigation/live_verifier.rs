@@ -6,7 +6,7 @@ use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::finding::{
     DEFAULT_PROOF_REPLAYS, FindingRecord, JwtTokenStep, ProofOracle, ProofSpec, SessionStep,
-    VerificationInput, apply_verification, commit_http_proof, execute_and_judge_proof,
+    VerificationInput, apply_verification, base_handle, commit_http_proof, execute_and_judge_proof,
     extract_session_credentials, populate_jwt_session,
 };
 use crate::governance::{CredentialVault, ProbeRequest, ScopedTarget, frame_untrusted, send_probe};
@@ -35,10 +35,11 @@ Strict rules:
 2. You CANNOT choose a verdict. Rust mints random nonces AFTER you call `submit_proof_spec` and checks probe vs control 3/3 times.
 3. Choose the matching oracle_kind and use Rust placeholders in your probe:
    - `computed`: use `{{A}}` and `{{B}}` so the server computes `{{A}}*{{B}}` (for SQLi UNION SELECT {{A}}*{{B}}, template expressions #{{{A}}*{{B}}}, or eval({{A}}*{{B}})). Never put the product itself in the request!
-   - `planted`: provide `setup_*` containing `{{NONCE}}` (e.g. a stored value or unescaped HTML tag `<svg/onload=alert({{NONCE}})>` written by identity A) and `probe_*` reading it back without auth, as identity B, or unescaped verbatim in the API response.
+   - `planted`: provide `setup_*` containing `{{NONCE}}` (e.g. a stored value or unescaped HTML tag `<svg/onload=alert({{NONCE}})>` written by identity A) and `probe_*` reading it back without auth, as identity B, or unescaped verbatim in the API response. The probe itself must never contain `{{NONCE}}`. Prefer this for IDOR reads: the owner plants, the other identity reads.
+   - `cross_user_write`: for writes to another user's object. `setup_*` is the unauthorized write of `{{NONCE}}` as identity B (or without auth), `probe_*` is the owner A reading the object back, and control is A reading a different object that A owns.
    - `repo_file`: set `oracle_arg` to a repo-relative file path (e.g. `package.json`) that file-read, SSRF, or XML entity resolution returns; control requests a benign normal value.
    - `redirect_target`: put `{{REDIRECT_URL}}` in the redirect parameter (for allowlist checks, e.g. `{{REDIRECT_URL}}?ok=https://allowed...`); control uses a normal local path.
-   - `auth_bypass`: set `oracle_arg` to a concrete JSON key/field returned ONLY on unauthorized success (e.g. `\"token\":` or `\"authentication\":` or a privileged field); control uses benign invalid or unprivileged credentials.
+   - `auth_bypass`: set `oracle_arg` to a concrete JSON key/field returned ONLY on unauthorized success (e.g. `\"token\":` or `\"authentication\":` or a privileged field); control uses benign invalid or unprivileged credentials on the same method and route. It counts as executed proof only for a login (Rust puts a random value in front of the probe password, so never rely on a valid password) or a `build_jwt_session` token whose control gets 401/403. For anything else use a nonce oracle if you can.
 4. Control and probe MUST differ only in the tested parameter or credential handle (never send identical probe and control).
 5. Session credentials:
    - Call `capture_auth_session` after a login request to store a Cookie or JSON Bearer token under an opaque `cred_ref` handle (never invent secrets).
@@ -203,6 +204,7 @@ impl LiveVerifierTools {
             steps.push(SessionStep {
                 cred_ref: handle.clone(),
                 request: req,
+                status: Some(ex.status),
             });
         }
         if stored.is_empty() {
@@ -260,7 +262,9 @@ impl LiveVerifierTools {
     }
 
     /// Submit a declarative differential ProofSpec for deterministic 3/3 fresh-nonce judgment in Rust.
-    /// `oracle_kind`: one of `computed`, `planted`, `repo_file`, `redirect_target`, `auth_bypass`.
+    /// `oracle_kind`: one of `computed`, `planted`, `cross_user_write`, `repo_file`, `redirect_target`, `auth_bypass`.
+    /// `planted` requires `setup_*` with `{{NONCE}}` and a probe without it. To prove a write to another
+    /// user's object, use `cross_user_write`: setup is that write, probe is the owner reading it back.
     /// `oracle_arg`: required for `repo_file` (repo-relative path) and `auth_bypass` (expected JSON field).
     #[tool]
     #[allow(clippy::too_many_arguments)]
@@ -288,6 +292,7 @@ impl LiveVerifierTools {
         let oracle = match oracle_kind.trim().to_ascii_lowercase().as_str() {
             "computed" => ProofOracle::Computed,
             "planted" => ProofOracle::Planted,
+            "cross_user_write" => ProofOracle::CrossUserWrite,
             "repo_file" => ProofOracle::RepoFile {
                 file_path: oracle_arg.unwrap_or_default().trim().to_owned(),
             },
@@ -297,7 +302,7 @@ impl LiveVerifierTools {
             },
             other => {
                 return Err(ToolError::msg(format!(
-                    "unsupported oracle_kind '{other}'; expected computed, planted, repo_file, redirect_target, or auth_bypass"
+                    "unsupported oracle_kind '{other}'; expected computed, planted, cross_user_write, repo_file, redirect_target, or auth_bypass"
                 )));
             }
         };
@@ -330,15 +335,6 @@ impl LiveVerifierTools {
             _ => None,
         };
 
-        fn base_handle(raw: &str) -> &str {
-            let t = raw.trim();
-            if let Some(rest) = t.strip_prefix("cookie:")
-                && let Some((_, h)) = rest.split_once(':')
-            {
-                return h.trim();
-            }
-            t
-        }
         let referenced_handles: std::collections::HashSet<&str> = [
             probe.cred_ref.as_deref(),
             control.cred_ref.as_deref(),
@@ -395,12 +391,14 @@ impl LiveVerifierTools {
         )
         .await;
         commit_http_proof(&self.store, self.finding.id, &spec, &res).map_err(ToolError::msg)?;
-        if res.reproduced {
+        if spec.shows_bug(&res) {
             self.proved.store(true, Ordering::SeqCst);
             Ok(format!(
                 "REPRODUCED and promoted to proof_level=executed: {}",
                 res.reason
             ))
+        } else if res.reproduced {
+            Ok("NOT EXECUTED PROOF: the probe differed from its control 3/3 times and was saved for replay, but static text cannot show the access was unauthorized. Resubmit with planted, cross_user_write, or computed if the endpoint allows it, otherwise call stop.".to_owned())
         } else {
             Ok(format!(
                 "NOT YET PROVED ({}): adjust your probe/control or call stop. Log: {}",
