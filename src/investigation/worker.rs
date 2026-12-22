@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use strands::hooks::BeforeToolCallEvent;
+use strands::hooks::{AfterToolCallEvent, BeforeModelCallEvent, BeforeToolCallEvent};
+use strands::types::ToolResultContent;
 use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
 
 use crate::finding::{NewFinding, list_findings, record_finding};
@@ -18,7 +19,9 @@ use crate::investigation::tools_common::{
     attach_activity_hooks, attach_fail_loop_guard, indexed_path, read_repo_lines, read_spill_slice,
     run_ast_search, run_text_search,
 };
-use crate::investigation::{IntentTask, LiveHandle, TokenUsage};
+use crate::investigation::{
+    IntentTask, LiveHandle, TokenUsage, is_worker_cancelled, wait_if_paused,
+};
 use crate::platform::Store;
 use crate::surface::{
     AssetObservation, SymbolIndex, coverage_counts, mark_lines_read, record_asset, untested_assets,
@@ -412,6 +415,38 @@ pub(crate) async fn run_worker(
     let meter = model.attach(&mut agent);
     attach_activity_hooks(&mut agent, store, live, run_id, intent.node_id, worker_name);
     attach_fail_loop_guard(&mut agent);
+    if let Some(handle) = live {
+        let (l1, w1) = (live.clone(), worker_name.to_owned());
+        agent.add_async_hook::<BeforeToolCallEvent>(move |ev| {
+            let (l, w) = (l1.clone(), w1.clone());
+            Box::pin(async move {
+                if !wait_if_paused(&l, Some(&w)).await {
+                    ev.set_cancel("Worker cancelled by operator.");
+                }
+            })
+        });
+        let (l2, w2) = (live.clone(), worker_name.to_owned());
+        agent.add_async_hook::<BeforeModelCallEvent<'_>>(move |ev| {
+            let (l, w) = (l2.clone(), w2.clone());
+            Box::pin(async move {
+                if !wait_if_paused(&l, Some(&w)).await {
+                    ev.set_cancel("Worker cancelled by operator.");
+                }
+            })
+        });
+        let init = handle.lock().map_or(0, |s| s.steering_notes.len());
+        let (seen, live_after) = (Arc::new(AtomicUsize::new(init)), handle.clone());
+        agent.add_hook(move |ev: &mut AfterToolCallEvent| {
+            if let Ok(s) = live_after.lock() {
+                let prev = seen.swap(s.steering_notes.len(), Ordering::SeqCst);
+                if s.steering_notes.len() > prev {
+                    let notes = s.steering_notes[prev..].join("; ");
+                    let msg = format!("[Operator guidance]: {notes}");
+                    ev.result_mut().content.push(ToolResultContent::text(msg));
+                }
+            }
+        });
+    }
 
     // In-loop read/search budget: keep strictly below Strands turn limit (max_turns + 4)
     // so single-call-per-turn workers always receive SETTLEMENT_WRAPUP_PROMPT with turns
@@ -477,7 +512,9 @@ pub(crate) async fn run_worker(
         Ok(r) => {
             let usage = meter.usage();
             let reason = r.stop_reason();
+            let cancelled = is_worker_cancelled(live, worker_name);
             let final_state = match reason {
+                _ if cancelled => "stopped",
                 _ if meter.cut_off() => "exhausted",
                 StopReason::EndTurn | StopReason::StopSequence => "done",
                 StopReason::Refusal
@@ -494,7 +531,11 @@ pub(crate) async fn run_worker(
                 "",
                 "",
                 final_state == "blocked",
-                &format!("{reason:?}"),
+                &if cancelled {
+                    "cancelled_by_user".to_owned()
+                } else {
+                    format!("{reason:?}")
+                },
                 usage,
             );
             let _ = set_intent_state(store, intent.node_id, final_state, worker_name);

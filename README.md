@@ -3,7 +3,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml"><img src="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md#v030"><img src="https://img.shields.io/badge/Release-v0.3.0-dc234b?style=flat-square" alt="Release v0.3.0"></a>
+  <a href="CHANGELOG.md#v040-unreleased"><img src="https://img.shields.io/badge/Release-v0.4.0--dev-dc234b?style=flat-square" alt="Release v0.4.0-dev"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a085?style=flat-square" alt="License MIT"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.96%2B-e07949?style=flat-square" alt="Rust 1.96+"></a>
   <a href="#export-sarif-for-github-code-scanning"><img src="https://img.shields.io/badge/SARIF-2.1.0-0891b2?style=flat-square" alt="SARIF 2.1.0"></a>
@@ -29,8 +29,10 @@ sekiwake ../my-app        # Review a repository: paid, needs an API key
 The installer supports macOS and Linux (glibc 2.31 or newer). It checks the
 download against the release checksums and puts one program in `~/.local/bin`.
 Run it again to upgrade. Set `SEKIWAKE_INSTALL_DIR` to use another folder, or
-`SEKIWAKE_VERSION` to pick a release. With Rust 1.96+ you can build from source
-instead:
+`SEKIWAKE_VERSION` to pick a release. Releases also publish Windows binaries
+(`x86_64-pc-windows-msvc` `.zip`), a Homebrew formula (`sekiwake.rb`), a
+CycloneDX 1.5 JSON SBOM (`sekiwake-<tag>.cdx.json`), and Sigstore provenance
+attestations. With Rust 1.96+ you can build from source instead:
 
 ```bash
 cargo install --locked --git https://github.com/allsmog/sekiwake
@@ -38,14 +40,18 @@ cargo install --locked --git https://github.com/allsmog/sekiwake
 
 Before a review, set `ANTHROPIC_API_KEY` in your environment for the default
 model (`claude-haiku-5-5`). For OpenAI, set `OPENAI_API_KEY` and pass `--model`
-with a supported model name. `sekiwake check` shows what is ready.
+with a supported model name. For saved profiles, local Ollama models, or
+operator-configured failover, add `~/.sekiwake/config.toml` and pass
+`--profile <name>`. `sekiwake check` shows what is ready.
 
 Replace `../my-app` with a repository you have permission to review.
 Starting a review sends code to the selected provider and incurs model charges.
 
 The first run reviews source only. In a terminal, Sekiwake opens an interactive
-view. Add `--plain` for a summary with the run ID, file paths, line numbers,
-and proof status. The default limit is 300 model turns for the whole run.
+view where you can inspect active workers, pause (`p`), send steering guidance
+(`s`), or cancel a worker (`x`). Add `--plain` for a summary with the run ID,
+file paths, line numbers, and proof status. The default limit is 300 model turns
+for the whole run.
 
 ## Commands
 
@@ -58,8 +64,9 @@ and proof status. The default limit is 300 model turns for the whole run.
 | `sekiwake replay RUN` | Recheck saved proofs (free). Add `--assert-fixed` to fail unless every bug is fixed. |
 | `sekiwake report RUN` | Export as Markdown, or with `--format html` or `--format sarif`. |
 | `sekiwake ui` | Open the web workbench. |
-| `sekiwake mcp` | Serve saved runs to coding agents. |
-| `sekiwake check` | Show what is ready on this machine. |
+| `sekiwake mcp` | Serve saved runs, diff reviews, and proof checks to coding agents. |
+| `sekiwake auth-profile` | Manage encrypted local auth profiles (`set`, `list`, `delete`). |
+| `sekiwake check` | Show what is ready on this machine (keys, profiles, twin images, CodeQL). |
 | `sekiwake demo` | Save a sample run (free). |
 
 `sekiwake <command> --help` lists the options of one command. To review a folder
@@ -94,36 +101,91 @@ replace `1` with an existing run ID. `sekiwake verify` uses the model to verify
 existing findings without repeating source review. `sekiwake replay` repeats
 saved checks against the current target **without an API key**.
 
-### Verify a loopback HTTP app
+### Model profiles, local models, and failover
+
+Configure named profiles in `~/.sekiwake/config.toml` (override path with
+`SEKIWAKE_CONFIG`) for OpenAI-compatible local models (such as Ollama), custom
+pricing, or explicit failover on transient network and rate-limit errors.
+Sekiwake never switches models or providers unless you configure `fallback`.
+
+```toml
+[defaults]
+default_profile = "primary"
+
+[profiles.primary]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+fallback = ["openai-backup"]
+
+[profiles.openai-backup]
+provider = "openai"
+model = "gpt-5.4"
+
+[profiles.ollama]
+provider = "openai-compatible"
+model = "qwen2.5-coder:32b"
+base_url = "http://127.0.0.1:11434/v1"
+price_input_per_mtok = 0.0
+price_output_per_mtok = 0.0
+```
+
+Run a review or check profile health without exposing keys:
+
+```bash
+sekiwake ../my-app --profile ollama
+sekiwake check
+```
+
+### Verify a live HTTP or HTTPS app
 
 Start an isolated copy of the app first. Sekiwake uses deterministic HTTP
 proof verification. Its Rust verifier compares a probe with a control and
 requires all three trials to pass, each with new random values.
 
+Loopback `http://` targets work out of the box with zero DNS resolution.
+Authorized non-loopback or `https://` targets require an explicit
+`--allow-host` entry (exact host, `host:port`, or origin; wildcards are
+rejected) and use verified TLS/SNI pinned to the resolved socket address.
+
 ```bash
 sekiwake ../my-app --url http://127.0.0.1:3000
+sekiwake ../my-app --url https://staging.example.com --allow-host staging.example.com
 sekiwake verify 1 --url http://127.0.0.1:3000
 sekiwake replay 1 --url http://127.0.0.1:3000
 sekiwake replay 1 --url http://127.0.0.1:3000 --assert-fixed
 ```
 
+For authenticated staging reviews, store role headers and cookies in an
+encrypted local profile (AES-256-GCM) and pass `--auth-profile`. Set
+`SEKIWAKE_AUTH_PASSPHRASE` first to derive the key from your passphrase. Without
+it, the key is a file in the same private folder as the profiles, so anyone who
+can copy that folder can read the logins:
+
+```bash
+sekiwake auth-profile set staging --role user_a --header "Authorization: Bearer <token>"
+sekiwake auth-profile list
+sekiwake ../my-app --url https://staging.example.com --allow-host staging.example.com --auth-profile staging
+```
+
 ### Verify in the offline Digital Twin
 
-Use Docker or Colima with the relevant image already installed locally.
+Use Docker or Colima with the relevant image available locally.
 The Digital Twin runs target code in a zero-network container. Creating a
 proof still calls the model provider. Replaying a saved offline proof does not.
 
-| Target | Verification | Default local image |
+| Target | Verification | Default image |
 | --- | --- | --- |
-| Solidity | Foundry tests against repository contracts | `sekiwake-foundry:local` |
-| C/C++ | ASan/UBSan checks for a source file or project build | `sekiwake-c-asan:local` |
+| Solidity | Foundry tests against repository contracts | `ghcr.io/allsmog/sekiwake-foundry:latest` |
+| C/C++ | ASan/UBSan checks for a source file or project build | `ghcr.io/allsmog/sekiwake-c-asan:latest` |
 | Node.js | Isolated module checks | `node:24-alpine` |
 
-Build the local C/C++ and Solidity images once from `docker/`:
+Pull the prebuilt multi-arch GHCR images (or build locally from `docker/`,
+which Sekiwake automatically detects via `sekiwake-c-asan:local` and
+`sekiwake-foundry:local` when the GHCR image is absent):
 
 ```bash
-docker build -f docker/Dockerfile.c-asan -t sekiwake-c-asan:local docker
-docker build -f docker/Dockerfile.foundry -t sekiwake-foundry:local docker
+docker pull ghcr.io/allsmog/sekiwake-c-asan:latest
+docker pull ghcr.io/allsmog/sekiwake-foundry:latest
 ```
 
 Run or replay offline verification:
@@ -140,16 +202,22 @@ Override the C/C++ or Solidity image with `--twin-c-image` or
 ### Connect coding agents via MCP
 
 Run Sekiwake as a native stdio MCP server reading local SQLite directly (zero
-background daemons, zero API keys needed to inspect or replay):
+background daemons; zero API keys needed to inspect, triage, or replay):
 
 ```bash
 sekiwake mcp
 ```
 
-Coding agents (Claude Code, Codex, Cursor) can call `list_runs`,
-`get_findings`, `get_evidence`, `export_sarif`, `export_markdown`,
-`triage_finding`, and `replay_proof` to patch a finding and verify the fix
-deterministically at **$0**.
+Coding agents (Claude Code, Codex, Cursor) can inspect and replay saved runs
+with `list_runs`, `get_findings`, `get_evidence`, `export_sarif`,
+`export_markdown`, `triage_finding`, and `replay_proof`, or trigger active
+diff-scoped reviews and verification with `review_changes` and
+`verify_finding`. Agents can only verify against loopback `http://` addresses.
+To let them reach a staging host, allow it yourself when you start the server:
+
+```bash
+sekiwake mcp --allow-host staging.example.com
+```
 
 ### Export SARIF, Markdown, and HTML reports
 
@@ -158,7 +226,7 @@ as SARIF, GitHub-flavored Markdown, or standalone print-to-PDF HTML without a
 model call:
 
 ```bash
-sekiwake ../my-app --sarif > results.sarif
+sekiwake ../my-app --sarif --fail-on high > results.sarif
 sekiwake report 1 > report.md
 sekiwake report 1 --format html --output report.html
 sekiwake report 1 --format sarif --output run-1.sarif
@@ -167,30 +235,34 @@ sekiwake report 1 --format sarif --output run-1.sarif
 ### Run in GitHub Actions
 
 Use the included reusable action for PR-diff reviews with SARIF Code Scanning
-upload or `$0` fix-assertion gates:
+upload, severity gating (`fail-on`), or `$0` fix-assertion gates. When
+`fail-on` is set, SARIF is still uploaded to Code Scanning before the step
+exits non-zero:
 
 ```yaml
-- uses: allsmog/sekiwake@v0.3.0
+- uses: allsmog/sekiwake@v0.4.0
   with:
     mode: review
     diff: origin/main..HEAD
     max-cost: "0.50"
+    fail-on: high
     sarif-upload: "true"
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-### Triage in the local web workbench
+### Triage and steer in the local web workbench
 
 Run `sekiwake ui` and open [the workbench](http://127.0.0.1:7777) to read one
 finding at a time: the code, what the proof sent, what came back, and how a
 normal request differed. Replay a saved proof for free, record your decision,
 and export Markdown, HTML, or SARIF. Files, activity, and the graph of a run are
-under Run details. Add `--url http://127.0.0.1:3000` to replay against a running
-copy of your app.
-A review running in another terminal shows up there as it goes. Run
-`sekiwake demo` first to explore with zero API keys. Set a different port with
-`--port`.
+under Run details. Add `--url` (and `--allow-host` for non-loopback or HTTPS
+targets) to replay against a running copy of your app.
+A review running in another terminal shows up there as it goes, and attached
+live runs expose a Live Control bar to pause, resume, send steering guidance,
+or stop a worker. Run `sekiwake demo` first to explore with zero API keys. Set
+a different port with `--port`.
 
 ## Benchmark Highlights
 
@@ -211,13 +283,20 @@ checks in v0.2.0 and earlier and need a rerun with the stricter ones.
 
 - Review only authorized targets. Use disposable test data because verification
   and replay can change application state.
-- `--url` accepts loopback HTTP origins only, such as `http://127.0.0.1:3000`.
-  The verifier never follows redirects.
+- `--url` accepts loopback `http://` origins by default. Non-loopback hosts and
+  `https://` targets require explicit `--allow-host` entries (no wildcards),
+  pin DNS to a verified non-denied IP, enforce TLS certificate and SNI checks,
+  and never follow redirects.
+- Credentials stored with `sekiwake auth-profile` are encrypted at rest with
+  AES-256-GCM and injected by Rust via opaque role handles so raw tokens never
+  enter model prompts or saved transcripts.
 - The sandbox uses `--network none`, a read-only root filesystem, dropped
   capabilities, and no host bind mounts. If the engine or image is unavailable,
   verification is blocked and target code never runs on the host.
-- The workbench binds to `127.0.0.1`. Protect the local data directory because
-  saved evidence can include source code and HTTP responses.
+- The workbench binds to `127.0.0.1` and requires a per-launch session token
+  (`X-Sekiwake-Token`) plus origin checks on mutating requests. Protect the
+  local data directory because saved evidence can include source code and HTTP
+  responses.
 
 ## Options
 
@@ -226,12 +305,16 @@ These belong to a review, `sekiwake <repo>`:
 | Flag | Effect |
 | --- | --- |
 | `--model <MODEL>` | Select an Anthropic `claude-*` or OpenAI `gpt-*`, `o1*`, `o3*`, or `o4*` model. No automatic provider switch. |
-| `--planner-model <MODEL>` | Choose a model for threat modeling and planning. Defaults to `--model`. |
+| `--profile <NAME>` | Use a named model profile (and any configured `fallback` chain) from `~/.sekiwake/config.toml`. Cannot be combined with `--model`. |
+| `--planner-model <MODEL>` | Choose a model for threat modeling and planning. Defaults to `--model` or `--profile`. |
 | `--goal <TEXT>` | Focus the review on a specific question. |
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
+| `--allow-host <HOST>` | Allowlist an exact non-loopback or HTTPS target host for `--url` (repeatable; no wildcards). |
+| `--auth-profile <NAME>` | Load encrypted role credentials from `sekiwake auth-profile` into the verification vault. |
 | `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. |
 | `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
-| `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` needs a model with a known price, so use `--max-tokens` with OpenAI models. |
+| `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` works with priced Anthropic/OpenAI models and profiles with custom per-million-token prices; use `--max-tokens` for unpriced models. |
+| `--fail-on <SEVERITY>` | Exit non-zero after printing output/SARIF when any finding meets or exceeds `critical`, `high`, `medium`, `low`, or `info` (also supported on `sekiwake verify`). |
 | `--threat-model <MODE>` | Use `pasta` (default) or `none`. |
 | `--no-sweep`, `--no-variant-analysis` | Skip the file sweep or the repository-wide search for related findings. |
 | `--plain`, `--json`, `--sarif` | Choose line-oriented output, benchmark JSON, or SARIF. `--json` and `--sarif` are mutually exclusive. |

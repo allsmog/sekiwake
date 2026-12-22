@@ -1,23 +1,29 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Unforgeable loopback target capability token.
-/// Can only be constructed by `admit_url`, guaranteeing every outbound HTTP
+/// Unforgeable target capability token.
+/// Can only be constructed by `admit_url`, guaranteeing every outbound HTTP(S)
 /// probe dials a verified, pinned `SocketAddr` with zero DNS rebinding window.
 #[derive(Debug, Clone)]
 pub struct ScopedTarget {
     addr: SocketAddr,
     host_header: String,
     origin: String,
+    tls: bool,
+    server_name: String,
 }
 
 impl ScopedTarget {
@@ -32,6 +38,23 @@ impl ScopedTarget {
     pub fn origin(&self) -> &str {
         &self.origin
     }
+
+    pub fn is_tls(&self) -> bool {
+        self.tls
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+}
+
+/// Returns true for HTTP framing and host headers that callers and credential
+/// vaults are never allowed to override.
+pub fn is_forbidden_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection" | "proxy-connection" | "te"
+    )
 }
 
 /// Host-managed opaque credential vault: the verifier LLM passes only an opaque
@@ -92,6 +115,9 @@ impl CredentialVault {
         let (name, handle) = rest.split_once(':')?;
         let (name, field) = name.split_once('=').unwrap_or((name, ""));
         let (name, field, handle) = (name.trim(), field.trim(), handle.trim());
+        if name.is_empty() || is_forbidden_header(name) {
+            return None;
+        }
         let is_csrf = |n: &str| {
             let n = n.to_ascii_lowercase();
             n.contains("csrf") || n.contains("xsrf")
@@ -180,9 +206,11 @@ pub struct RawExchange {
     pub set_cookies: Vec<String>,
 }
 
-/// Validates and admits a live HTTP target URL without calling any system DNS
-/// resolver on loopback. Rejects non-HTTP schemes, userinfo, fragments, odd IP
-/// encodings (`127.1`, `0x7f000001`), and non-loopback hosts by default.
+/// Validates and admits a live HTTP or HTTPS target URL. Loopback `http://`
+/// (`127.0.0.1`, `::1`, `localhost`) works with zero DNS resolution and an empty
+/// allowlist. Non-loopback hosts and all `https://` targets require an explicit
+/// non-wildcard `allowlist` match; allowlisted hostnames are resolved once here
+/// and pinned to a verified non-denied, non-loopback `SocketAddr`.
 pub fn admit_url(raw_url: &str, allowlist: &[String]) -> Result<ScopedTarget, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -190,9 +218,20 @@ pub fn admit_url(raw_url: &str, allowlist: &[String]) -> Result<ScopedTarget, St
             "invalid target URL: empty or contains whitespace/control characters".to_owned(),
         );
     }
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| "target URL must use http:// (loopback HTTP only in Phase 1)".to_owned())?;
+    for entry in allowlist {
+        if entry.contains('*') {
+            return Err(format!(
+                "wildcard allowlist entry '{entry}' is rejected; pass exact hosts or origins via --allow-host"
+            ));
+        }
+    }
+    let (tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        return Err("target URL must use http:// or https://".to_owned());
+    };
     if rest.contains('@') {
         return Err("target URL must not contain userinfo (@)".to_owned());
     }
@@ -212,92 +251,230 @@ pub fn admit_url(raw_url: &str, allowlist: &[String]) -> Result<ScopedTarget, St
         return Err("target URL missing host".to_owned());
     }
 
-    let (host, port) = parse_authority(authority)?;
-    if port == 0 {
-        return Err("target URL port must be 1..=65535".to_owned());
+    let (host, port, is_bracketed_v6) = parse_authority(authority, default_port)?;
+    if port == 0 || host.is_empty() {
+        return Err("target URL requires non-empty host and port 1..=65535".to_owned());
     }
-
+    if is_bracketed_v6 && Ipv6Addr::from_str(&host).is_err() {
+        return Err(format!("invalid IPv6 literal '[{host}]'"));
+    }
     let host_low = host.to_ascii_lowercase();
-    let ip = if host_low == "localhost" {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    let allowlisted = allowlist_matches(allowlist, tls, &host_low, port);
+
+    let (ip, is_ip_literal, server_name) = if host_low == "localhost" {
+        if tls && !allowlisted {
+            return Err(format!(
+                "HTTPS target '{trimmed}' needs --allow-host {host_low}"
+            ));
+        }
+        (IpAddr::V4(Ipv4Addr::LOCALHOST), false, host_low.clone())
+    } else if let Ok(parsed) = IpAddr::from_str(&host) {
+        if is_denied_ip(parsed) {
+            return Err(format!(
+                "target IP '{parsed}' is in a permanently denied range"
+            ));
+        }
+        if !allowlisted && (tls || !parsed.is_loopback()) {
+            let why = if !parsed.is_loopback() {
+                "is not loopback"
+            } else {
+                "uses HTTPS"
+            };
+            return Err(format!(
+                "target '{trimmed}' {why}; pass --allow-host {authority}"
+            ));
+        }
+        (parsed, true, parsed.to_string())
     } else {
-        let parsed = IpAddr::from_str(&host).map_err(|_| {
-            format!(
-                "target host '{host}' rejected: Phase 1 loopback gate accepts only literal 127.0.0.1, ::1, or localhost (no DNS resolution)"
-            )
-        })?;
-        if !parsed.is_loopback() {
-            let origin_check = format!("http://{authority}");
-            if !allowlist.iter().any(|a| a.trim() == origin_check) {
-                return Err(format!(
-                    "target host '{host}' is not loopback and not in explicit targets.allowlist"
-                ));
-            }
-            if is_denied_ip(parsed) {
-                return Err(format!(
-                    "target IP '{parsed}' is in a permanently denied range (link-local/metadata/CGNAT)"
-                ));
+        if !allowlisted {
+            return Err(format!(
+                "target host '{host}' is not loopback; pass --allow-host {host}"
+            ));
+        }
+        if !is_valid_dns_hostname(&host_low) {
+            return Err(format!("invalid target hostname '{host}'"));
+        }
+        let resolved: Vec<SocketAddr> = (host_low.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for '{host_low}': {e}"))?
+            .collect();
+        let first = resolved
+            .first()
+            .copied()
+            .ok_or_else(|| format!("DNS returned no addresses for '{host_low}'"))?;
+        for candidate in &resolved {
+            let ip = candidate.ip();
+            if is_denied_ip(ip) || is_loopback_ip(ip) {
+                return Err(format!("host '{host_low}' resolved to blocked IP '{ip}'"));
             }
         }
-        parsed
+        (first.ip(), false, host_low.clone())
     };
 
     let addr = SocketAddr::new(ip, port);
-    let host_header = match ip {
-        IpAddr::V6(_) if host_low != "localhost" => format!("[{ip}]:{port}"),
-        _ if port == 80 => host_low.clone(),
+    let scheme = if tls { "https" } else { "http" };
+    let host_header = match (ip, is_ip_literal) {
+        (IpAddr::V6(_), true) if port == default_port => format!("[{ip}]"),
+        (IpAddr::V6(_), true) => format!("[{ip}]:{port}"),
+        _ if port == default_port => host_low.clone(),
         _ => format!("{host_low}:{port}"),
     };
-    let origin = format!("http://{host_header}");
+    let origin = format!("{scheme}://{host_header}");
     Ok(ScopedTarget {
         addr,
         host_header,
         origin,
+        tls,
+        server_name,
     })
 }
 
-fn parse_authority(authority: &str) -> Result<(String, u16), String> {
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16, bool), String> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let (v6, tail) = after_open
             .split_once(']')
             .ok_or_else(|| "malformed IPv6 bracket authority".to_owned())?;
         let port = if tail.is_empty() {
-            80
+            default_port
         } else if let Some(p) = tail.strip_prefix(':') {
             p.parse::<u16>()
                 .map_err(|_| format!("invalid port in '{authority}'"))?
         } else {
             return Err(format!("malformed IPv6 authority '{authority}'"));
         };
-        Ok((v6.to_owned(), port))
+        Ok((v6.to_owned(), port, true))
     } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!("unbracketed IPv6 authority '{authority}'"));
+        }
         let port = p
             .parse::<u16>()
             .map_err(|_| format!("invalid port in '{authority}'"))?;
-        Ok((h.to_owned(), port))
+        Ok((h.to_owned(), port, false))
     } else {
-        Ok((authority.to_owned(), 80))
+        Ok((authority.to_owned(), default_port, false))
     }
 }
 
-fn is_denied_ip(ip: IpAddr) -> bool {
+fn allowlist_matches(allowlist: &[String], tls: bool, host_low: &str, port: u16) -> bool {
+    let target_ip = IpAddr::from_str(host_low).ok();
+    allowlist.iter().any(|raw| {
+        let Some((entry_tls, entry_host, entry_port)) = parse_allowlist_entry(raw) else {
+            return false;
+        };
+        if entry_tls.is_some_and(|s| s != tls) || entry_port.is_some_and(|p| p != port) {
+            return false;
+        }
+        if entry_host.eq_ignore_ascii_case(host_low) {
+            return true;
+        }
+        match (target_ip, IpAddr::from_str(&entry_host).ok()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    })
+}
+
+fn parse_allowlist_entry(raw: &str) -> Option<(Option<bool>, String, Option<u16>)> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#'))
+    {
+        return None;
+    }
+    let (scheme_tls, rest) = if let Some(r) = s.strip_prefix("https://") {
+        (Some(true), r.strip_suffix('/').unwrap_or(r))
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (Some(false), r.strip_suffix('/').unwrap_or(r))
+    } else if s.contains("://") {
+        return None;
+    } else {
+        (None, s)
+    };
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let default_port = scheme_tls.map(|t| if t { 443u16 } else { 80u16 });
+    if let Ok(ip) = IpAddr::from_str(rest) {
+        return Some((scheme_tls, ip.to_string(), default_port));
+    }
+    let has_port = if let Some(after) = rest.strip_prefix('[') {
+        after.split_once(']')?.1.starts_with(':')
+    } else {
+        rest.contains(':')
+    };
+    let (host, port, is_v6) = parse_authority(rest, default_port.unwrap_or(80)).ok()?;
+    if port == 0 || host.is_empty() || (is_v6 && Ipv6Addr::from_str(&host).is_err()) {
+        return None;
+    }
+    Some((
+        scheme_tls,
+        host.to_ascii_lowercase(),
+        if has_port { Some(port) } else { default_port },
+    ))
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    let labels_ok = h.split('.').all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    let last = h.rsplit('.').next().unwrap_or("");
+    let bad_last = last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    labels_ok && !bad_last
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Returns true for permanently denied IP ranges (unspecified, link-local,
+/// metadata, CGNAT, Azure wireserver, IPv6 ULA fc00::/7, NAT64 64:ff9b::/96,
+/// IPv4-mapped equivalents, multicast, and broadcast).
+pub fn is_denied_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            v4.is_unspecified()
+            o[0] == 0
+                || v4.is_unspecified()
                 || v4.is_link_local()
-                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT/Tailscale
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
                 || v4 == Ipv4Addr::new(168, 63, 129, 16)
+                || v4.is_multicast()
+                || v4.is_broadcast()
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_denied_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
             v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || v6.segments()[0] == 0xfd00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xfe00) == 0xfc00
+                || s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                || v6.is_multicast()
         }
     }
 }
 
-/// Sends one HTTP/1.1 request to a verified `ScopedTarget` over raw Tokio TCP:
+/// Sends one HTTP/1.1 request to a verified `ScopedTarget` over raw Tokio TCP
+/// (wrapped in `rustls` TLS with verified peer certificate + SNI for `https://`):
 /// ignores all proxy env vars, never follows 3xx redirects, enforces strict
 /// origin-form paths and CRLF/header hygiene, verifies peer SocketAddr, and
 /// redacts credentials before returning stored headers.
@@ -305,6 +482,26 @@ pub async fn send_probe(
     target: &ScopedTarget,
     req: &ProbeRequest,
     vault: &CredentialVault,
+) -> Result<RawExchange, String> {
+    send_probe_inner(target, req, vault, None).await
+}
+
+/// Variant of `send_probe` that adds extra DER-encoded trusted root CAs for
+/// HTTPS targets (used for private CAs and local HTTPS integration tests).
+pub async fn send_probe_with_roots(
+    target: &ScopedTarget,
+    req: &ProbeRequest,
+    vault: &CredentialVault,
+    extra_roots_der: &[Vec<u8>],
+) -> Result<RawExchange, String> {
+    send_probe_inner(target, req, vault, Some(extra_roots_der)).await
+}
+
+async fn send_probe_inner(
+    target: &ScopedTarget,
+    req: &ProbeRequest,
+    vault: &CredentialVault,
+    extra_roots_der: Option<&[Vec<u8>]>,
 ) -> Result<RawExchange, String> {
     let method = req.method.trim().to_ascii_uppercase();
     if !matches!(
@@ -328,16 +525,7 @@ pub async fn send_probe(
     let mut wire_headers: Vec<(String, String)> = Vec::new();
     for (k, v) in &req.headers {
         validate_header(k, v)?;
-        let low = k.trim().to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "host"
-                | "content-length"
-                | "transfer-encoding"
-                | "connection"
-                | "proxy-connection"
-                | "te"
-        ) {
+        if is_forbidden_header(k) {
             return Err(format!("caller cannot override framing/host header '{k}'"));
         }
         wire_headers.push((k.trim().to_owned(), v.trim().to_owned()));
@@ -351,7 +539,12 @@ pub async fn send_probe(
             .ok_or_else(|| format!("unknown credential reference '{cref}'"))?;
         for (k, v) in creds {
             validate_header(&k, &v)?;
-            wire_headers.push((k, v));
+            if is_forbidden_header(&k) {
+                return Err(format!(
+                    "credential vault cannot override framing/host header '{k}'"
+                ));
+            }
+            wire_headers.push((k.trim().to_owned(), v.trim().to_owned()));
         }
     }
 
@@ -398,11 +591,11 @@ pub async fn send_probe(
     }
     wire.push_str("\r\n");
 
-    let mut stream = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(target.addr))
+    let tcp = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(target.addr))
         .await
         .map_err(|_| format!("connect timeout to {}", target.addr))?
         .map_err(|e| format!("connect failed to {}: {e}", target.addr))?;
-    let peer = stream
+    let peer = tcp
         .peer_addr()
         .map_err(|e| format!("peer_addr failed: {e}"))?;
     if peer != target.addr {
@@ -412,42 +605,18 @@ pub async fn send_probe(
         ));
     }
 
-    tokio::time::timeout(PROBE_TIMEOUT, async {
-        stream.write_all(wire.as_bytes()).await?;
-        if !body_bytes.is_empty() {
-            stream.write_all(body_bytes).await?;
-        }
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| "write timeout".to_owned())?
-    .map_err(|e| format!("write failed: {e}"))?;
-
-    let mut raw = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let read_res = tokio::time::timeout(PROBE_TIMEOUT, async {
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            let remaining = MAX_RESPONSE_BYTES.saturating_sub(raw.len());
-            if remaining == 0 {
-                break;
-            }
-            raw.extend_from_slice(&chunk[..n.min(remaining)]);
-            if raw.len() >= MAX_RESPONSE_BYTES {
-                break;
-            }
-        }
-        Ok::<(), std::io::Error>(())
-    })
-    .await;
-    if let Err(_) = read_res
-        && raw.is_empty()
-    {
-        return Err("read timeout".to_owned());
-    }
+    let raw = if target.tls {
+        let connector = build_tls_connector(extra_roots_der)?;
+        let server_name = ServerName::try_from(target.server_name.clone())
+            .map_err(|e| format!("invalid TLS server name '{}': {e}", target.server_name))?;
+        let tls_stream = tokio::time::timeout(PROBE_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| format!("TLS handshake timeout to {}", target.origin))?
+            .map_err(|e| format!("TLS handshake failed to {}: {e}", target.origin))?;
+        exchange_over_io(tls_stream, wire.as_bytes(), body_bytes).await?
+    } else {
+        exchange_over_io(tcp, wire.as_bytes(), body_bytes).await?
+    };
 
     let (head_bytes, body_raw) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
         Some(pos) => (&raw[..pos], &raw[pos + 4..]),
@@ -508,7 +677,65 @@ pub async fn send_probe(
     })
 }
 
-fn validate_header(name: &str, value: &str) -> Result<(), String> {
+fn build_tls_connector(extra_roots_der: Option<&[Vec<u8>]>) -> Result<TlsConnector, String> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(ders) = extra_roots_der {
+        for der in ders {
+            roots
+                .add(CertificateDer::from(der.clone()))
+                .map_err(|e| format!("invalid trusted root certificate: {e}"))?;
+        }
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config error: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+async fn exchange_over_io<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    wire: &[u8],
+    body_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        stream.write_all(wire).await?;
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "write timeout".to_owned())?
+    .map_err(|e| format!("write failed: {e}"))?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let read_res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        while raw.len() < MAX_RESPONSE_BYTES {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n.min(MAX_RESPONSE_BYTES - raw.len())]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    match read_res {
+        Err(_) if raw.is_empty() => Err("read timeout".to_owned()),
+        Ok(Err(e)) if raw.is_empty() => Err(format!("read failed: {e}")),
+        _ => Ok(raw),
+    }
+}
+
+pub(crate) fn validate_header(name: &str, value: &str) -> Result<(), String> {
     let n = name.trim();
     if n.is_empty()
         || !n

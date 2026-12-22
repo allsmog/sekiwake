@@ -17,7 +17,7 @@ pub fn frame_untrusted(nonce: &str, label: &str, body: &str) -> String {
     let mut safe = String::with_capacity(body.len());
     let mut copied = 0;
     for (at, _) in body.to_ascii_lowercase().match_indices("untrusted_data") {
-        let before = body[..at].trim_end_matches([' ', '/']);
+        let before = body[..at].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '/');
         if let Some(open) = before.strip_suffix('<').filter(|p| p.len() >= copied) {
             safe.push_str(&body[copied..open.len()]);
             safe.push_str("&lt;");

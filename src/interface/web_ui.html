@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <meta name="color-scheme" content="light dark" />
+<meta name="sekiwake-token" content="" />
 <title>Sekiwake</title>
 <style>
 /* Neutral surfaces and three steps of gray. Severity owns the warm colors. Blue
@@ -95,6 +96,9 @@ select option { background: var(--bg); color: var(--text); }
 .tools { display: flex; align-items: center; gap: 2px; }
 .strip { padding: 9px 24px; background: var(--fill); color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
 .strip strong { color: var(--text); font-weight: 600; }
+.livebar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 24px; background: var(--side); border-bottom: 1px solid var(--line); font-size: 13px; }
+.livebar form { display: flex; flex: 1 1 220px; gap: 6px; min-width: 180px; max-width: 420px; }
+.livebar .field { min-height: 32px; }
 
 /* Findings: the list beside one open finding. */
 main { flex: 1; min-height: 0; }
@@ -321,7 +325,7 @@ dialog li small { font-size: 12.5px; color: var(--text-3); flex: none; max-width
 }
 @media (max-width: 860px) {
   .top { padding: 10px 16px; }
-  .strip { padding-inline: 16px; }
+  .strip, .livebar { padding-inline: 16px; }
   #view-findings { grid-template-columns: minmax(0, 1fr); }
   .list { border-right: 0; }
   .list-head { padding: 18px 16px 10px; }
@@ -380,6 +384,7 @@ dialog li small { font-size: 12.5px; color: var(--text-3); flex: none; max-width
   </div>
 </header>
 <div class="strip" id="strip" role="status" hidden></div>
+<div class="livebar" id="liveBar" hidden><span id="liveSummary"></span><button class="btn" id="livePauseBtn" data-action="livePause">Pause</button><form id="liveSteerForm"><input type="text" class="field" id="liveSteerInput" placeholder="Steer active run..." aria-label="Steering note" /><button class="btn" type="submit">Send</button></form><select id="liveWorkerSelect" class="pick" aria-label="Stop target"></select><button class="btn" data-action="liveCancel">Stop</button></div>
 
 <main>
   <section class="view" id="view-findings" aria-label="Findings">
@@ -507,7 +512,7 @@ dialog li small { font-size: 12.5px; color: var(--text-3); flex: none; max-width
 <script>
 const $ = id => document.getElementById(id);
 const state = {
-  runs: [], loaded: false, runId: null, overview: null, graph: null, preflight: null, loadError: '',
+  runs: [], loaded: false, runId: null, overview: null, graph: null, preflight: null, live: null, loadError: '',
   view: 'findings', tab: 'summary', openId: null, reading: false, severity: 'all',
   raw: new Set(), busy: new Set(), answers: new Map(), talk: [],
   reportMd: '', reportSource: false, pinned: true,
@@ -524,6 +529,7 @@ const STOP = {
   completed: '', planner_finished: '', demo_seeded: 'Demo data, no model was used',
   no_progress: 'It stopped finding anything new', no_changed_files: 'No files changed, so there was nothing to review',
   budget_exhausted: 'The limit was reached', planner_error_partial: 'Planning failed part way',
+  stopped_by_user: 'Stopped by the user',
 };
 const CHECK = { live_url: 'Running app', digital_twin: 'Sandbox', static_falsifier: 'Second read by a model' };
 const VERDICT = { reproduced: 'Reproduced', verified_fixed: 'Fixed', disproved: 'Disproved', inconclusive: 'Inconclusive', blocked: 'Could not run' };
@@ -577,10 +583,14 @@ function toast(text) {
   toastTimer = setTimeout(() => { $('toast').hidden = true; }, 5000);
 }
 
+const SESSION_TOKEN = document.querySelector('meta[name="sekiwake-token"]')?.content || '';
+
 async function api(path, body) {
   let res;
   try {
-    res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const headers = { 'Content-Type': 'application/json' };
+    if (SESSION_TOKEN) headers['X-Sekiwake-Token'] = SESSION_TOKEN;
+    res = await fetch(path, body === undefined ? {} : { method: 'POST', headers, body: JSON.stringify(body) });
   } catch (_) {
     throw new Error(`Cannot reach Sekiwake. Start it again with ${COMMAND.open}.`);
   }
@@ -700,6 +710,28 @@ async function loadPreflight() {
   try { state.preflight = await api('/api/preflight'); } catch (_) { return; }
   renderSetup();
 }
+
+async function loadLive() {
+  try { state.live = await api('/api/live'); renderLive(); } catch (_) {}
+}
+function renderLive() {
+  const lv = state.live;
+  $('liveBar').hidden = !lv?.active;
+  if (!lv?.active) return;
+  const workers = lv.active_workers || [];
+  const note = (lv.steering_notes || []).at(-1);
+  $('liveSummary').textContent = [lv.paused ? '[PAUSED]' : '', lv.status || 'Running', workers.length ? `${plural(workers.length, 'worker')}: ${workers.map(w => w.name).join(', ')}` : '', note ? `Note: ${note}` : ''].filter(Boolean).join(' | ');
+  $('livePauseBtn').textContent = lv.paused ? 'Resume' : 'Pause';
+  const sel = $('liveWorkerSelect'), prev = sel.value;
+  setHtml(sel, ['<option value="">Stop run</option>', ...workers.map(w => `<option value="${esc(w.name)}">Stop ${esc(w.name)}</option>`)].join(''));
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+}
+async function livePost(path, body, msg) {
+  try { await api(path, body); await loadLive(); toast(msg); } catch (e) { toast(e.message); }
+}
+const livePause = () => { const r = Boolean(state.live?.paused); livePost(r ? '/api/live/resume' : '/api/live/pause', {}, r ? 'Review resumed' : 'Review paused'); };
+const liveSteer = () => { const note = $('liveSteerInput').value.trim(); if (note) { $('liveSteerInput').value = ''; livePost('/api/live/steer', { note }, 'Steering note sent'); } };
+const liveCancel = () => { const w = $('liveWorkerSelect').value; livePost('/api/live/cancel', w ? { worker: w } : {}, w ? `Stopping ${w}` : 'Stopping run'); };
 
 /* Shell */
 function render() {
@@ -1561,7 +1593,7 @@ function runFound(n) {
   item?.run();
 }
 
-const refresh = async () => { loadPreflight(); await loadRuns(); if (!state.loadError) toast('Up to date'); };
+const refresh = async () => { loadPreflight(); loadLive(); await loadRuns(); if (!state.loadError) toast('Up to date'); };
 const byId = b => findings().find(f => f.id === Number(b.dataset.id));
 
 /* Buttons built from run data carry data attributes, never code. */
@@ -1598,6 +1630,8 @@ const actions = {
   mention: b => { $('askInput').value = $('askInput').value.replace(/@([#\w./-]*)$/, `@${b.dataset.insert} `); $('mentions').hidden = true; $('askInput').focus(); },
   openFind,
   runFound: b => runFound(Number(b.dataset.index)),
+  livePause,
+  liveCancel,
   refresh,
 };
 document.addEventListener('click', ev => {
@@ -1614,6 +1648,7 @@ $('gateSelect').addEventListener('change', renderGate);
 $('fileFilter').addEventListener('input', renderFiles);
 $('view-details').addEventListener('scroll', followActivity);
 $('askForm').addEventListener('submit', e => { e.preventDefault(); sendQuestion(); });
+$('liveSteerForm').addEventListener('submit', e => { e.preventDefault(); liveSteer(); });
 $('askInput').addEventListener('input', renderMentions);
 $('findInput').addEventListener('input', () => { state.foundAt = 0; renderFind(); });
 window.addEventListener('popstate', readAddress);
@@ -1688,9 +1723,10 @@ if (/Mac|iPhone|iPad/.test(navigator.platform)) {
 
 render();
 loadPreflight();
+loadLive();
 readAddress();
 loadRuns();
-setInterval(() => { if (state.overview?.run.status === 'running') loadRun(); }, 4000);
+setInterval(() => { if (state.overview?.run.status === 'running' || state.live?.active) { loadRun(); loadLive(); } }, 2500);
 </script>
 </body>
 </html>

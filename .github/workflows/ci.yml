@@ -21,3 +21,16 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: ./verify
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Check compilation on Windows
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo check --all-targets

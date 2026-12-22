@@ -1,14 +1,18 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::governance::{confine_indexed, fresh_nonce, is_env_file};
 use crate::platform::hex_sha256;
 use crate::surface::{AstHit, SymbolIndex};
 
 static QL_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CODEQL_TEMP_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 const MAX_SINKS_PER_QUERY: usize = 24;
 const MAX_HITS_PER_SINK: usize = 4;
@@ -58,25 +62,33 @@ pub fn run_codeql_taint_sinks(
     }
 
     let ql_body = render_taint_query(lang, &clean_sinks)?;
-    let seq = QL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let work_dir =
-        std::env::temp_dir().join(format!("sekiwake-codeql-q-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&work_dir).map_err(|e| format!("create codeql work dir failed: {e}"))?;
+    let work_dir = create_private_temp_dir("q")?;
 
     let qlpack = format!(
         "name: sekiwake/variant\nversion: 0.0.1\ndependencies:\n  codeql/{lang}-all: \"{pack_ver}\"\n"
     );
-    fs::write(work_dir.join("qlpack.yml"), qlpack)
-        .map_err(|e| format!("write qlpack.yml failed: {e}"))?;
+    if let Err(e) = fs::write(work_dir.join("qlpack.yml"), qlpack) {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(format!("write qlpack.yml failed: {e}"));
+    }
     let ql_path = work_dir.join("variant_taint.ql");
-    fs::write(&ql_path, ql_body).map_err(|e| format!("write variant_taint.ql failed: {e}"))?;
+    if let Err(e) = fs::write(&ql_path, ql_body) {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(format!("write variant_taint.ql failed: {e}"));
+    }
     let bqrs_path = work_dir.join("results.bqrs");
 
     let mut install_cmd = Command::new("codeql");
     install_cmd
         .current_dir(&work_dir)
         .args(["pack", "install", "--no-strict-mode"]);
-    let install_out = run_cmd_with_timeout(&mut install_cmd, CODEQL_FAST_TIMEOUT)?;
+    let install_out = match run_cmd_with_timeout(&mut install_cmd, CODEQL_FAST_TIMEOUT) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(e);
+        }
+    };
     if !install_out.status.success() {
         let _ = fs::remove_dir_all(&work_dir);
         return Err(format!(
@@ -116,7 +128,13 @@ pub fn run_codeql_taint_sinks(
     dec_cmd
         .args(["bqrs", "decode", "--format=csv"])
         .arg(&bqrs_path);
-    let dec_out = run_cmd_with_timeout(&mut dec_cmd, CODEQL_FAST_TIMEOUT)?;
+    let dec_out = match run_cmd_with_timeout(&mut dec_cmd, CODEQL_FAST_TIMEOUT) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(e);
+        }
+    };
     let _ = fs::remove_dir_all(&work_dir);
 
     let csv = String::from_utf8_lossy(&dec_out.stdout);
@@ -169,6 +187,144 @@ pub fn select_sinks_by_specificity(
     ordered
 }
 
+fn create_private_dir_exact(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn private_codeql_root() -> Result<PathBuf, String> {
+    let mut guard = CODEQL_TEMP_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(root) = guard.as_ref()
+        && fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Ok(root.clone());
+    }
+    for _ in 0..4 {
+        let nonce = fresh_nonce();
+        let candidate =
+            std::env::temp_dir().join(format!("sekiwake-codeql-{}-{nonce}", std::process::id()));
+        match create_private_dir_exact(&candidate) {
+            Ok(()) => {
+                *guard = Some(candidate.clone());
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create private codeql temp root failed: {e}")),
+        }
+    }
+    Err("failed to create unique private codeql temp root".to_owned())
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let root = private_codeql_root()?;
+    let seq = QL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nonce = fresh_nonce();
+    let dir = root.join(format!("{prefix}-{seq}-{nonce}"));
+    create_private_dir_exact(&dir).map_err(|e| format!("create private codeql dir failed: {e}"))?;
+    Ok(dir)
+}
+
+fn normalize_staged_rel(rel: &str) -> Option<String> {
+    let trimmed = rel.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for comp in Path::new(&trimmed).components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    for (i, part) in parts.iter().enumerate() {
+        if *part == ".git" {
+            return None;
+        }
+        if i + 1 < parts.len() && part.starts_with('.') && *part != ".github" {
+            return None;
+        }
+    }
+    let norm = parts.join("/");
+    let lower = norm.to_ascii_lowercase();
+    let mut name = lower.rsplit('/').next().unwrap_or(&lower);
+    for suffix in ["~", ".bak", ".backup", ".old", ".orig", ".save", ".swp"] {
+        name = name.strip_suffix(suffix).unwrap_or(name);
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let is_template = matches!(ext, "example" | "sample" | "template" | "dist" | "defaults");
+    if !is_template && is_env_file(name) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Copies only the non-symlink indexed `files` into a private `0o700` staging directory
+/// so host `codeql` never reads untracked or excluded local secret files in `repo_root`.
+fn stage_indexed_files(repo_root: &Path, files: &[String]) -> Result<PathBuf, String> {
+    let canonical_root = repo_root
+        .canonicalize()
+        .map_err(|e| format!("cannot canonicalize repo_root: {e}"))?;
+    let staged_dir = create_private_temp_dir("stage")?;
+    for rel in files {
+        let Some(norm) = normalize_staged_rel(rel) else {
+            continue;
+        };
+        let raw_abs = canonical_root.join(&norm);
+        let Ok(meta) = fs::symlink_metadata(&raw_abs) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(abs) = confine_indexed(&canonical_root, &norm) else {
+            continue;
+        };
+        let dest = staged_dir.join(&norm);
+        if let Some(parent) = dest.parent() {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if builder.recursive(true).create(parent).is_err() {
+                continue;
+            }
+        }
+        let Ok(bytes) = fs::read(&abs) else {
+            continue;
+        };
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(mut file) = opts.open(&dest) else {
+            continue;
+        };
+        if file.write_all(&bytes).is_err() {
+            let _ = fs::remove_file(&dest);
+        }
+    }
+    Ok(staged_dir)
+}
+
 fn ensure_codeql_db(repo_root: &Path, files: &[String], lang: &str) -> Result<PathBuf, String> {
     let canonical = repo_root
         .canonicalize()
@@ -176,7 +332,11 @@ fn ensure_codeql_db(repo_root: &Path, files: &[String], lang: &str) -> Result<Pa
     let max_mtime: u64 = files
         .iter()
         .take(400)
-        .filter_map(|rel| fs::metadata(canonical.join(rel)).ok()?.modified().ok())
+        .filter_map(|rel| {
+            let norm = normalize_staged_rel(rel)?;
+            let abs = confine_indexed(&canonical, &norm).ok()?;
+            fs::metadata(abs).ok()?.modified().ok()
+        })
         .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .max()
@@ -185,17 +345,21 @@ fn ensure_codeql_db(repo_root: &Path, files: &[String], lang: &str) -> Result<Pa
         format!("{}:{lang}:{}:{max_mtime}", canonical.display(), files.len()).as_bytes(),
     )[..16]
         .to_owned();
-    let db_path = std::env::temp_dir().join(format!("sekiwake-codeql-db-{key}"));
+    let root = private_codeql_root()?;
+    let db_path = root.join(format!("db-{key}"));
     if db_path.join("codeql-database.yml").exists() {
         return Ok(db_path);
     }
+    let staged_dir = stage_indexed_files(&canonical, files)?;
     let mut db_cmd = Command::new("codeql");
     db_cmd
         .args(["database", "create"])
         .arg(&db_path)
         .args([&format!("--language={lang}"), "--threads=4", "--overwrite"])
-        .arg(format!("--source-root={}", canonical.display()));
-    let out = run_cmd_with_timeout(&mut db_cmd, CODEQL_DB_TIMEOUT)?;
+        .arg(format!("--source-root={}", staged_dir.display()));
+    let out = run_cmd_with_timeout(&mut db_cmd, CODEQL_DB_TIMEOUT);
+    let _ = fs::remove_dir_all(&staged_dir);
+    let out = out?;
     if !out.status.success() || !db_path.join("codeql-database.yml").exists() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let _ = fs::remove_dir_all(&db_path);
@@ -203,6 +367,11 @@ fn ensure_codeql_db(repo_root: &Path, files: &[String], lang: &str) -> Result<Pa
             "codeql database create failed: {}",
             stderr.chars().take(240).collect::<String>()
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o700));
     }
     Ok(db_path)
 }
@@ -235,6 +404,7 @@ fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn codeql: {e}"))?;
+    #[cfg(unix)]
     let pid = child.id();
     let start = Instant::now();
     loop {
@@ -476,4 +646,62 @@ fn is_valid_ident(s: &str) -> bool {
         && s.len() <= 48
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codeql_staging_uses_private_0700_dir_and_skips_unindexed_secrets_and_symlinks() {
+        let root = create_private_temp_dir("test-repo").unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("src/app.js"), "console.log('ok');\n").unwrap();
+        fs::write(repo.join(".env"), "SECRET=do-not-stage\n").unwrap();
+        fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join(".env"), repo.join("src/link.js")).unwrap();
+        }
+
+        let files = vec![
+            "src/app.js".to_owned(),
+            "src/link.js".to_owned(),
+            ".env".to_owned(),
+            ".git/config".to_owned(),
+            "../escape.js".to_owned(),
+        ];
+        let staged = stage_indexed_files(&repo, &files).unwrap();
+        assert!(staged.join("src/app.js").is_file());
+        assert!(!staged.join("src/link.js").exists());
+        assert!(!staged.join(".env").exists());
+        assert!(!staged.join(".git/config").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "staged dir must be 0o700");
+            let parent_mode = fs::metadata(staged.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "private temp root must be 0o700");
+            let file_mode = fs::metadata(staged.join("src/app.js"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "staged file must be 0o600");
+        }
+
+        let _ = fs::remove_dir_all(&staged);
+        let _ = fs::remove_dir_all(&root);
+        if let Some(parent) = staged.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
 }

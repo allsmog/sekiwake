@@ -2941,8 +2941,7 @@ console.log('OUT=' + handle(inp));
 async fn twin_verifier_authoring_loop_and_blocked_fallback() {
     use sekiwake::finding::{NewFinding, list_findings_detailed, record_finding};
     use sekiwake::investigation::{
-        DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
-        TwinVerifyConfig, verify_existing_run_twin,
+        DEFAULT_TWIN_NODE_IMAGE, TwinVerifyConfig, verify_existing_run_twin,
     };
 
     let root = temp_dir("twin-loop");
@@ -3125,7 +3124,10 @@ async fn twin_verifier_authoring_loop_and_blocked_fallback() {
     }
 
     // 3. Real offline C/ASan Twin authoring loop (runs when sekiwake-c-asan:local is built).
-    if twin_image_ready(DEFAULT_TWIN_C_IMAGE, "authoring_loop") {
+    if twin_image_ready(
+        &TwinVerifyConfig::default().resolved_c_image(),
+        "authoring_loop",
+    ) {
         let (c_run_id, c_goal_id) = seed_run();
         record_finding(
             &store,
@@ -3310,7 +3312,10 @@ async fn twin_verifier_authoring_loop_and_blocked_fallback() {
     }
 
     // 4. Real offline Foundry Twin authoring loop (runs when sekiwake-foundry:local is built).
-    if twin_image_ready(DEFAULT_TWIN_FOUNDRY_IMAGE, "authoring_loop") {
+    if twin_image_ready(
+        &TwinVerifyConfig::default().resolved_foundry_image(),
+        "authoring_loop",
+    ) {
         let (sol_run_id, sol_goal_id) = seed_run();
         record_finding(
             &store,
@@ -4047,7 +4052,7 @@ async fn mcp_stdio_server_handles_protocol_and_all_seven_tools() {
     .await
     .unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     let mut ro_map = std::collections::BTreeMap::new();
     for t in tools {
         ro_map.insert(
@@ -4062,6 +4067,8 @@ async fn mcp_stdio_server_handles_protocol_and_all_seven_tools() {
     assert_eq!(ro_map.get("export_markdown"), Some(&true));
     assert_eq!(ro_map.get("replay_proof"), Some(&false));
     assert_eq!(ro_map.get("triage_finding"), Some(&false));
+    assert_eq!(ro_map.get("review_changes"), Some(&false));
+    assert_eq!(ro_map.get("verify_finding"), Some(&false));
 
     // 2. list_runs & get_findings.
     let runs_res = handle_mcp_request(
@@ -4371,8 +4378,8 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
     assert!(check_txt.contains("ANTHROPIC_API_KEY: unset"));
     assert!(check_txt.contains("OPENAI_API_KEY:    set"));
     assert!(!check_txt.contains(secret_oai));
-    assert!(check_txt.contains("sekiwake-c-asan:local"));
-    assert!(check_txt.contains("sekiwake-foundry:local"));
+    assert!(check_txt.contains("ghcr.io/allsmog/sekiwake-c-asan:latest"));
+    assert!(check_txt.contains("ghcr.io/allsmog/sekiwake-foundry:latest"));
     assert!(check_txt.contains("node:24-alpine"));
     assert!(check_txt.contains("codeql:"));
 
@@ -5276,7 +5283,7 @@ async fn cost_uses_the_planner_price_and_never_guesses_an_unknown_model() {
     assert_eq!(run["est_cost_usd"], json!(0.405));
 
     // A name that only contains a known model is still unknown.
-    for unknown in ["gpt-5.4", "claude-haiku-5-5-turbo", "claude-opus-9"] {
+    for unknown in ["gpt-9-preview", "claude-haiku-5-5-turbo", "claude-opus-9"] {
         let (_, run, _) = budget_run("unpriced", worker(), |cfg| {
             cfg.model_id = unknown.to_owned();
         })
@@ -5286,7 +5293,7 @@ async fn cost_uses_the_planner_price_and_never_guesses_an_unknown_model() {
     }
 
     let err = budget_run("unpriced-cap", worker(), |cfg| {
-        cfg.planner_model = Some(planner("gpt-5.4"));
+        cfg.planner_model = Some(planner("gpt-9-preview"));
         cfg.budget = RunBudget {
             max_cost_usd: Some(1.0),
             ..RunBudget::default()
@@ -5294,7 +5301,7 @@ async fn cost_uses_the_planner_price_and_never_guesses_an_unknown_model() {
     })
     .await
     .expect_err("an unpriced planner cannot be capped by cost");
-    assert!(err.contains("gpt-5.4") && err.contains("--max-tokens"));
+    assert!(err.contains("gpt-9-preview") && err.contains("--max-tokens"));
 }
 
 #[test]
@@ -5306,7 +5313,7 @@ fn cli_rejects_limits_that_cannot_be_enforced() {
         (vec!["--max-tokens", "0"], "--max-tokens must be above 0"),
         (vec!["--limit", "0"], "--limit must be above 0"),
         (
-            vec!["--max-cost", "1", "--model", "gpt-5.4"],
+            vec!["--max-cost", "1", "--model", "gpt-9-preview"],
             "use --max-tokens",
         ),
     ] {
@@ -9823,6 +9830,7 @@ fn saved_runs_are_listed_opened_and_exported_by_number() {
 }
 
 /// Runs install.sh against release files in `root` as if on the given system. No network.
+#[cfg(unix)]
 fn run_installer(
     root: &std::path::Path,
     script: &str,
@@ -9857,6 +9865,7 @@ fn run_installer(
 }
 
 /// release.yml names the archives, and install.sh has to find each one under that name.
+#[cfg(unix)]
 #[test]
 fn install_script_finds_every_release_archive_and_refuses_a_wrong_checksum() {
     use std::os::unix::fs::PermissionsExt;
@@ -9927,7 +9936,10 @@ fn install_script_finds_every_release_archive_and_refuses_a_wrong_checksum() {
         found.push(target.split(' ').next().unwrap().to_owned());
     }
     found.sort();
-    let mut built = targets.clone();
+    let mut built: Vec<String> = targets
+        .into_iter()
+        .filter(|t| !t.contains("windows"))
+        .collect();
     built.sort();
     assert_eq!(found, built, "install.sh and release.yml disagree");
     let installed = fs::read(root.join("my tools/sekiwake")).unwrap();
