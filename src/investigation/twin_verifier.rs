@@ -21,7 +21,7 @@ use crate::investigation::budget::{BudgetTracker, MeteredModel, RunBudget};
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, indexed_path, read_repo_slice, run_text_search,
 };
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::{Store, hex_sha256};
@@ -290,41 +290,41 @@ fn validate_safe_cli_args(raw: &str) -> Result<String, String> {
     Ok(parts.join(" "))
 }
 
-fn collect_c_project_files(repo_root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut builder = ignore::WalkBuilder::new(repo_root);
-    builder
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            if matches!(name.as_ref(), ".git" | "node_modules" | ".venv") {
-                return false;
-            }
-            !(e.depth() == 1 && matches!(name.as_ref(), "target" | "dist" | "build"))
-        });
-    for entry in builder.build().flatten() {
-        if out.len() >= 2000 {
-            break;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
-            continue;
-        }
-        if let Ok(rel) = path.strip_prefix(repo_root) {
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !rel_s.is_empty() {
-                out.push(rel_s);
-            }
+/// Files a C project build may need even when the repository ignores them,
+/// because a generator writes them. None of them conventionally holds secrets.
+const C_BUILD_FILES: &str = "Makefile GNUmakefile Makefile.in CMakeLists.txt Rakefile configure \
+     config.h config.h.in config.guess config.sub aclocal.m4 ltmain.sh install-sh depcomp compile \
+     missing ar-lib test-driver";
+
+/// Selects the project files to stage for an offline C build: every indexed file
+/// plus generated build files. Other ignored files, such as `.env`, stay out.
+pub fn collect_c_project_files(repo_root: &Path, indexed: &[String]) -> Vec<String> {
+    let mut out: BTreeSet<String> = indexed.iter().cloned().collect();
+    let ignored = ignore::WalkBuilder::new(repo_root)
+        .standard_filters(false)
+        .hidden(true)
+        .filter_entry(|e| e.file_name() != "node_modules")
+        .build();
+    for entry in ignored.flatten() {
+        if entry.file_type().is_some_and(|t| t.is_file())
+            && C_BUILD_FILES.split(' ').any(|n| entry.file_name() == n)
+            && let Ok(rel) = entry.path().strip_prefix(repo_root)
+        {
+            out.insert(rel.to_string_lossy().replace('\\', "/"));
         }
     }
-    out.sort();
-    out
+    // Stale host build output would stop the sanitizer rebuild.
+    let skip = ["target", "dist", "build", "node_modules"];
+    let mut files: Vec<String> = out
+        .into_iter()
+        .filter(|f| {
+            !f.split_once('/')
+                .is_some_and(|(top, _)| skip.contains(&top))
+        })
+        .collect();
+    // Smallest first, so the archive size limit drops large assets before sources.
+    files.sort_by_cached_key(|f| fs::metadata(repo_root.join(f)).map_or(0, |m| m.len()));
+    files
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +332,7 @@ fn run_c_project_twin_once(
     admitted: &AdmittedSandbox,
     image: &str,
     repo_root: &Path,
+    indexed: &[String],
     build_preset: &str,
     binary_path: &str,
     safe_args: &str,
@@ -342,8 +343,8 @@ fn run_c_project_twin_once(
     if !is_safe_compile_rel_path(binary_path) {
         return Err(format!("invalid binary_path '{binary_path}'"));
     }
-    let staged = collect_c_project_files(repo_root);
-    let (tar_bytes, _) = build_tar_archive(
+    let staged = collect_c_project_files(repo_root, indexed);
+    let (tar_bytes, count) = build_tar_archive(
         repo_root,
         &staged,
         &[
@@ -402,7 +403,13 @@ fn run_c_project_twin_once(
         ));
     }
     if raw.stdout.contains("===SKW_BUILD_FAIL===") || !raw.stdout.contains("===SKW_CTRL_RC=") {
-        let diag = format!("{}\n{}", raw.stdout, raw.stderr);
+        let mut diag = format!("{}\n{}", raw.stdout, raw.stderr);
+        let dropped = (staged.len() + 2).saturating_sub(count);
+        if dropped > 0 {
+            diag.push_str(&format!(
+                "\nnote: {dropped} project files were not staged (symlink, name too long, or over the size limit)"
+            ));
+        }
         let fail = TwinOutput {
             exit_code: if raw.exit_code == 0 {
                 99
@@ -585,6 +592,7 @@ impl TwinVerifierTools {
     ) -> Result<String, ToolError> {
         read_repo_slice(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -672,7 +680,7 @@ impl TwinVerifierTools {
         }
         for raw in target_files_csv.split(',') {
             let clean = raw.trim().trim_start_matches("./");
-            if !clean.is_empty() && confine_path(&self.repo_root, clean).is_ok() {
+            if indexed_path(&self.repo_root, &self.files, clean).is_ok() {
                 staged.insert(clean.to_owned());
             }
         }
@@ -815,6 +823,7 @@ impl TwinVerifierTools {
         let admitted = self.admitted.clone();
         let image = self.twin_cfg.c_image.clone();
         let repo_root = self.repo_root.clone();
+        let files_bg = self.files.clone();
         let preset_bg = build_preset.trim().to_owned();
         let bin_bg = bin_clean.clone();
         let args_bg = safe_args.clone();
@@ -823,6 +832,7 @@ impl TwinVerifierTools {
                 &admitted,
                 &image,
                 &repo_root,
+                &files_bg,
                 &preset_bg,
                 &bin_bg,
                 &args_bg,
@@ -1358,6 +1368,7 @@ pub(crate) async fn run_digital_twin_verification(
         let snippet_end = (f.line_end.max(f.line_start).max(1) as u32).saturating_add(25);
         let snippet_block = match read_repo_slice(
             repo_root,
+            files,
             &f.file_path,
             Some(snippet_start),
             Some(snippet_end),
@@ -1398,8 +1409,8 @@ pub(crate) async fn run_digital_twin_verification(
             f.file_path,
             f.line_start,
             f.line_end,
-            f.summary,
-            f.counterevidence,
+            frame_untrusted(nonce, "finding_summary", &f.summary),
+            frame_untrusted(nonce, "finding_counterevidence", &f.counterevidence),
         );
         let opts = InvokeOptions {
             limits: Some(InvokeLimits {
@@ -2047,6 +2058,11 @@ pub async fn replay_saved_twin_proof(
         }
     };
 
+    let project_files = if recipe == "c_project" {
+        index_repo(store, repo_root)?.files
+    } else {
+        Vec::new()
+    };
     let repo_owned = repo_root.to_path_buf();
     let recipe_bg = recipe.clone();
     let file_path_bg = file_path.clone();
@@ -2194,6 +2210,7 @@ pub async fn replay_saved_twin_proof(
                         &admitted_tok,
                         &image_bg,
                         &repo_owned,
+                        &project_files,
                         build_preset,
                         binary_path,
                         safe_args,

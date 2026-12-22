@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rusqlite::params;
 
+use crate::governance::redact_secrets;
 use crate::investigation::TokenUsage;
 use crate::platform::{INTERRUPTED_REASON, Store, settle_interrupted_run};
 use crate::surface::{SymbolIndex, dir_coverage_summary_ranked, hub_files_summary_ranked};
@@ -788,6 +789,8 @@ pub(crate) fn log_activity_with_usage(
     detail: &str,
     usage: TokenUsage,
 ) -> Result<(), String> {
+    // Every activity row passes here, whatever step wrote it.
+    let detail = redact_secrets(detail);
     let summary: String = detail.chars().take(240).collect();
     store.with_tx(|conn| {
         conn.execute(

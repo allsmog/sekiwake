@@ -8,7 +8,7 @@ use crate::finding::{
     list_findings_detailed, replay_saved_proof, to_markdown_report, to_sarif_json,
     update_finding_status,
 };
-use crate::governance::admit_url;
+use crate::governance::{admit_url, redact_secrets};
 use crate::investigation::{TwinVerifyConfig, replay_saved_twin_proof};
 use crate::platform::Store;
 
@@ -576,8 +576,8 @@ fn tool_get_evidence(store: &Store, finding_id: i64) -> Result<Value, String> {
                     "resp_head_redacted": resp_head,
                     "req_sha256": blob_sha256,
                     "resp_sha256": resp_sha256,
-                    "req_body": read_blob_bounded(store, &blob_sha256),
-                    "resp_body": read_blob_bounded(store, &resp_sha256),
+                    "req_body": redact_secrets(&read_blob_bounded(store, &blob_sha256)),
+                    "resp_body": redact_secrets(&read_blob_bounded(store, &resp_sha256)),
                     "captured_at": captured_at,
                 }),
                 _ => json!({

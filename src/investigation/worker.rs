@@ -9,13 +9,13 @@ use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
 use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::playbooks::{format_repo_rules_block, get_playbook, load_repo_rules};
+use crate::investigation::playbooks::{format_repo_rules_block, get_playbook};
 use crate::investigation::prompts::{SETTLEMENT_WRAPUP_PROMPT, WORKER_SYSTEM_PROMPT};
 use crate::investigation::repo::{
     build_worker_projection, insert_fact, log_activity_with_usage, set_intent_state,
 };
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, read_repo_lines, read_spill_slice,
+    attach_activity_hooks, attach_fail_loop_guard, indexed_path, read_repo_lines, read_spill_slice,
     run_ast_search, run_text_search,
 };
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage};
@@ -117,6 +117,7 @@ impl WorkerTools {
     ) -> Result<String, ToolError> {
         let (out, read) = read_repo_lines(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -320,6 +321,8 @@ impl WorkerTools {
         report_md: String,
         force_register: Option<bool>,
     ) -> Result<String, ToolError> {
+        // The finding snapshots its lines into the evidence store.
+        indexed_path(&self.repo_root, &self.files, &file_path).map_err(ToolError::msg)?;
         let saved = record_finding(
             &self.store,
             NewFinding {
@@ -384,14 +387,15 @@ pub(crate) async fn run_worker(
     worker_name: &str,
     max_turns: u64,
 ) -> Result<TokenUsage, String> {
-    let rules = load_repo_rules(repo_root);
+    // This path confirms or rejects candidates. Repository rules stay out of it, so a
+    // hostile repository cannot talk the deciding step out of a finding.
     run_worker_with_rules(
         store,
         repo_root,
         model,
         files,
         symbols,
-        rules.as_deref(),
+        None,
         nonce,
         live,
         run_id,
@@ -466,7 +470,10 @@ pub(crate) async fn run_worker_with_rules(
     let proj_block = if projection.is_empty() {
         String::new()
     } else {
-        format!("\n\n{projection}")
+        format!(
+            "\n\nDo not duplicate the findings recorded below or re-test verified guards.\n{}",
+            frame_untrusted(nonce, "prior_context", &projection)
+        )
     };
     let rules_block = format_repo_rules_block(nonce, repo_rules);
     let prompt = format!(

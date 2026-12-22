@@ -460,10 +460,7 @@ fn validate_header(name: &str, value: &str) -> Result<(), String> {
 }
 
 fn is_sensitive_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "x-api-key" | "proxy-authorization"
-    )
+    crate::governance::is_secret_name(name)
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {

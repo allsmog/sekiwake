@@ -44,15 +44,16 @@ pub use budget::{
     BudgetTracker, DEFAULT_LIMIT_TURNS, RunBudget, SpendSummary, estimate_usage_cost_usd,
 };
 pub use live_verifier::LiveVerifySummary;
+use playbooks::REPO_RULES_PATH;
 pub use playbooks::{MAX_REPO_RULES_BYTES, PLAYBOOK_INDEX, get_playbook, load_repo_rules};
 pub use proof_router::{ProofLane, classify_finding_lane};
 pub use repo::find_semantic_duplicate_intent;
 pub use threat_model::ThreatModelMode;
 pub use twin_verifier::{
     DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, TwinReplayOutcome,
-    TwinVerifyConfig, TwinVerifySummary, commit_twin_proof, compute_local_closure,
-    judge_c_sanitizer_twin, judge_foundry_twin, replay_run_twins, replay_saved_twin_proof,
-    run_offline_node_module_twin, verify_existing_run_twin,
+    TwinVerifyConfig, TwinVerifySummary, collect_c_project_files, commit_twin_proof,
+    compute_local_closure, judge_c_sanitizer_twin, judge_foundry_twin, replay_run_twins,
+    replay_saved_twin_proof, run_offline_node_module_twin, verify_existing_run_twin,
 };
 
 pub const DEFAULT_PARALLEL_WORKERS: usize = 2;
@@ -247,6 +248,25 @@ async fn review(
     for what in &indexed.skipped {
         log_skipped(store, run_id, goal_node_id, what);
     }
+    // The rules come from the repository under review, so their use is never silent.
+    if repo_rules.is_some() {
+        let notice = format!(
+            "{REPO_RULES_PATH} from the target repository is in use as planning hints; read it if you did not write it"
+        );
+        tell_user(&cfg.live, &notice);
+        crate::investigation::repo::log_activity(
+            store,
+            run_id,
+            goal_node_id,
+            "core",
+            "repo_rules",
+            "",
+            "",
+            false,
+            &notice,
+        )?;
+    }
+
     let initial_cov = coverage_counts(store, indexed.target_id, run_id)?;
     update_live(&cfg.live, |s| {
         s.status = "planning round 1".to_owned();

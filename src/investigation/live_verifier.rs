@@ -74,6 +74,7 @@ impl LiveVerifierTools {
     ) -> Result<String, ToolError> {
         read_repo_slice(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -550,8 +551,8 @@ pub(crate) async fn run_live_url_verification(
             f.file_path,
             f.line_start,
             f.line_end,
-            f.summary,
-            f.counterevidence
+            frame_untrusted(nonce, "finding_summary", &f.summary),
+            frame_untrusted(nonce, "finding_counterevidence", &f.counterevidence)
         );
         let opts = InvokeOptions {
             limits: Some(InvokeLimits {

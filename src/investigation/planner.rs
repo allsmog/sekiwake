@@ -83,6 +83,7 @@ impl PlannerTools {
     ) -> Result<String, ToolError> {
         read_repo_slice(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -413,6 +414,7 @@ pub(crate) async fn run_planner_round(
 
     let mut overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
     overview.push_str(&unfinished_directions(store, run_id)?);
+    let overview = frame_untrusted(nonce, "graph_overview", &overview);
     let diff_block = format_diff_scope_block(nonce, diff_scope);
     let rules_block = format_repo_rules_block(nonce, repo_rules);
     let round_hint = if round < max_rounds {

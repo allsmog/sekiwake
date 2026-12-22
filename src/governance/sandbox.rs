@@ -109,7 +109,10 @@ pub fn build_tar_archive(
     let mut count = 0usize;
 
     for rel in files {
-        let norm = normalize_tar_path(rel)?;
+        // A name tar cannot carry skips that file; the caller sees it in `count`.
+        let Ok(norm) = normalize_tar_path(rel) else {
+            continue;
+        };
         let raw_abs = repo_root.join(&norm);
         // Check symlink_metadata BEFORE canonicalizing/confining so any symlink
         // (even one pointing outside repo_root) is cleanly skipped without error.
@@ -129,7 +132,9 @@ pub fn build_tar_archive(
         let Ok(bytes) = fs::read(&abs) else {
             continue;
         };
-        append_tar_entry(&mut tar, &norm, &bytes, 0o644)?;
+        if append_tar_entry(&mut tar, &norm, &bytes, staged_mode(&meta)).is_err() {
+            continue;
+        }
         total_bytes += bytes.len();
         count += 1;
     }
@@ -149,6 +154,16 @@ pub fn build_tar_archive(
     // Two 512-byte zero blocks terminate a POSIX tar archive.
     tar.resize(tar.len() + 1024, 0);
     Ok((tar, count))
+}
+
+/// Keeps the executable bit so a build that calls `./script.sh` works; drops the rest.
+fn staged_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0 {
+        return 0o755;
+    }
+    let _ = meta;
+    0o644
 }
 
 fn normalize_tar_path(raw: &str) -> Result<String, String> {

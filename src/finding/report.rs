@@ -97,8 +97,8 @@ fn load_executed_poe_summary(store: &Store, finding_id: i64) -> Option<String> {
                 )
                 .unwrap_or_default();
             let resp_preview = if !resp_sha.is_empty() {
-                std::fs::read_to_string(store.blob_path(&resp_sha))
-                    .unwrap_or_default()
+                let body = std::fs::read_to_string(store.blob_path(&resp_sha)).unwrap_or_default();
+                crate::governance::redact_secrets(&body)
                     .chars()
                     .take(320)
                     .collect::<String>()
@@ -323,7 +323,10 @@ fn load_bound_artifacts(store: &Store, finding_id: i64) -> Vec<BoundArtifact> {
                             p.push_str(body.trim());
                         }
                     }
-                    p.chars().take(800).collect()
+                    crate::governance::redact_secrets(&p)
+                        .chars()
+                        .take(800)
+                        .collect()
                 } else if kind == "twin_log" && !blob_sha256.is_empty() {
                     std::fs::read_to_string(store.blob_path(&blob_sha256))
                         .unwrap_or_default()

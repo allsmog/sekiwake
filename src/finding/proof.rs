@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::finding::{VerificationInput, apply_verification, update_finding_status};
 use crate::governance::{
-    CredentialVault, ProbeRequest, RawExchange, ScopedTarget, confine_path, send_probe,
+    CredentialVault, ProbeRequest, RawExchange, ScopedTarget, confine_path, redact_body,
+    redact_secrets, send_probe,
 };
 use crate::platform::{Store, hex_sha256};
 
@@ -564,7 +565,7 @@ pub fn commit_http_proof(
         "replay_verdict": replay_verdict,
         "passed_replays": result.passed_replays,
         "total_replays": result.total_replays,
-        "audit_log": result.audit_log,
+        "audit_log": result.audit_log.iter().map(|l| redact_secrets(l)).collect::<Vec<_>>(),
     })
     .to_string();
 
@@ -584,7 +585,7 @@ pub fn commit_http_proof(
             } else {
                 "inconclusive"
             },
-            notes: &notes,
+            notes: &redact_secrets(&notes),
             twin_spec_json: &twin_spec_json,
             promote_executed: result.reproduced,
         },
@@ -602,12 +603,13 @@ fn bind_http_exchange(
     role: &str,
     note: &str,
 ) -> Result<String, String> {
-    let (req_sha, req_len) = store.put_blob(&ex.req_body_bytes)?;
-    let (resp_sha, resp_len) = store.put_blob(&ex.resp_body_bytes)?;
+    let (req_sha, req_len) = store.put_blob(&redact_body(&ex.req_body_bytes))?;
+    let (resp_sha, resp_len) = store.put_blob(&redact_body(&ex.resp_body_bytes))?;
+    let url = redact_secrets(&ex.url);
     let snap_id = hex_sha256(
         format!(
             "http:{}:{}:{}:{}:{}:{}",
-            ex.method, ex.url, ex.status, req_sha, resp_sha, role
+            ex.method, url, ex.status, req_sha, resp_sha, role
         )
         .as_bytes(),
     )[..24]
@@ -624,11 +626,11 @@ fn bind_http_exchange(
              ) VALUES (?1, 'http_exchange', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 snap_id,
-                ex.url,
+                url,
                 ex.method,
                 i64::from(ex.status),
-                ex.req_head_redacted,
-                ex.resp_head_redacted,
+                redact_secrets(&ex.req_head_redacted),
+                redact_secrets(&ex.resp_head_redacted),
                 req_sha,
                 req_len,
                 resp_sha,

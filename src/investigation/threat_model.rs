@@ -82,6 +82,7 @@ impl ThreatModelTools {
     ) -> Result<String, ToolError> {
         read_repo_slice(
             &self.repo_root,
+            &self.files,
             &file_path,
             line_start,
             line_end,
@@ -205,6 +206,7 @@ pub(crate) async fn run_threat_model(
     });
 
     let overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
+    let overview = frame_untrusted(nonce, "graph_overview", &overview);
     let prompt = format!(
         "Goal: {goal}\n\n{overview}\n\nInspect at most {MAX_THREAT_MODEL_READS} key files/patterns, then call save_threat_model with a compact (under 600 words), code-grounded threat model."
     );

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{insert_intent, log_skipped, log_step_error};
 use crate::investigation::sweep::CandidateBug;
@@ -91,13 +92,11 @@ pub(crate) async fn verify_candidates(
             .into_iter()
             .collect();
         let scope_paths = scopes.join(", ");
-        let mut details = String::from(
-            "ADVERSARIAL VERIFICATION TASK (fresh context - assume candidates may be FALSE POSITIVES or already PATCHED/PARAMETERIZED until proven in code):\n",
-        );
+        let mut listing = String::new();
         for (i, c) in group.iter().enumerate() {
             use std::fmt::Write as _;
             let _ = writeln!(
-                &mut details,
+                &mut listing,
                 "{}. [{} {} {}] {} at {}:{}-{}: {} (suspected guard gap: {})",
                 i + 1,
                 c.source_tag,
@@ -111,17 +110,20 @@ pub(crate) async fn verify_candidates(
                 c.guard_gap
             );
         }
-        details.push_str(
-            "\nFor EACH candidate: read the exact lines AND inspect callers/middleware/sanitizers/parameterization. \
+        let brief = |candidates: &str| {
+            format!(
+                "ADVERSARIAL VERIFICATION TASK (fresh context - assume candidates may be FALSE POSITIVES or already PATCHED/PARAMETERIZED until proven in code):\n{candidates}\n\
+             For EACH candidate: read the exact lines AND inspect callers/middleware/sanitizers/parameterization. \
              Only call record_finding if the flaw is genuinely unmitigated in the actual code on disk right now. \
              If the code is parameterized, sanitized, guarded, or patched, call record_fact(..., guard_verified=true) and DO NOT report it.",
-        );
+            )
+        };
 
         let norm_key = format!("verify:{batch_prefix}:{idx}:{scope_paths}");
         let payload = serde_json::json!({
             "summary": format!("Verify {} candidate(s) in {scope_paths}", group.len()),
             "scope_paths": scope_paths,
-            "rationale": details,
+            "rationale": brief(&listing),
             "norm_key": norm_key,
         })
         .to_string();
@@ -138,7 +140,7 @@ pub(crate) async fn verify_candidates(
             node_id,
             summary: format!("Verify {} candidate(s) in {scope_paths}", group.len()),
             scope_paths,
-            rationale: details,
+            rationale: brief(&frame_untrusted(nonce, "candidates", &listing)),
         };
         let permit_sem = sem.clone();
         let w_store = store.clone();

@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use crate::finding::{
     list_findings_detailed, record_verification, to_sarif_json, update_finding_status,
 };
-use crate::governance::{confine_path, has_local_image};
+use crate::governance::{confine_path, has_local_image, redact_secrets};
 use crate::investigation::{
     DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
 };
@@ -716,8 +716,8 @@ fn enrich_findings_with_proofs(
                         "blob_len": blob_len,
                         "resp_sha256": resp_sha256,
                         "resp_len": resp_len,
-                        "req_body_preview": req_body_preview,
-                        "resp_body_preview": resp_body_preview,
+                        "req_body_preview": redact_secrets(&req_body_preview),
+                        "resp_body_preview": redact_secrets(&resp_body_preview),
                         "captured_at": captured_at,
                     }))
                 })

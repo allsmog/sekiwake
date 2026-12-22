@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use strands::hooks::{AfterToolCallEvent, BeforeToolCallEvent};
 use strands::types::ToolResultContent;
 use strands::{Agent, AgentResult};
 
-use crate::governance::{confine_path, frame_untrusted};
+use crate::governance::{confine_path, frame_untrusted, redact_json, redact_secrets};
 use crate::investigation::budget::split_usage;
 use crate::investigation::repo::log_activity;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
@@ -41,7 +41,7 @@ pub(crate) fn attach_activity_hooks(
     let worker_before = worker.to_owned();
     agent.add_hook(move |ev: &mut BeforeToolCallEvent| {
         let tu = ev.tool_use();
-        let detail = tu.input.to_string();
+        let detail = redact_json(&tu.input).to_string();
         let _ = log_activity(
             &store_before,
             run_id,
@@ -94,7 +94,7 @@ pub(crate) fn attach_activity_hooks(
             &tu.name,
             &tu.tool_use_id,
             is_err,
-            &err_detail,
+            &redact_secrets(&err_detail),
         );
     });
 }
@@ -161,26 +161,48 @@ pub(crate) fn attach_fail_loop_guard(agent: &mut Agent) {
     });
 }
 
+/// Resolves a repository path only when this run indexed it. Ignored and hidden
+/// files (`.env`, `.git/config`, private keys) must never reach the model
+/// provider or the database, however the model spells the path.
+pub(crate) fn indexed_path(
+    repo_root: &Path,
+    files: &[String],
+    file_path: &str,
+) -> Result<PathBuf, String> {
+    let abs = confine_path(repo_root, file_path)?;
+    let root = confine_path(repo_root, "")?;
+    let rel = abs.strip_prefix(&root).unwrap_or(&abs).to_string_lossy();
+    if files.iter().any(|f| *f == rel) {
+        return Ok(abs);
+    }
+    Err(format!(
+        "'{file_path}' is not in the file index for this run (ignored by .gitignore, in a hidden directory, or not a regular file). \
+         It may hold local secrets, so it stays on this machine. Use a path shown by a file listing or a search."
+    ))
+}
+
 pub(crate) fn read_repo_slice(
     repo_root: &Path,
+    files: &[String],
     file_path: &str,
     line_start: Option<u32>,
     line_end: Option<u32>,
     nonce: &str,
 ) -> Result<String, String> {
-    read_repo_lines(repo_root, file_path, line_start, line_end, nonce).map(|(text, _)| text)
+    read_repo_lines(repo_root, files, file_path, line_start, line_end, nonce).map(|(text, _)| text)
 }
 
 /// `read_repo_slice`, plus the lines it returned after truncation as `(path, first, last)`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn read_repo_lines(
     repo_root: &Path,
+    files: &[String],
     file_path: &str,
     line_start: Option<u32>,
     line_end: Option<u32>,
     nonce: &str,
 ) -> Result<(String, Option<(String, i64, i64)>), String> {
-    let abs = confine_path(repo_root, file_path)?;
+    let abs = indexed_path(repo_root, files, file_path)?;
     let content = fs::read_to_string(&abs).map_err(|e| format!("cannot read {file_path}: {e}"))?;
     let lines: Vec<&str> = content.lines().collect();
     let start = line_start.unwrap_or(1).max(1) as usize;
