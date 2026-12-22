@@ -10422,3 +10422,132 @@ async fn a_twin_saved_without_a_control_result_says_what_to_do() {
     assert!(ok && out.contains("1/1 VERIFIED_FIXED"), "{out}");
     let _ = fs::remove_dir_all(&app.root);
 }
+
+/// Provider errors while a finding is being proved are lost work, so the run says so.
+#[tokio::test]
+async fn an_outage_during_the_proof_step_makes_the_run_partial() {
+    use sekiwake::investigation::verify_existing_run_live;
+    let (root, repo, store) = outcome_repo("outage-in-proof");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(repo.join("routes/a.js"), "one();\n").unwrap();
+    let model = fake_model([
+        intent_turn("p1", "Audit orders", "routes/a.js"),
+        MockTurn::content(["Dispatched."]),
+        tool_turn(
+            "record_finding",
+            "w1",
+            json!({
+                "vuln_class": "idor", "name": "Orders of others", "severity": "high",
+                "file_path": "routes/a.js", "line_start": 1, "line_end": 1,
+                "counterevidence": "No owner check.", "summary": "idor", "report_md": "idor"
+            }),
+        ),
+        MockTurn::content(["Done."]),
+        outage(),
+    ]);
+    let url = sekiwake::governance::admit_url("http://127.0.0.1:9", &[]).unwrap();
+    let mut cfg = secrets_run_config(repo.clone(), model);
+    cfg.live_url = Some(url.clone());
+    let summary = run_review(&store, cfg).await.unwrap();
+    let (status, reason, _, _) = newest_run_outcome(&store);
+    assert_eq!(status, "partial", "{reason}");
+    assert!(reason.contains("live verification failed"), "{reason}");
+    assert!(summary.warning.unwrap().contains("provider is down"));
+
+    // `sekiwake verify` reports it too.
+    let (id, limit) = ("claude-haiku-5-5", RunBudget::default());
+    let run = summary.run_id;
+    let done =
+        verify_existing_run_live(&store, run, &repo, id, fake_model([outage()]), &url, limit)
+            .await
+            .unwrap();
+    assert_eq!((done.attempted, done.failures.len()), (1, 1));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A file that an earlier run indexed and that is kept out now does not come back.
+#[tokio::test]
+async fn a_secret_file_from_an_earlier_index_is_not_swept() {
+    let root = temp_dir("stale-index");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("main.tf"), "resource \"a\" \"b\" {}\n").unwrap();
+    fs::write(repo.join(".env"), "PLAIN=stale-canary\n").unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git").arg("-C").arg(&repo).args(args).status();
+        assert!(done.unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    let store = Store::open(&root.join("data")).unwrap();
+    assert_eq!(index_repo(&store, &repo).unwrap().files.len(), 2);
+
+    // An edit that keeps the size makes it a local file.
+    let env = fs::File::options()
+        .write(true)
+        .open(repo.join(".env"))
+        .unwrap();
+    env.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(index_repo(&store, &repo).unwrap().files, ["main.tf"]);
+
+    let model = fake_model((0..12).map(|_| MockTurn::content(["{}"])));
+    let mut cfg = secrets_run_config(repo, model.clone());
+    cfg.enable_sweep = true;
+    let _ = run_review(&store, cfg).await;
+    let sent = format!("{:?}", model.requests());
+    assert!(sent.contains("main.tf") && !sent.contains("stale-canary"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A model without a price makes the cost of the whole run unknown. It is not shown at the
+/// price of the worker model. Runs from before costs were saved still get an estimate.
+#[test]
+fn an_unknown_cost_stays_unknown() {
+    let root = temp_dir("unknown-cost");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo).0;
+    let set = |sql: &str| {
+        let done = |c: &rusqlite::Connection| c.execute(sql, []).map_err(|e| e.to_string());
+        store.with_conn(done).unwrap();
+    };
+    let cost = || {
+        sekiwake::investigation::load_run(&store, run)
+            .unwrap()
+            .est_cost_usd
+    };
+    set("UPDATE runs SET model = 'claude-haiku-5-5', input_tokens = 1000000, cost_usd = NULL");
+    set("UPDATE exploration_nodes SET last_heartbeat_at = '2026-12-21T00:00:00.000Z'");
+    assert_eq!(cost(), None);
+    set("UPDATE exploration_nodes SET last_heartbeat_at = NULL");
+    assert!(cost().is_some());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Evidence holds source code and responses, so other users of the machine cannot enter its
+/// folders. A folder that was already there keeps its own mode.
+#[cfg(unix)]
+#[test]
+fn evidence_folders_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("private-folders");
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for (name, before) in [("new", None), ("shared", Some(0o755))] {
+        let data = root.join(name);
+        if let Some(before) = before {
+            fs::create_dir_all(data.join("blobs")).unwrap();
+            fs::set_permissions(&data, fs::Permissions::from_mode(before)).unwrap();
+        }
+        let store = Store::open(&data).unwrap();
+        store.put_blob(b"evidence").unwrap();
+        store.write_spill(1, "tool", "output").unwrap();
+        assert_eq!(mode(data.clone()), before.unwrap_or(0o700));
+        assert_eq!(
+            (mode(data.join("blobs")), mode(data.join("spill"))),
+            (0o700, 0o700)
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}

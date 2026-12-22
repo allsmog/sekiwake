@@ -56,6 +56,16 @@ pub(crate) fn upsert_repo_modules(
                 .execute(params![target_id, repo_asset_id, f, lines])
                 .map_err(|e| format!("insert module asset failed: {e}"))?;
         }
+        // A file that is gone, or is kept out now, keeps its row for earlier runs. Without a
+        // line count it is no longer listed or read.
+        let current: Vec<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+        conn.execute(
+            "UPDATE assets SET line_end = NULL
+             WHERE target_id = ?1 AND kind = 'module' AND line_end IS NOT NULL
+               AND canonical_key NOT IN (SELECT value FROM json_each(?2))",
+            params![target_id, serde_json::json!(current).to_string()],
+        )
+        .map_err(|e| format!("retire old modules failed: {e}"))?;
         Ok((target_id, repo_asset_id))
     })
 }
@@ -404,7 +414,7 @@ pub fn dir_coverage_summary_ranked(
                             WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
                         ) AS audited
                  FROM assets a
-                 WHERE a.target_id = ?1 AND a.kind = 'module'",
+                 WHERE a.target_id = ?1 AND a.kind = 'module' AND a.line_end IS NOT NULL",
             )
             .map_err(|e| format!("query dir coverage failed: {e}"))?;
         let mut counts: BTreeMap<String, DirStat> = BTreeMap::new();

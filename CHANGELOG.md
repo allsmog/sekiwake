@@ -47,6 +47,7 @@ view. Proofs and fix checks are stricter, and secrets are better protected.
 ### Runs, cost, and coverage
 - A run ends as completed, partial, or failed, with the reason. A run whose
   process died is marked stopped.
+- A provider error while a finding is being proved makes the run partial.
 - Usage is saved during the run, and `--max-cost` covers every model call.
 - OpenAI models have no price table yet, so `--max-cost` refuses them. Use
   `--max-tokens`.
@@ -57,8 +58,11 @@ view. Proofs and fix checks are stricter, and secrets are better protected.
 ### Secrets
 - Ignored files, your own git excludes, and common secret files such as an
   untracked `.env` stay out of the review.
+- A committed secret file that was edited or copied since git recorded it also
+  stays out.
 - Secrets in requests, responses, logs, and reports are masked. Masking cannot
   catch every format, so treat the data folder as private.
+- Only you can open the folders that hold saved code and responses.
 
 ## v0.2.0
 

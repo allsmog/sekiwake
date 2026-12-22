@@ -27,7 +27,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(data_dir)
+        create_private_dir(data_dir)
             .map_err(|e| format!("cannot create data dir {}: {e}", data_dir.display()))?;
         let db_path = data_dir.join("sekiwake.db");
         restrict_to_owner(&db_path);
@@ -46,9 +46,14 @@ impl Store {
             eprintln!("warning: could not mark interrupted runs as stopped: {e}");
         }
         let blob_root = data_dir.join("blobs");
-        fs::create_dir_all(&blob_root)
-            .map_err(|e| format!("cannot create blob dir {}: {e}", blob_root.display()))?;
         let spill_root = data_dir.join("spill");
+        for dir in [&blob_root, &spill_root] {
+            create_private_dir(dir)
+                .map_err(|e| format!("cannot create evidence dir {}: {e}", dir.display()))?;
+            // Earlier releases left these open to other users.
+            #[cfg(unix)]
+            let _ = fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             blob_root,
@@ -103,6 +108,15 @@ impl Store {
     pub fn read_spill(&self, run_id: i64, name: &str) -> Result<String, String> {
         blobs::read_spill(&self.spill_root, run_id, name)
     }
+}
+
+/// Creates a folder that only its owner can enter. One that exists keeps its mode, because
+/// `--data-dir` can name a folder that holds other things.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)
 }
 
 /// The database holds findings and proof logins, so only its owner may read it. SQLite gives

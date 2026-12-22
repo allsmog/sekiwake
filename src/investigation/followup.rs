@@ -126,7 +126,9 @@ fn query_runs(store: &Store, only: Option<i64>, limit: i64) -> Result<Vec<RunRow
                         (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive'),
                         r.cost_usd,
                         (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.proof_level = 'executed'),
-                        COALESCE(CAST((julianday(COALESCE(r.finished_at, 'now')) - julianday(r.created_at)) * 86400 AS INTEGER), 0)
+                        COALESCE(CAST((julianday(COALESCE(r.finished_at, 'now')) - julianday(r.created_at)) * 86400 AS INTEGER), 0),
+                        EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.run_id = r.id
+                               AND n.kind = 'goal' AND n.last_heartbeat_at IS NOT NULL)
                  FROM runs r
                  JOIN targets t ON t.id = r.target_id
                  WHERE ?1 IS NULL OR r.id = ?1
@@ -145,15 +147,20 @@ fn query_runs(store: &Store, only: Option<i64>, limit: i64) -> Result<Vec<RunRow
                 let input = (input_tokens + cr + cw).max(0);
                 let ratio = if input > 0 { cr as f64 / input as f64 } else { 0.0 };
                 let saved_cost: Option<f64> = r.get(17)?;
+                // Releases with a heartbeat save the cost with the tokens, so tokens without
+                // a cost mean that a model had no price.
+                let is_unknown = r.get::<_, bool>(20)? && input + output_tokens > 0;
                 Ok(RunRow {
                     id: r.get(0)?,
                     target_id: r.get(1)?,
                     target_name: r.get(2)?,
                     repo_path: r.get(3)?,
                     goal: r.get(4)?,
-                    est_cost_usd: saved_cost
-                        .map(round_cost)
-                        .or_else(|| rounded_cost_usd(&model, input_tokens, output_tokens, cr, cw)),
+                    est_cost_usd: match saved_cost {
+                        Some(cost) => Some(round_cost(cost)),
+                        None if is_unknown => None,
+                        None => rounded_cost_usd(&model, input_tokens, output_tokens, cr, cw),
+                    },
                     model,
                     status: r.get(6)?,
                     stop_reason: r.get(7)?,

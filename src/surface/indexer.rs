@@ -37,7 +37,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
     let submodules = discover_submodule_prefixes(&canonical);
     let mut entries: Vec<(String, i64, bool)> = Vec::new();
     let mut oversized = 0usize;
-    let mut tracked: Option<HashMap<String, u64>> = None;
+    let mut tracked: Option<HashMap<String, TrackedFile>> = None;
     let mut kept_out: Vec<String> = Vec::new();
     let excluded = operator_excludes(&canonical);
     let walker = WalkBuilder::new(&canonical)
@@ -68,8 +68,10 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if is_local_secret_file(&rel_str) {
                 let tracked = tracked.get_or_insert_with(|| tracked_files(&canonical));
-                let len = entry.metadata().map_or(0, |m| m.len());
-                if tracked.get(&rel_str) != Some(&len) {
+                let is_unedited = tracked
+                    .get(&rel_str)
+                    .is_some_and(|recorded| entry.metadata().is_ok_and(|m| recorded.matches(&m)));
+                if !is_unedited {
                     kept_out.push(rel_str.escape_debug().to_string());
                     continue;
                 }
@@ -217,11 +219,31 @@ pub(crate) fn find_git_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((top.to_owned(), git_dir))
 }
 
-/// Paths under `repo_root` that git tracks, with the size git recorded, so a file
-/// edited since does not count. Read from the index file, because the target is
+/// Size and time of the last change that git recorded for a tracked file.
+struct TrackedFile {
+    size: u64,
+    seconds: u64,
+    nanos: u64,
+}
+
+impl TrackedFile {
+    /// False once the file was edited, or copied without its times. Some tools record
+    /// whole seconds only.
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        let changed = meta.modified().ok();
+        let changed = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        changed.is_some_and(|t| {
+            self.size == meta.len()
+                && self.seconds == t.as_secs() & 0xffff_ffff
+                && (self.nanos == 0 || self.nanos == u64::from(t.subsec_nanos()))
+        })
+    }
+}
+
+/// Files under `repo_root` that git tracks, by path. Read from the index file, because the target is
 /// untrusted and running git would honor its config. Index versions other than 2
 /// and 3 give nothing, which keeps secret files out.
-fn tracked_files(repo_root: &Path) -> HashMap<String, u64> {
+fn tracked_files(repo_root: &Path) -> HashMap<String, TrackedFile> {
     let mut out = HashMap::new();
     let Some((top, git_dir)) = find_git_dir(repo_root) else {
         return out;
@@ -237,7 +259,12 @@ fn tracked_files(repo_root: &Path) -> HashMap<String, u64> {
     }
     let mut at = 12;
     for _ in 0..number(8, 4).unwrap_or(0) {
-        let (Some(size), Some(flags)) = (number(at + 36, 4), number(at + 60, 2)) else {
+        let (Some(seconds), Some(nanos), Some(size), Some(flags)) = (
+            number(at + 8, 4),
+            number(at + 12, 4),
+            number(at + 36, 4),
+            number(at + 60, 2),
+        ) else {
             break;
         };
         let from = at + if flags & 0x4000 == 0 { 62 } else { 64 };
@@ -247,7 +274,12 @@ fn tracked_files(repo_root: &Path) -> HashMap<String, u64> {
         };
         let path = String::from_utf8_lossy(&rest[..len]);
         if let Ok(rel) = Path::new(path.as_ref()).strip_prefix(prefix) {
-            out.insert(rel.to_string_lossy().into_owned(), size);
+            let recorded = TrackedFile {
+                size,
+                seconds,
+                nanos,
+            };
+            out.insert(rel.to_string_lossy().into_owned(), recorded);
         }
         // Entries are padded with one to eight zero bytes to a multiple of eight.
         at += (from + len - at + 8) & !7;

@@ -2705,7 +2705,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
         ));
     }
 
-    let room = (area.height as usize).saturating_sub(3);
+    let room = (area.height as usize).saturating_sub(3).max(1);
     let first = rows
         .iter()
         .position(|r| r.0 == at && at.is_some())
@@ -3396,6 +3396,25 @@ mod tests {
         press(&mut app, "\n");
         settle(&mut app).await;
         has(&screen(&mut app, 120, 40), &["Could not replay #1"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn no_window_is_too_small_to_draw() {
+        let (dir, store) = demo("small");
+        for left in [3, 1] {
+            sql(&store, &format!("DELETE FROM findings WHERE id > {left}"));
+            for keys in ["", "G", "\n", "p", "2", "3", "?", "/strcpy"] {
+                let mut app = app(&store, 1);
+                press(&mut app, keys);
+                for (w, h) in [1, 40, 80, 120]
+                    .into_iter()
+                    .flat_map(|w| (1..=30).map(move |h| (w, h)))
+                {
+                    draw_at(&mut app, w, h);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -696,7 +696,8 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
                     a.output_tokens,
                     a.cache_read_tokens,
                     a.cache_write_tokens,
-                );
+                )
+                .filter(|_| run.est_cost_usd.is_some());
                 json!({
                     "lane": lane,
                     "tool_calls": a.tool_calls,
@@ -859,7 +860,7 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                                 WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
                             ) AS audited
                      FROM assets a
-                     WHERE a.target_id = ?1 AND a.kind = 'module'
+                     WHERE a.target_id = ?1 AND a.kind = 'module' AND a.line_end IS NOT NULL
                      ORDER BY audited ASC, COALESCE(a.line_end, 0) DESC, a.file_path ASC
                      LIMIT 600",
                 )

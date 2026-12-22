@@ -15,7 +15,7 @@ use crate::governance::{
 };
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::proof_router::{ProofLane, check_needed, classify_finding_lane};
-use crate::investigation::repo::log_activity_with_usage;
+use crate::investigation::repo::{log_activity_with_usage, log_step_error};
 use crate::investigation::tools_common::{
     attach_activity_hooks, attach_fail_loop_guard, frame_finding, read_repo_slice, run_text_search,
 };
@@ -510,6 +510,8 @@ pub struct LiveVerifySummary {
     pub executed_proofs: usize,
     pub skipped_static_only: usize,
     pub usage: TokenUsage,
+    /// Provider errors that ended a proof attempt.
+    pub failures: Vec<String>,
 }
 
 /// Runs Phase-1 loopback `--url` executed-proof verification over eligible
@@ -631,6 +633,10 @@ pub(crate) async fn run_live_url_verification(
         }
         if tools_impl.proved.load(Ordering::SeqCst) {
             summary.executed_proofs += 1;
+        } else if let Err(e) = &res {
+            let err = e.to_string();
+            log_step_error(store, run_id, goal_node_id, "live verification", &err);
+            summary.failures.push(err);
         }
     }
 

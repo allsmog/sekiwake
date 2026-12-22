@@ -160,7 +160,7 @@ pub fn redact_secrets(text: &str) -> String {
         } else if b[start..].starts_with(b"://") {
             webhook_span(text, start + 3).or_else(|| url_password_span(b, start + 3))
         } else if b[start..].starts_with(b":\\/\\/") {
-            webhook_span(text, start + 5)
+            webhook_span(text, start + 5).or_else(|| url_password_span(b, start + 5))
         } else {
             None
         };
@@ -316,6 +316,7 @@ fn word_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
         form_field_span(text, start, end)
             .or_else(|| value_span(b, end))
             .or_else(|| header_span(text, start, end))
+            .or_else(|| spaced_value_span(text, start, end))
     } else {
         // Sign-in codes and link signatures are secrets only as URL parameters.
         let in_url = start > 0 && matches!(b[start - 1], b'?' | b'&' | b'#');
@@ -360,7 +361,9 @@ fn url_password_span(b: &[u8], from: usize) -> Option<(usize, usize)> {
     let colon = authority[..at].iter().position(|c| *c == b':')?;
     let password = &authority[colon + 1..at];
     // `http://a.example:80@b` is a host confusion payload with a port.
-    let is_port = password.iter().all(u8::is_ascii_digit);
+    let digits = std::str::from_utf8(password).unwrap_or_default();
+    let is_port = password.iter().all(u8::is_ascii_digit)
+        && (digits.is_empty() || digits.parse::<u16>().is_ok());
     (!is_port).then_some((from + colon + 1, from + at))
 }
 
@@ -419,6 +422,27 @@ fn header_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     };
     let to = tokens[last].as_ptr() as usize - text.as_ptr() as usize + tokens[last].len();
     Some((from, to))
+}
+
+/// Value of a `name = value` line, as credentials and ini files write it. Code such as
+/// `token = read(input)` or `password = user.password` stays.
+fn spaced_value_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let before = text[..start].rsplit('\n').next()?;
+    let line = text[end..].split('\n').next()?;
+    let value = line.trim_start().strip_prefix('=')?;
+    let is_operator = value.starts_with(['=', '>', '~']);
+    let value = value.trim();
+    let is_code = value.contains(['(', '[', '{', ';', '"', '\'']) || value.ends_with(',');
+    let is_field = value.contains('.')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'.'));
+    let is_plain = !value.is_empty() && !value.contains(char::is_whitespace);
+    if !before.trim().is_empty() || is_operator || is_code || is_field || !is_plain {
+        return None;
+    }
+    let from = value.as_ptr() as usize - text.as_ptr() as usize;
+    Some((from, from + value.len()))
 }
 
 fn unquoted_end(b: &[u8], from: usize) -> usize {
@@ -539,6 +563,22 @@ mod tests {
                 "postgres://app:[REDACTED]@db/x /cb?code=[REDACTED]&ticket=[REDACTED]&page=2",
             ),
             ("key sk-abcdefghij0123456789.", "key [REDACTED]."),
+            (
+                "postgres://app:12345678@db/x http://a.example:8080@b/",
+                "postgres://app:[REDACTED]@db/x http://a.example:8080@b/",
+            ),
+            (
+                r#"{"dsn":"postgres:\/\/app:pw@db\/x"}"#,
+                r#"{"dsn":"postgres:\/\/app:[REDACTED]@db\/x"}"#,
+            ),
+            (
+                "[default]\naws_secret_access_key = abc/d+E1\r\n  password= hunter\nregion = us",
+                "[default]\naws_secret_access_key = [REDACTED]\r\n  password= [REDACTED]\nregion = us",
+            ),
+            (
+                "token = read(input)\npassword = user.password\ntoken == other\nif token = a",
+                "token = read(input)\npassword = user.password\ntoken == other\nif token = a",
+            ),
             (
                 "DB_PASS=abc PGPASSWORD=abc",
                 "DB_PASS=[REDACTED] PGPASSWORD=[REDACTED]",

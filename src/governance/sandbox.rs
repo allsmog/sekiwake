@@ -573,14 +573,19 @@ pub(crate) fn pipe_to_operator_program(tool: &str, args: &[&str], text: &str) ->
     else {
         return false;
     };
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
     let deadline = Instant::now() + Duration::from_secs(3);
+    // A tool that stops reading blocks the write, so that happens on another thread.
+    let (sent, written) = std::sync::mpsc::channel();
+    if let Some(mut stdin) = child.stdin.take() {
+        let text = text.to_owned();
+        std::thread::spawn(move || sent.send(stdin.write_all(text.as_bytes()).is_ok()));
+    }
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return written && status.success(),
+            Ok(Some(status)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                return status.success() && written.recv_timeout(left).unwrap_or(false);
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -613,6 +618,17 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// The text is larger than a pipe holds, and the tool never reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_tool_that_stops_reading_is_given_up() {
+        let start = Instant::now();
+        let text = "x".repeat(1024 * 1024);
+        assert!(!pipe_to_operator_program("sleep", &["20"], &text));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(pipe_to_operator_program("cat", &[], &text));
     }
 
     fn run_git(repo: &Path, args: &[&str]) {

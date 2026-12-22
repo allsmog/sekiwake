@@ -627,6 +627,7 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
             lv.usage.cache_read_tokens,
             lv.usage.cache_write_tokens
         );
+        warn_failed_proofs(lv.attempted, &lv.failures);
     } else {
         let twin_cfg = args.proof.twin_config();
         let tv = verify_existing_run_twin(
@@ -644,8 +645,18 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
             tv.usage.cache_read_tokens,
             tv.usage.cache_write_tokens
         );
+        warn_failed_proofs(tv.attempted, &tv.failures);
     }
     args.output.print(&store, run_id)
+}
+
+fn warn_failed_proofs(attempted: usize, failures: &[String]) {
+    if let Some(first) = failures.first() {
+        eprintln!(
+            "warning: {} of {attempted} proof attempts failed (first error: {first}). Run the same command again.",
+            failures.len()
+        );
+    }
 }
 
 /// Replays the saved proofs of a run without a model.
