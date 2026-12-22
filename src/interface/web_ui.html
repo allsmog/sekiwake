@@ -770,7 +770,7 @@ function shellEscapeSingle(s) {
 }
 
 function buildCurlCommand(ex) {
-  const parts = ['curl', '-i', '-X', ex.method || 'GET', shellEscapeSingle(ex.url || '')];
+  const parts = ['curl', '-i', '-X', shellEscapeSingle(ex.method || 'GET'), shellEscapeSingle(ex.url || '')];
   const hdrLines = String(ex.req_head || '').split(/\r?\n/).slice(1);
   for (const raw of hdrLines) {
     const idx = raw.indexOf(':');
@@ -839,7 +839,7 @@ function renderHttpExchanges(f) {
           </div>
           <div style="display:flex;gap:6px;align-items:center">
             <span style="font-size:11px;font-family:var(--mono);color:var(--muted)">sha256:${esc((ex.resp_sha256 || ex.blob_sha256 || '').slice(0, 10))}</span>
-            <button class="btn small" onclick="copyCurl(${f.id}, ${idx}, this)">Copy as curl</button>
+            <button class="btn small" data-action="copyCurl" data-id="${f.id}" data-idx="${idx}">Copy as curl</button>
           </div>
         </div>
         <div class="http-panes">
@@ -972,9 +972,9 @@ function renderFindings() {
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
           <span class="loc">${esc(f.file_path)}:${f.line_start}-${f.line_end}</span>
-          <button class="btn small" onclick="copyFindingMd(${f.id}, this)">Copy Finding (MD)</button>
-          <button class="btn small" onclick="toggleRaw(${f.id})">${isRaw ? 'Formatted' : 'Raw JSON'}</button>
-          <button class="btn small" onclick="askAboutFinding(${f.id})">/btw</button>
+          <button class="btn small" data-action="copyFindingMd" data-id="${f.id}">Copy Finding (MD)</button>
+          <button class="btn small" data-action="toggleRaw" data-id="${f.id}">${isRaw ? 'Formatted' : 'Raw JSON'}</button>
+          <button class="btn small" data-action="askAboutFinding" data-id="${f.id}">/btw</button>
         </div>
       </div>
       <div class="card-body">
@@ -992,13 +992,13 @@ function renderFindings() {
         `}
         <div class="triage-bar">
           <span style="font-size:12px;color:var(--muted)">Triage:</span>
-          <button class="btn small ${f.status==='confirmed'?'ok':''}" onclick="triage(${f.id},'confirmed')">Confirm</button>
-          <button class="btn small ${f.status==='false_positive'?'danger':''}" onclick="triage(${f.id},'false_positive')">False Positive</button>
-          <button class="btn small ${f.status==='fixed'?'ok':''}" onclick="triage(${f.id},'fixed')">Fixed</button>
-          <button class="btn small" onclick="triage(${f.id},'open')">Reopen</button>
+          <button class="btn small ${f.status==='confirmed'?'ok':''}" data-action="triage" data-id="${f.id}" data-status="confirmed">Confirm</button>
+          <button class="btn small ${f.status==='false_positive'?'danger':''}" data-action="triage" data-id="${f.id}" data-status="false_positive">False Positive</button>
+          <button class="btn small ${f.status==='fixed'?'ok':''}" data-action="triage" data-id="${f.id}" data-status="fixed">Fixed</button>
+          <button class="btn small" data-action="triage" data-id="${f.id}" data-status="open">Reopen</button>
           <span style="flex:1"></span>
-          <button class="btn small ${hasReplay ? 'ok' : ''}" onclick="replayProof(${f.id}, this)" title="Deterministic zero-LLM replay using saved ProofSpec or Digital Twin recipe">Replay Proof ($0)</button>
-          <button class="btn small primary" onclick="retestLlm(${f.id}, this)" title="Run adversarial LLM static falsifier against current file on disk">LLM Retest</button>
+          <button class="btn small ${hasReplay ? 'ok' : ''}" data-action="replayProof" data-id="${f.id}" title="Deterministic zero-LLM replay using saved ProofSpec or Digital Twin recipe">Replay Proof ($0)</button>
+          <button class="btn small primary" data-action="retestLlm" data-id="${f.id}" title="Paid model call: asks the run's model whether the finding is still in the file on disk">LLM Retest (paid)</button>
         </div>
       </div>
     </article>`;
@@ -1256,8 +1256,8 @@ function renderInspector(m) {
       <div>${esc(r.summary)}</div>
       <div class="loc">${esc(r.file_path)}:${r.line_start}-${r.line_end}</div>
       <div style="display:flex;gap:6px">
-        <button class="btn small primary" onclick="jumpToFinding(${r.finding_id})">Jump to Finding #${r.finding_id}</button>
-        <button class="btn small" onclick="askAboutFinding(${r.finding_id})">/btw</button>
+        <button class="btn small primary" data-action="jumpToFinding" data-id="${r.finding_id}">Jump to Finding #${r.finding_id}</button>
+        <button class="btn small" data-action="askAboutFinding" data-id="${r.finding_id}">/btw</button>
       </div>`;
   } else if (n.kind === 'intent') {
     extra = `
@@ -1325,7 +1325,7 @@ function renderCoverage() {
         <span class="loc" style="margin-left:8px">${esc(m.file_path)}</span>
         <span style="font-size:12px;color:var(--muted);margin-left:8px">${m.lines} lines</span>
       </div>
-      ${!m.audited ? `<button class="btn small" onclick="auditFile('${esc(m.file_path)}', this)">Audit this file</button>` : ''}
+      ${!m.audited ? `<button class="btn small" data-action="auditFile" data-file="${esc(m.file_path)}">Audit this file</button>` : ''}
     </div>`).join('');
 }
 
@@ -1385,37 +1385,37 @@ async function downloadReportFile(ext, mime) {
 }
 
 /* Finding interactions */
-window.toggleRaw = (id) => {
+const toggleRaw = (id) => {
   if (state.rawMode.has(id)) state.rawMode.delete(id); else state.rawMode.add(id);
   renderFindings();
 };
 
-window.copyCurl = (findingId, idx, btn) => {
+const copyCurl = (findingId, idx, btn) => {
   const f = (state.overview?.findings || []).find(x => x.id === findingId);
   const ex = f?.http_exchanges?.[idx];
   if (!ex) return;
   copyText(buildCurlCommand(ex), btn, 'Copied curl');
 };
 
-window.copyFindingMd = (findingId, btn) => {
+const copyFindingMd = (findingId, btn) => {
   const f = (state.overview?.findings || []).find(x => x.id === findingId);
   if (!f) return;
   copyText(buildFindingMarkdown(f), btn, 'Copied MD');
 };
 
-window.triage = async (id, status) => {
+const triage = async (id, status) => {
   try {
     await api(`/api/findings/${id}/triage`, { method: 'POST', body: JSON.stringify({ status }) });
     await loadRunData();
   } catch (e) { alert(e.message); }
 };
 
-window.replayProof = async (id, btn) => {
+const replayProof = async (id, btn) => {
   btn.disabled = true; btn.textContent = 'Replaying ($0)...';
   try {
     const res = await api(`/api/findings/${id}/replay`, { method: 'POST', body: '{}' });
     state.replayStatus.set(id, {
-      ok: Boolean(res.reproduced),
+      ok: Boolean(res.reproduced || res.verified_fixed),
       text: `Zero-cost replay (${res.mode}): ${res.verdict} - ${res.notes}`,
     });
     await loadRunData();
@@ -1427,7 +1427,7 @@ window.replayProof = async (id, btn) => {
   }
 };
 
-window.retestLlm = async (id, btn) => {
+const retestLlm = async (id, btn) => {
   btn.disabled = true; btn.textContent = 'Retesting...';
   try {
     const res = await api(`/api/findings/${id}/retest`, {
@@ -1443,22 +1443,22 @@ window.retestLlm = async (id, btn) => {
     state.replayStatus.set(id, { ok: false, text: `LLM Retest: ${e.message}` });
     renderFindings();
   } finally {
-    btn.disabled = false; btn.textContent = 'LLM Retest';
+    btn.disabled = false; btn.textContent = 'LLM Retest (paid)';
   }
 };
 
-window.auditFile = async (fp, btn) => {
-  btn.disabled = true; btn.textContent = 'Dispatching...';
+const auditFile = async (fp, btn) => {
+  btn.disabled = true; btn.textContent = 'Starting...';
   try {
-    await api(`/api/runs/${state.runId}/audit-file`, { method: 'POST', body: JSON.stringify({ file_path: fp }) });
-    btn.textContent = 'Dispatched';
+    const res = await api(`/api/runs/${state.runId}/audit-file`, { method: 'POST', body: JSON.stringify({ file_path: fp }) });
+    btn.textContent = `Started run #${res.run_id} (limit ${res.limit})`;
   } catch (e) {
     alert(e.message);
     btn.disabled = false; btn.textContent = 'Audit this file';
   }
 };
 
-window.jumpToFinding = (findingId) => {
+const jumpToFinding = (findingId) => {
   document.getElementById('findingSearch').value = '';
   document.getElementById('sevFilter').value = 'all';
   document.getElementById('statusFilter').value = 'all';
@@ -1475,12 +1475,29 @@ window.jumpToFinding = (findingId) => {
   });
 };
 
-window.askAboutFinding = (id) => {
+const askAboutFinding = (id) => {
   document.getElementById('btwDrawer').classList.add('open');
   const inp = document.getElementById('btwInput');
   inp.value = `Explain @#${id} and whether any upstream guard could still prevent it.`;
   inp.focus();
 };
+
+/* Buttons built from run data carry data attributes, never code. */
+const actions = {
+  toggleRaw: b => toggleRaw(Number(b.dataset.id)),
+  copyCurl: b => copyCurl(Number(b.dataset.id), Number(b.dataset.idx), b),
+  copyFindingMd: b => copyFindingMd(Number(b.dataset.id), b),
+  triage: b => triage(Number(b.dataset.id), b.dataset.status),
+  replayProof: b => replayProof(Number(b.dataset.id), b),
+  retestLlm: b => retestLlm(Number(b.dataset.id), b),
+  auditFile: b => auditFile(b.dataset.file, b),
+  jumpToFinding: b => jumpToFinding(Number(b.dataset.id)),
+  askAboutFinding: b => askAboutFinding(Number(b.dataset.id)),
+};
+document.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-action]');
+  if (btn && Object.hasOwn(actions, btn.dataset.action)) actions[btn.dataset.action](btn);
+});
 
 function renderBtw() {
   const el = document.getElementById('btwMsgs');

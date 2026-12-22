@@ -8,6 +8,11 @@ use crate::finding::{
 use crate::platform::Store;
 use crate::surface::{CoverageCounts, coverage_counts};
 
+/// Policy for exported HTML reports: no script and no remote loads, only the
+/// inline styles the report ships with.
+pub const REPORT_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
 /// Single-source proof/staleness line shared across CLI and report renderers.
 pub fn format_quality_badge(q: &FindingQuality) -> String {
     let mut badge = format!("proof: {} | state: {}", q.proof_level, q.verification_state);
@@ -588,6 +593,10 @@ pub fn to_html_report(store: &Store, run_id: i64) -> Result<String, String> {
     let _ = writeln!(html, "<html lang=\"en\">");
     let _ = writeln!(html, "<head>");
     let _ = writeln!(html, "<meta charset=\"utf-8\">");
+    let _ = writeln!(
+        html,
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{REPORT_CSP}\">"
+    );
     let _ = writeln!(
         html,
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"

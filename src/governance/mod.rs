@@ -4,7 +4,7 @@ mod redact;
 mod sandbox;
 mod target_gate;
 
-pub use framing::frame_untrusted;
+pub use framing::{frame_untrusted, fresh_nonce};
 pub use path_gate::confine_path;
 pub use redact::{is_secret_name, redact_body, redact_json, redact_secrets};
 pub use sandbox::{

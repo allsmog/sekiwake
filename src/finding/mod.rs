@@ -23,8 +23,8 @@ pub use repo::{
     record_verification, update_finding_status,
 };
 pub use report::{
-    format_quality_badge, to_html_report, to_judge_findings, to_judge_findings_with_store,
-    to_markdown_report,
+    REPORT_CSP, format_quality_badge, to_html_report, to_judge_findings,
+    to_judge_findings_with_store, to_markdown_report,
 };
 pub use sarif::to_sarif_json;
 

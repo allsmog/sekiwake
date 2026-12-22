@@ -927,7 +927,7 @@ pub fn commit_http_proof(
             } else {
                 "inconclusive"
             },
-            notes: &redact_secrets(&notes),
+            notes: &notes,
             twin_spec_json: &twin_spec_json,
             promote_executed: shows_bug,
         },

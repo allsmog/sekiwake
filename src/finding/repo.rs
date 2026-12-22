@@ -6,6 +6,7 @@ use crate::finding::report::normalize_severity;
 use crate::finding::{
     DetailedFinding, FindingRecord, NewFinding, SavedFinding, VerificationRecord,
 };
+use crate::governance::redact_secrets;
 use crate::platform::Store;
 
 pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFinding, String> {
@@ -452,7 +453,7 @@ pub fn apply_verification(store: &Store, input: VerificationInput<'_>) -> Result
                 input.finding_id,
                 input.mode,
                 input.verdict,
-                input.notes,
+                redact_secrets(input.notes),
                 spec
             ],
         )

@@ -1,4 +1,5 @@
 mod budget;
+mod followup;
 mod live_verifier;
 mod planner;
 pub mod playbooks;
@@ -42,6 +43,9 @@ use crate::surface::{CoverageCounts, SymbolIndex, coverage_counts, index_repo};
 
 pub use budget::{
     BudgetTracker, DEFAULT_LIMIT_TURNS, RunBudget, SpendSummary, estimate_usage_cost_usd,
+};
+pub use followup::{
+    ReplayOutcome, finding_status, replay_finding, retest_with_model, start_file_audit,
 };
 pub use live_verifier::LiveVerifySummary;
 use playbooks::REPO_RULES_PATH;
@@ -88,6 +92,7 @@ impl TokenUsage {
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveState {
+    /// Set once the run is recorded.
     pub run_id: Option<i64>,
     pub status: String,
     pub tool_calls: usize,
