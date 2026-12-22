@@ -423,6 +423,16 @@ pub(crate) fn settle_run(
         if blocked > 0 {
             lost.push(format!("{blocked} of {} checks failed", blocked + worked));
         }
+        let timed_out = count(
+            "SELECT COUNT(*) FROM activity
+             WHERE run_id = ?1 AND kind = 'worker_stop' AND tool = 'time_limit'",
+        )?;
+        if timed_out > 0 {
+            lost.push(format!(
+                "{timed_out} of {} checks ran out of time",
+                blocked + worked
+            ));
+        }
         if unswept > 0 {
             lost.push(format!(
                 "{unswept} of {} sweep batches failed",

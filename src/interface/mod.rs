@@ -72,7 +72,8 @@ struct Cli {
     #[arg(long)]
     no_variant_analysis: bool,
 
-    /// Maximum parallel workers per round (1 to 8).
+    /// Maximum parallel workers (1 to 8). A planning round has at most 4 investigations,
+    /// so values above 4 only speed up the sweep and verification passes.
     #[arg(long, default_value_t = 4)]
     workers: usize,
 

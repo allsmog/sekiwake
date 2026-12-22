@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use strands::hooks::BeforeToolCallEvent;
 use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
@@ -23,6 +24,10 @@ use crate::surface::{
     AssetObservation, SymbolIndex, coverage_counts, mark_file_audited, record_asset,
     untested_assets,
 };
+
+/// Wall-clock limit for one worker, so a stuck provider call cannot hold back the
+/// rest of the run. Unit tests use a short one.
+const WORKER_TIME_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
 
 struct WorkerTools {
     store: Store,
@@ -467,8 +472,27 @@ pub(crate) async fn run_worker_with_rules(
         }),
         ..Default::default()
     };
-    let res = agent.invoke_with(prompt, opts).await;
+    let res = tokio::time::timeout(WORKER_TIME_LIMIT, agent.invoke_with(prompt, opts)).await;
     let _ = agent.shutdown().await;
+    // Findings and facts are written as they are recorded, so stopping here keeps them.
+    let Ok(res) = res else {
+        let usage = meter.usage();
+        let msg = format!("time limit reached after {}s", WORKER_TIME_LIMIT.as_secs());
+        let _ = log_activity_with_usage(
+            store,
+            run_id,
+            intent.node_id,
+            worker_name,
+            "worker_stop",
+            "time_limit",
+            "",
+            true,
+            &msg,
+            usage,
+        );
+        let _ = set_intent_state(store, intent.node_id, "exhausted", worker_name);
+        return Ok(usage);
+    };
 
     match res {
         Ok(r) => {

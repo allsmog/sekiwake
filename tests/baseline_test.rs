@@ -613,7 +613,8 @@ async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
     .unwrap();
 
     // Sequence:
-    // 1. Planner round 1 finishes immediately (finish_review) -> both files remain unread.
+    // 1. Planner round 1 tries to finish with no work and is refused, so a fallback worker runs
+    //    (it reads nothing). Round 2 may finish -> both files remain unread.
     // 2. Sweep single-shot extract emits 1 candidate on src/a.js:2.
     // 3. Fresh Verifier confirms src/a.js:2 via record_finding.
     // 4. Variant analysis emits ast-grep pattern `eval($X)` (js), Rust finds src/b.js:2!
@@ -622,6 +623,14 @@ async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
         MockTurn::content([ContentBlock::from(ToolUseBlock::new(
             "finish_review",
             "p1",
+            json!({"reason": "hand off to sweep"}),
+        ))]),
+        MockTurn::content(["Done planning."]),
+        MockTurn::content(["Nothing to plan."]),
+        MockTurn::content(["Fallback worker done."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "p2",
             json!({"reason": "hand off to sweep"}),
         ))]),
         MockTurn::content(["Done planning."]),
@@ -4886,10 +4895,11 @@ async fn run_status_is_partial_or_failed_when_work_is_lost() {
     assert_eq!((status.as_str(), goal.as_str()), ("partial", "open"));
     assert!(reason.starts_with("budget_exhausted"), "{reason}");
 
-    // The limit runs out after planning, so the sweep never starts: partial.
+    // The limit runs out in the only worker, so the sweep never starts: partial.
     let model = fake_model([
-        tool_turn("finish_review", "p1", json!({"reason": "sweep it"})),
-        MockTurn::content(["Done planning."])
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::content(["Dispatched."]),
+        MockTurn::content(["Nothing found."])
             .with_usage(strands::Usage::new(90_000, 5_000, 95_000)),
     ]);
     let mut cfg = outcome_config(repo.clone(), model);
@@ -4899,10 +4909,11 @@ async fn run_status_is_partial_or_failed_when_work_is_lost() {
     assert_eq!(summary.status, "partial");
     assert!(summary.warning.unwrap().contains("the limit was reached"));
 
-    // An outage kills every sweep batch and nothing else ran: the run is an error.
+    // An outage kills the worker and every sweep batch: the run is an error.
     let model = fake_model([
-        tool_turn("finish_review", "p1", json!({"reason": "sweep it"})),
-        MockTurn::content(["Done planning."]),
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::content(["Dispatched."]),
+        outage(),
         outage(),
     ]);
     let mut cfg = outcome_config(repo.clone(), model);
@@ -5286,5 +5297,244 @@ fn cli_rejects_limits_that_cannot_be_enforced() {
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
         assert!(!root.join(".sekiwake").exists());
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn planner_test_config(
+    repo: &std::path::Path,
+    model: std::sync::Arc<strands::testing::MockModel>,
+    limit_turns: u64,
+) -> RunConfig {
+    RunConfig {
+        repo_root: repo.to_path_buf(),
+        goal: "Test planner".to_owned(),
+        model_id: "claude-haiku-5-5".to_owned(),
+        provider_name: "anthropic".to_owned(),
+        model,
+        planner_model: None,
+        threat_model: ThreatModelMode::None,
+        enable_sweep: false,
+        enable_variant_analysis: false,
+        max_parallel_workers: 1,
+        limit_turns,
+        budget: RunBudget::default(),
+        live_url: None,
+        twin: None,
+        live: None,
+    }
+}
+
+fn plan_turn(id: &str, scope: &str, summary: &str) -> MockTurn {
+    tool_turn(
+        "add_intent",
+        id,
+        json!({"scope_paths": scope, "summary": summary, "rationale": "test"}),
+    )
+}
+
+fn count_rows(store: &Store, sql: &str, run_id: i64) -> i64 {
+    store
+        .with_conn(|conn| {
+            conn.query_row(sql, [run_id], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn round_one_without_a_plan_falls_back_to_ranked_files_or_errors() {
+    use strands::types::StopReason;
+    let root = temp_dir("planner-fallback");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.js"), "function a(q) { return eval(q); }\n").unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+
+    let refusal = || MockTurn::text("I can't help.").with_stop_reason(StopReason::Refusal);
+    let cut_off = || MockTurn::text("Plan: 1.").with_stop_reason(StopReason::MaxTokens);
+    let malformed = |id: &str| tool_turn("add_intent", id, json!({"summary": 7}));
+    let finish = |id: &str| tool_turn("finish_review", id, json!({"reason": "looks fine"}));
+    let done = || MockTurn::text("Done.");
+    // limit_turns=16 gives one round and 5 planner turns.
+    let turn_capped: Vec<MockTurn> = (0..10)
+        .map(|i| tool_turn("list_files", &format!("l{i}"), json!({})))
+        .collect();
+    let cases = [
+        (
+            "finished without work",
+            vec![finish("f1"), done(), finish("f2"), done()],
+        ),
+        ("refusal", vec![refusal(), refusal()]),
+        ("output cut off", vec![cut_off(), cut_off()]),
+        (
+            "malformed",
+            vec![malformed("m1"), done(), malformed("m2"), done()],
+        ),
+        ("turn capped", turn_capped),
+    ];
+    for (name, mut turns) in cases {
+        turns.push(done()); // the fallback worker
+        let model = fake_model(turns);
+        let summary = run_review(&store, planner_test_config(&repo, model, 16))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(summary.stop_reason, "completed", "{name}");
+        let reviewed = count_rows(
+            &store,
+            "SELECT COUNT(*) FROM exploration_nodes WHERE run_id = ?1 AND kind = 'intent'
+             AND state = 'done' AND json_extract(payload, '$.scope_paths') = 'src/a.js'",
+            summary.run_id,
+        );
+        assert_eq!(reviewed, 1, "{name}: expected a fallback worker");
+    }
+
+    // A provider that rejects the request is an error that says what to do, on
+    // the first attempt and on the retry.
+    let rejected =
+        || MockTurn::error(|| strands::Error::Model(strands::ModelError::new("401 bad key")));
+    for turns in [
+        vec![rejected(), done()],
+        vec![MockTurn::text("prose"), rejected(), done()],
+    ] {
+        let err = run_review(&store, planner_test_config(&repo, fake_model(turns), 16))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("401 bad key") && err.contains("API key"),
+            "{err}"
+        );
+    }
+
+    // Work dispatched before the provider failed still runs.
+    let model = fake_model([
+        plan_turn("p1", "src/a.js", "Audit eval sink"),
+        rejected(),
+        done(),
+    ]);
+    let summary = run_review(&store, planner_test_config(&repo, model, 16))
+        .await
+        .unwrap();
+    let done_intents = "SELECT COUNT(*) FROM exploration_nodes
+         WHERE run_id = ?1 AND kind = 'intent' AND state = 'done'";
+    assert_eq!(count_rows(&store, done_intents, summary.run_id), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn repeated_round_without_new_results_stops_early() {
+    let root = temp_dir("planner-progress");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.js"), "eval(req.query.x);\n").unwrap();
+    fs::write(repo.join("src/b.js"), "eval(req.query.y);\n").unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let read = |id: &str, path: &str, end: u32| {
+        tool_turn(
+            "read_file",
+            id,
+            json!({"file_path": path, "line_start": 1, "line_end": end}),
+        )
+    };
+    let text = MockTurn::text;
+
+    // limit_turns=60 allows 3 rounds. Round 2 rewords round 1 and its worker reads
+    // the same line again (a larger range past the end of the file is not new).
+    let model = fake_model([
+        plan_turn("p1", "src/a.js", "Audit eval sink in handler"),
+        text("Planned."),
+        read("r1", "src/a.js", 1),
+        text("Nothing."),
+        plan_turn("p2", "src/a.js", "Audit eval sink in handler again"),
+        text("Planned."),
+        read("r2", "src/a.js", 200),
+        text("Nothing."),
+        text("round 3 must not be paid for"),
+    ]);
+    let summary = run_review(&store, planner_test_config(&repo, model.clone(), 60))
+        .await
+        .unwrap();
+    assert_eq!(summary.stop_reason, "no_progress");
+    assert_eq!(model.call_count(), 8);
+
+    // The same second round over an unread file is progress, so round 3 runs.
+    let model = fake_model([
+        plan_turn("p1", "src/a.js", "Audit eval sink in handler"),
+        text("Planned."),
+        read("r1", "src/a.js", 1),
+        text("Nothing."),
+        plan_turn("p2", "src/b.js", "Audit eval sink in handler"),
+        text("Planned."),
+        read("r2", "src/b.js", 1),
+        text("Nothing."),
+        tool_turn("finish_review", "p3", json!({"reason": "covered"})),
+        text("Finished."),
+    ]);
+    let summary = run_review(&store, planner_test_config(&repo, model, 60))
+        .await
+        .unwrap();
+    assert_eq!(summary.stop_reason, "planner_finished");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn next_plan_shows_which_directions_did_not_finish_and_why() {
+    let root = temp_dir("planner-context");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.js"), "eval(req.query.x);\n").unwrap();
+    fs::write(repo.join("src/b.js"), "eval(req.query.y);\n").unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let mut turns = vec![
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "p1",
+                json!({"scope_paths": "src/a.js", "summary": "Audit eval in a", "rationale": "x"}),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "p2",
+                json!({"scope_paths": "src/b.js", "summary": "Audit eval in b", "rationale": "x"}),
+            )),
+        ]),
+        MockTurn::text("Planned."),
+        // Worker 1 fails. Worker 2 uses all 14 of its turns.
+        MockTurn::error(|| strands::Error::Model(strands::ModelError::new("529 overloaded"))),
+    ];
+    turns.extend((0..14).map(|i| {
+        tool_turn(
+            "read_file",
+            &format!("r{i}"),
+            json!({"file_path": "src/b.js"}),
+        )
+    }));
+    turns.push(tool_turn(
+        "finish_review",
+        "p3",
+        json!({"reason": "covered"}),
+    ));
+    turns.push(MockTurn::text("Finished."));
+    let model = fake_model(turns);
+    run_review(&store, planner_test_config(&repo, model.clone(), 40))
+        .await
+        .unwrap();
+
+    let requests = model.requests();
+    let first_plan = format!("{:?}", requests[0].messages);
+    let next_plan = format!("{:?}", requests[17].messages);
+    assert!(!first_plan.contains("Directions not finished"));
+    for expected in [
+        "Directions not finished",
+        "Audit eval in a (scope: src/a.js): 529 overloaded",
+        "Audit eval in b (scope: src/b.js): ran out of turns",
+    ] {
+        assert!(
+            next_plan.contains(expected),
+            "missing {expected:?} in {next_plan}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

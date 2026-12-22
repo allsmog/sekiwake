@@ -1,22 +1,24 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
+use rusqlite::{OptionalExtension, params};
+use strands::{Agent, Error, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::playbooks::format_repo_rules_block;
 use crate::investigation::prompts::PLANNER_SYSTEM_PROMPT;
 use crate::investigation::repo::{
-    build_graph_overview, insert_intent, insert_planner_intent, log_activity,
-    log_activity_with_usage,
+    build_graph_overview, find_semantic_duplicate_intent, insert_intent, insert_planner_intent,
+    log_activity, log_activity_with_usage,
 };
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice,
-    read_spill_slice, run_ast_search, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, read_spill_slice,
+    run_ast_search, run_text_search,
 };
-use crate::investigation::{IntentTask, LiveHandle};
+use crate::investigation::{IntentTask, LiveHandle, tell_user};
 use crate::platform::Store;
 use crate::surface::SymbolIndex;
 
@@ -215,6 +217,12 @@ impl PlannerTools {
     #[tool]
     async fn finish_review(&self, reason: String) -> Result<String, ToolError> {
         let dispatched = self.added_this_round.lock().map(|g| g.len()).unwrap_or(0);
+        if self.round == 1 && dispatched == 0 {
+            return Err(ToolError::msg(
+                "Cannot call finish_review before any work: nothing has been reviewed yet. \
+                 Dispatch at least one intent with add_intent.",
+            ));
+        }
         if self.round < self.max_rounds && dispatched > 0 {
             return Err(ToolError::msg(format!(
                 "Cannot call finish_review in round {}/{} after dispatching {dispatched} intent(s): \
@@ -256,6 +264,149 @@ fn format_diff_scope_block(nonce: &str, diff_scope: &[String]) -> String {
     )
 }
 
+/// What workers have produced so far: findings, distinct file lines read, and
+/// distinct questions settled. A round that leaves this unchanged made no progress.
+/// The planner's own intents and reads are left out, and so is a settled question
+/// that repeats an earlier one, so a planner cannot count its own output as progress.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorkerProgress {
+    findings: i64,
+    lines_read: usize,
+    questions_settled: usize,
+}
+
+pub(crate) fn worker_progress(
+    store: &Store,
+    target_id: i64,
+    run_id: i64,
+) -> Result<WorkerProgress, String> {
+    store.with_conn(|conn| {
+        let query = || -> rusqlite::Result<WorkerProgress> {
+            let findings = conn.query_row(
+                "SELECT COUNT(*) FROM findings WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )?;
+
+            let mut reads = conn.prepare(
+                "SELECT a.detail FROM activity a
+                     WHERE a.run_id = ?1 AND a.kind = 'tool_use' AND a.tool = 'read_file'
+                       AND a.worker <> 'planner'
+                       AND EXISTS (SELECT 1 FROM activity r
+                                   WHERE r.run_id = a.run_id AND r.node_id = a.node_id
+                                     AND r.kind = 'tool_result' AND r.is_error = 0
+                                     AND r.tool_use_id = a.tool_use_id)",
+            )?;
+            let mut file_len = conn.prepare(
+                "SELECT line_end FROM assets
+                     WHERE target_id = ?1 AND kind = 'module' AND file_path = ?2",
+            )?;
+            let mut lines = BTreeSet::new();
+            for raw in reads.query_map([run_id], |r| r.get::<_, String>(0))? {
+                let input: serde_json::Value = serde_json::from_str(&raw?).unwrap_or_default();
+                let path = input["file_path"].as_str().unwrap_or("").trim();
+                let path = path.trim_start_matches("./").replace('\\', "/");
+                let start = input["line_start"].as_i64().unwrap_or(1).max(1);
+                let mut end = input["line_end"].as_i64().unwrap_or(start + 199).max(start);
+                let known_len: Option<Option<i64>> = file_len
+                    .query_row(params![target_id, path], |r| r.get(0))
+                    .optional()?;
+                if let Some(len) = known_len.flatten().filter(|n| *n > 0) {
+                    end = end.min(len);
+                }
+                // A read returns at most 16 KiB, so a huge requested range is not huge.
+                lines.extend((start..=end.min(start + 9_999)).map(|n| (path.clone(), n)));
+            }
+
+            let mut intents = conn.prepare(
+                "SELECT n.id, COALESCE(json_extract(n.payload, '$.summary'), ''),
+                            COALESCE(json_extract(n.payload, '$.scope_paths'), '')
+                     FROM exploration_nodes n
+                     WHERE n.run_id = ?1 AND n.kind = 'intent'
+                       AND (n.state = 'done' OR EXISTS (
+                            SELECT 1 FROM exploration_edges e
+                            JOIN exploration_nodes f ON f.id = e.dst_id AND f.kind = 'fact'
+                            WHERE e.src_id = n.id AND e.rel = 'yields'))
+                     ORDER BY n.id",
+            )?;
+            let mut settled: Vec<(i64, String, String)> = Vec::new();
+            for row in intents.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                let (id, summary, scope): (i64, String, String) = row?;
+                if find_semantic_duplicate_intent(&summary, &scope, &settled).is_none() {
+                    settled.push((id, summary, scope));
+                }
+            }
+            Ok(WorkerProgress {
+                findings,
+                lines_read: lines.len(),
+                questions_settled: settled.len(),
+            })
+        };
+        query().map_err(|e| format!("cannot measure round progress: {e}"))
+    })
+}
+
+/// Lists the directions that stopped before they were answered, with the reason, so
+/// the next plan does not read them as covered. Empty when every direction finished.
+fn unfinished_directions(store: &Store, run_id: i64) -> Result<String, String> {
+    let rows: Vec<(i64, String, String, String, String)> = store.with_conn(|conn| {
+        conn.prepare(
+            "SELECT n.id, n.state, COALESCE(json_extract(n.payload, '$.summary'), ''),
+                    COALESCE(json_extract(n.payload, '$.scope_paths'), ''),
+                    COALESCE(NULLIF(n.blocked_reason, ''),
+                             (SELECT a.summary FROM activity a
+                              WHERE a.run_id = n.run_id AND a.node_id = n.id
+                                AND a.kind IN ('worker_stop', 'worker_error')
+                              ORDER BY a.id DESC LIMIT 1), 'no reason recorded')
+             FROM exploration_nodes n
+             WHERE n.run_id = ?1 AND n.kind = 'intent'
+               AND n.state IN ('exhausted', 'blocked', 'stopped')
+             ORDER BY n.id DESC LIMIT 12",
+        )
+        .and_then(|mut st| {
+            st.query_map([run_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .map_err(|e| format!("query unfinished directions failed: {e}"))
+    })?;
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .rev()
+        .map(|(id, state, summary, scope, reason)| {
+            let reason = if reason == "LimitTurns" {
+                "ran out of turns before finishing".to_owned()
+            } else {
+                let one_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                one_line.chars().take(160).collect()
+            };
+            format!("- intent #{id} [{state}] {summary} (scope: {scope}): {reason}")
+        })
+        .collect();
+    Ok(format!(
+        "\n\n## Directions not finished (these areas are not covered; to continue one, dispatch a narrower scope)\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// Whether the model's reply was unusable (cut off, too long, or not parseable)
+/// while the provider itself works, so a retry or the fallback plan can still run.
+fn is_bad_reply(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::MaxTokens(_)
+            | Error::ContextWindowOverflow(_)
+            | Error::JsonValidation(_)
+            | Error::ToolValidation(_)
+            | Error::ToolNotFound(_)
+            | Error::StructuredOutput(_)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_planner_round(
     store: &Store,
@@ -291,18 +442,8 @@ pub(crate) async fn run_planner_round(
         finished: finished.clone(),
     });
 
-    let mut planner = Agent::builder()
-        .model(model.model())
-        .printer(false)
-        .system_prompt(PLANNER_SYSTEM_PROMPT)
-        .tools(planner_tools.tools())
-        .build()
-        .map_err(|e| format!("cannot build planner agent: {e}"))?;
-    model.attach(&mut planner);
-    attach_activity_hooks(&mut planner, store, live, run_id, goal_node_id, "planner");
-    attach_fail_loop_guard(&mut planner);
-
-    let overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
+    let mut overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
+    overview.push_str(&unfinished_directions(store, run_id)?);
     let diff_block = format_diff_scope_block(nonce, diff_scope);
     let rules_block = format_repo_rules_block(nonce, repo_rules);
     let round_hint = if round < max_rounds {
@@ -310,7 +451,7 @@ pub(crate) async fn run_planner_round(
     } else {
         "This is the final planning round; dispatch up to 4 intents or call `finish_review` if done."
     };
-    let prompt = format!(
+    let first_prompt = format!(
         "Planning round {round} of {max_rounds}.\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers, or call `finish_review` if no high-value surfaces remain. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
     );
     let opts = InvokeOptions {
@@ -320,94 +461,69 @@ pub(crate) async fn run_planner_round(
         }),
         ..Default::default()
     };
-    let res = planner.invoke_with(prompt, opts.clone()).await;
-    let _ = planner.shutdown().await;
-    let agent_res = match res {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(format!("planner failed: {e}"));
-        }
+    let or_finish = if round > 1 {
+        " (or call `finish_review` if finished)"
+    } else {
+        ""
     };
-    let first_usage = extract_usage(&agent_res);
-    let mut intents = added.lock().map(|g| g.clone()).unwrap_or_default();
-    let _ = log_activity_with_usage(
-        store,
-        run_id,
-        goal_node_id,
-        "planner",
-        "planner_stop",
-        "",
-        "",
-        false,
-        &format!(
-            "r{round} {:?} intents={} text={}",
-            agent_res.stop_reason(),
-            intents.len(),
-            agent_res.to_string().chars().take(200).collect::<String>()
-        ),
-        first_usage,
+    let retry_prompt = format!(
+        "Planning round {round} of {max_rounds} (RETRY: previous attempt dispatched 0 tool calls).\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nEmit 2 to {MAX_INTENTS_PER_ROUND} `add_intent(scope_paths, summary, rationale)` tool calls immediately{or_finish}. Do NOT write a prose plan without calling `add_intent`."
     );
 
-    // If the model replied in prose without calling add_intent or finish_review (or hit turn limit
-    // mid-tool-call), start a FRESH Agent session so orphaned tool_use blocks can never trigger 400.
-    if intents.is_empty() && !finished.load(Ordering::SeqCst) {
-        let mut retry_agent = Agent::builder()
+    // If the first session dispatched nothing and did not finish (prose, a refusal, a cut-off
+    // or malformed reply, the turn limit), start one FRESH session, so orphaned tool_use blocks
+    // can never trigger a 400.
+    let mut intents = Vec::new();
+    for (label, prompt) in [
+        (format!("r{round}"), first_prompt),
+        (format!("r{round}-retry"), retry_prompt),
+    ] {
+        let mut planner = Agent::builder()
             .model(model.model())
             .printer(false)
             .system_prompt(PLANNER_SYSTEM_PROMPT)
             .tools(planner_tools.tools())
             .build()
-            .map_err(|e| format!("cannot build retry planner agent: {e}"))?;
-        model.attach(&mut retry_agent);
-        attach_activity_hooks(
-            &mut retry_agent,
+            .map_err(|e| format!("cannot build planner agent: {e}"))?;
+        let meter = model.attach(&mut planner);
+        attach_activity_hooks(&mut planner, store, live, run_id, goal_node_id, "planner");
+        attach_fail_loop_guard(&mut planner);
+        let res = planner.invoke_with(prompt, opts.clone()).await;
+        let _ = planner.shutdown().await;
+        intents = added.lock().map(|g| g.clone()).unwrap_or_default();
+        let (kind, detail) = match &res {
+            Ok(r) => (
+                "planner_stop",
+                format!(
+                    "{label} {:?} intents={} text={}",
+                    r.stop_reason(),
+                    intents.len(),
+                    r.to_string().chars().take(200).collect::<String>()
+                ),
+            ),
+            Err(e) => ("planner_error", format!("{label} err={e}")),
+        };
+        let _ = log_activity_with_usage(
             store,
-            live,
             run_id,
             goal_node_id,
             "planner",
+            kind,
+            "",
+            "",
+            res.is_err(),
+            &detail,
+            meter.usage(),
         );
-        attach_fail_loop_guard(&mut retry_agent);
-        let retry_prompt = format!(
-            "Planning round {round} of {max_rounds} (RETRY: previous attempt dispatched 0 tool calls).\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nEmit 2 to {MAX_INTENTS_PER_ROUND} `add_intent(scope_paths, summary, rationale)` tool calls immediately (or call `finish_review` if finished). Do NOT write a prose plan without calling `add_intent`."
-        );
-        match retry_agent.invoke_with(retry_prompt, opts).await {
-            Ok(r2) => {
-                let retry_usage = extract_usage(&r2);
-                intents = added.lock().map(|g| g.clone()).unwrap_or_default();
-                let _ = log_activity_with_usage(
-                    store,
-                    run_id,
-                    goal_node_id,
-                    "planner",
-                    "planner_stop",
-                    "",
-                    "",
-                    false,
-                    &format!(
-                        "r{round}-retry {:?} intents={} text={}",
-                        r2.stop_reason(),
-                        intents.len(),
-                        r2.to_string().chars().take(200).collect::<String>()
-                    ),
-                    retry_usage,
-                );
-            }
-            Err(e) => {
-                let _ = log_activity(
-                    store,
-                    run_id,
-                    goal_node_id,
-                    "planner",
-                    "planner_error",
-                    "",
-                    "",
-                    true,
-                    &format!("r{round}-retry err={e}"),
-                );
-            }
+        if !intents.is_empty() || finished.load(Ordering::SeqCst) {
+            break;
         }
-        let _ = retry_agent.shutdown().await;
+        // Workers would fail on a failing provider too, so do not plan around it.
+        if let Err(e) = res
+            && !is_bad_reply(&e)
+        {
+            return Err(format!("planner failed: {e}"));
+        }
     }
 
     // Unloseable Round 1: if Haiku still returned 0 intents without calling finish_review
@@ -426,7 +542,12 @@ pub(crate) async fn run_planner_round(
             }
             prioritized
         } else {
-            symbols.top_ranked_files(files, submodules, 12)
+            let ranked = symbols.top_ranked_files(files, submodules, 12);
+            if ranked.is_empty() {
+                files.iter().take(12).cloned().collect()
+            } else {
+                ranked
+            }
         };
         for (idx, chunk) in top.chunks(3).take(MAX_INTENTS_PER_ROUND).enumerate() {
             let scope_clean = chunk.join(", ");
@@ -460,6 +581,13 @@ pub(crate) async fn run_planner_round(
             }
         }
         if !intents.is_empty() {
+            tell_user(
+                live,
+                &format!(
+                    "the planner returned no plan; reviewing the {} highest-ranked files instead",
+                    top.len()
+                ),
+            );
             let _ = log_activity(
                 store,
                 run_id,

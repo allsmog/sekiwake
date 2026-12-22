@@ -202,7 +202,7 @@ The offline benchmarks report verification costs only.
 | `--check`, `--demo` | Check local environment readiness, or seed a zero-key demo run (combine with `--ui`). |
 | `--markdown-run <ID>`, `--report-run <ID>` | Export a saved run as Markdown or standalone print-to-PDF HTML at $0. |
 | `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. |
-| `--workers <N>` | Run 1 to 8 workers per round (default `4`). |
+| `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
 | `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` needs a model with a known price, so use `--max-tokens` with OpenAI models. |
 | `--threat-model <MODE>` | Use `pasta` (default) or `none`. |
 | `--no-sweep`, `--no-variant-analysis` | Skip the file sweep or the repository-wide search for related findings. |

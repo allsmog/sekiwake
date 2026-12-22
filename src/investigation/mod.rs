@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::ScopedTarget;
 use crate::investigation::live_verifier::run_live_url_verification;
-use crate::investigation::planner::run_planner_round;
+use crate::investigation::planner::{run_planner_round, worker_progress};
 use crate::investigation::repo::{
     RETRY_HINT, RunHeartbeat, close_open_run, finish_run, init_run_graph, log_step_error,
     settle_run,
@@ -379,6 +379,7 @@ async fn review(
         }
 
         let eff_worker_turns = budget.effective_worker_turns(worker_turns);
+        let progress_before = worker_progress(store, indexed.target_id, run_id).ok();
         update_live(&cfg.live, |s| {
             s.status = format!(
                 "round {round}/{max_rounds}: running {} workers",
@@ -431,6 +432,20 @@ async fn review(
 
         if outcome.finished {
             stop_reason = "planner_finished".to_owned();
+            break;
+        }
+        // Another plan over unchanged results would only repeat this round.
+        if round < max_rounds
+            && progress_before.is_some()
+            && worker_progress(store, indexed.target_id, run_id).ok() == progress_before
+        {
+            tell_user(
+                &cfg.live,
+                &format!(
+                    "round {round} read no new lines and settled no new question; skipping the remaining rounds"
+                ),
+            );
+            stop_reason = "no_progress".to_owned();
             break;
         }
     }
@@ -612,6 +627,15 @@ pub(crate) fn update_live(live: &Option<LiveHandle>, f: impl FnOnce(&mut LiveSta
     {
         f(&mut guard);
     }
+}
+
+/// Tells the user about a change of plan. The live views own the terminal, so they show it
+/// as their status.
+pub(crate) fn tell_user(live: &Option<LiveHandle>, msg: &str) {
+    if live.is_none() {
+        eprintln!("warning: {msg}");
+    }
+    update_live(live, |s| s.status = msg.to_owned());
 }
 
 /// True when a wanted step may start. A step the limit cuts off is recorded as the
@@ -906,6 +930,90 @@ mod tests {
             })
             .unwrap();
         assert_eq!((pb_ok, pb_err), (1, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stuck_worker_hits_its_time_limit_and_keeps_its_findings() {
+        let root = temp_dir("worker-time-limit");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/a.js"), "eval(req.query.x);\n").unwrap();
+        let model = fake_model([
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "p1",
+                json!({"scope_paths": "src/a.js", "summary": "Audit eval", "rationale": "x"}),
+            ))]),
+            MockTurn::text("Planned."),
+            MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+                "record_finding",
+                "w1",
+                json!({
+                    "vuln_class": "code_injection",
+                    "name": "eval of req.query.x",
+                    "severity": "critical",
+                    "file_path": "src/a.js",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "counterevidence": "Checked src/a.js; no validation before eval().",
+                    "summary": "req.query.x passed straight to eval()",
+                    "report_md": "Unvalidated req.query.x reaches eval()."
+                }),
+            ))])
+            .with_usage(strands::models::streaming::Usage::new(700, 0, 700)),
+            // The provider accepts the next call and then never answers.
+            MockTurn::text("too late").with_delay(std::time::Duration::from_secs(3600)),
+        ]);
+        let store = Store::open(&root.join("data")).unwrap();
+        let review = run_review(
+            &store,
+            RunConfig {
+                repo_root: repo,
+                goal: "Worker time limit".to_owned(),
+                model_id: "claude-haiku-5-5".to_owned(),
+                provider_name: "anthropic".to_owned(),
+                model,
+                planner_model: None,
+                threat_model: ThreatModelMode::None,
+                enable_sweep: false,
+                enable_variant_analysis: false,
+                max_parallel_workers: 1,
+                limit_turns: 16,
+                budget: RunBudget::default(),
+                live_url: None,
+                twin: None,
+                live: None,
+            },
+        );
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(30), review)
+            .await
+            .expect("a stuck worker must not hold the run")
+            .unwrap();
+        assert_eq!(summary.findings.len(), 1);
+        assert_eq!(summary.usage.input_tokens, 700);
+        assert_eq!(summary.status, "partial");
+        assert!(
+            summary
+                .warning
+                .unwrap()
+                .contains("1 of 1 checks ran out of time")
+        );
+        let (state, reason): (String, String) = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT n.state, a.summary FROM exploration_nodes n
+                     JOIN activity a ON a.node_id = n.id AND a.kind = 'worker_stop'
+                     WHERE n.run_id = ?1 AND n.kind = 'intent'",
+                    [summary.run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(state, "exhausted");
+        assert!(reason.contains("time limit"), "{reason}");
 
         let _ = fs::remove_dir_all(&root);
     }
