@@ -42,16 +42,22 @@ pub struct CredentialVault {
 }
 
 impl CredentialVault {
+    /// Sets one header of a handle, replacing an earlier value of the same header.
     pub fn insert(
         &mut self,
         handle: impl Into<String>,
         header_name: impl Into<String>,
         value: impl Into<String>,
     ) {
-        self.entries
-            .entry(handle.into())
-            .or_default()
-            .push((header_name.into(), value.into()));
+        let name = header_name.into();
+        let headers = self.entries.entry(handle.into()).or_default();
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+        headers.push((name, value.into()));
+    }
+
+    /// Sets all headers of a handle, dropping the earlier credential.
+    pub fn replace(&mut self, handle: &str, headers: Vec<(String, String)>) {
+        self.entries.insert(handle.to_owned(), headers);
     }
 
     pub fn get(&self, handle: &str) -> Option<&[(String, String)]> {

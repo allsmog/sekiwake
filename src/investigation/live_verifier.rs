@@ -9,7 +9,9 @@ use crate::finding::{
     VerificationInput, apply_verification, base_handle, commit_http_proof, execute_and_judge_proof,
     extract_session_credentials, populate_jwt_session,
 };
-use crate::governance::{CredentialVault, ProbeRequest, ScopedTarget, frame_untrusted, send_probe};
+use crate::governance::{
+    CredentialVault, ProbeRequest, ScopedTarget, frame_untrusted, is_secret_name, send_probe,
+};
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
 use crate::investigation::repo::log_activity_with_usage;
@@ -35,13 +37,15 @@ Strict rules:
 2. You CANNOT choose a verdict. Rust mints random nonces AFTER you call `submit_proof_spec` and checks probe vs control 3/3 times.
 3. Choose the matching oracle_kind and use Rust placeholders in your probe:
    - `computed`: use `{{A}}` and `{{B}}` so the server computes `{{A}}*{{B}}` (for SQLi UNION SELECT {{A}}*{{B}}, template expressions #{{{A}}*{{B}}}, or eval({{A}}*{{B}})). Never put the product itself in the request!
-   - `planted`: provide `setup_*` containing `{{NONCE}}` (e.g. a stored value or unescaped HTML tag `<svg/onload=alert({{NONCE}})>` written by identity A) and `probe_*` reading it back without auth, as identity B, or unescaped verbatim in the API response. The probe itself must never contain `{{NONCE}}`. Prefer this for IDOR reads: the owner plants, the other identity reads.
-   - `cross_user_write`: for writes to another user's object. `setup_*` is the unauthorized write of `{{NONCE}}` as identity B (or without auth), `probe_*` is the owner A reading the object back, and control is A reading a different object that A owns.
-   - `repo_file`: set `oracle_arg` to a repo-relative file path (e.g. `package.json`) that file-read, SSRF, or XML entity resolution returns; control requests a benign normal value.
+   - `planted`: provide `setup_*` containing `{{NONCE}}` (e.g. a stored value or unescaped HTML tag `<svg/onload=alert({{NONCE}})>` written by identity A) and `probe_*` reading it back without auth, as identity B, or unescaped verbatim in the API response. Use `{{NUMBER}}` instead for an integer field. The probe itself must never contain the written value. Prefer this for IDOR reads: the owner plants, the other identity reads.
+   - `cross_user_write`: for writes to another user's object. `setup_*` is the unauthorized write of `{{NONCE}}` or `{{NUMBER}}` as identity B (or without auth), `probe_*` is the owner A reading the object back, and control is A reading a different object that A owns.
+   - `repo_file`: set `oracle_arg` to a repo-relative file path (e.g. `package.json`) that file-read, SSRF, or XML entity resolution returns (it needs two different lines); control requests a benign normal value.
    - `redirect_target`: put `{{REDIRECT_URL}}` in the redirect parameter (for allowlist checks, e.g. `{{REDIRECT_URL}}?ok=https://allowed...`); control uses a normal local path.
-   - `auth_bypass`: set `oracle_arg` to a concrete JSON key/field returned ONLY on unauthorized success (e.g. `\"token\":` or `\"authentication\":` or a privileged field); control uses benign invalid or unprivileged credentials on the same method and route. It counts as executed proof only for a login (Rust puts a random value in front of the probe password, so never rely on a valid password) or a `build_jwt_session` token whose control gets 401/403. For anything else use a nonce oracle if you can.
+   - `auth_bypass`: set `oracle_arg` to a concrete JSON key/field returned ONLY on unauthorized success (e.g. `\"token\":` or `\"authentication\":` or a privileged field); control uses benign invalid or unprivileged credentials on the same method and route. It counts as executed proof only for a login that returns a session (Rust puts a random value in front of the probe password, so never rely on a valid one; an empty password or a `$ne` operator is sent as is) or a `build_jwt_session` token, where Rust also checks that a malformed token fails. For anything else use a nonce oracle if you can.
+   - `witness_*` (any kind except `planted` and `cross_user_write`): a legitimate request to the same route that succeeds now and must still succeed after a fix, such as a valid login, a real user's session on the route, or a redirect to the exact allowlisted URL used in the probe. Give one whenever the control is a refused request; without it a later replay cannot tell a fix from a broken feature.
 4. Control and probe MUST differ only in the tested parameter or credential handle (never send identical probe and control).
 5. Session credentials:
+   - Never write a credential header (Authorization, Cookie, API key, token) inline in a proof or login; it is refused. Use `cred_ref`.
    - Call `capture_auth_session` after a login request to store a Cookie or JSON Bearer token under an opaque `cred_ref` handle (never invent secrets).
    - If a route reads the token from a Cookie instead of `Authorization: Bearer` (e.g. `req.cookies.token`), pass `cred_ref` as `cookie:<cookie_name>:<handle>` (for example `cookie:token:u1`) in `http_probe` or `submit_proof_spec`.
    - For JWT algorithm-pinning verification (`HS256` with a repo-confined key file or `none`), call `build_jwt_session` to sign and store a test token under an opaque `cred_ref` handle.
@@ -174,7 +178,7 @@ impl LiveVerifierTools {
         if handle.is_empty() {
             return Err(ToolError::msg("cred_ref must not be empty"));
         }
-        let headers = parse_headers_json(headers_json.as_deref()).map_err(ToolError::msg)?;
+        let headers = proof_headers(headers_json.as_deref()).map_err(ToolError::msg)?;
         let req = ProbeRequest {
             method,
             path,
@@ -200,6 +204,10 @@ impl LiveVerifierTools {
         if !stored.is_empty()
             && let Ok(mut steps) = self.session_steps.lock()
         {
+            // One handle holds one credential, so a login drops a forged token under its name.
+            if let Ok(mut jwt) = self.jwt_steps.lock() {
+                jwt.retain(|s| s.cred_ref != handle);
+            }
             steps.retain(|s| s.cred_ref != handle);
             steps.push(SessionStep {
                 cred_ref: handle.clone(),
@@ -251,6 +259,9 @@ impl LiveVerifierTools {
                 .map_err(|_| ToolError::msg("vault lock poisoned"))?;
             populate_jwt_session(&self.repo_root, &step, &mut guard).map_err(ToolError::msg)?;
         }
+        if let Ok(mut steps) = self.session_steps.lock() {
+            steps.retain(|s| s.cred_ref != handle);
+        }
         if let Ok(mut steps) = self.jwt_steps.lock() {
             steps.retain(|s| s.cred_ref != handle);
             steps.push(step);
@@ -263,8 +274,9 @@ impl LiveVerifierTools {
 
     /// Submit a declarative differential ProofSpec for deterministic 3/3 fresh-nonce judgment in Rust.
     /// `oracle_kind`: one of `computed`, `planted`, `cross_user_write`, `repo_file`, `redirect_target`, `auth_bypass`.
-    /// `planted` requires `setup_*` with `{{NONCE}}` and a probe without it. To prove a write to another
+    /// `planted` requires `setup_*` with `{{NONCE}}` (or `{{NUMBER}}` for integers) and a probe without it. To prove a write to another
     /// user's object, use `cross_user_write`: setup is that write, probe is the owner reading it back.
+    /// `witness_*`: a legitimate request to the same method and route that must still succeed after a fix.
     /// `oracle_arg`: required for `repo_file` (repo-relative path) and `auth_bypass` (expected JSON field).
     #[tool]
     #[allow(clippy::too_many_arguments)]
@@ -287,6 +299,9 @@ impl LiveVerifierTools {
         setup_headers_json: Option<String>,
         setup_body: Option<String>,
         setup_cred_ref: Option<String>,
+        witness_path: Option<String>,
+        witness_body: Option<String>,
+        witness_cred_ref: Option<String>,
         rationale: String,
     ) -> Result<String, ToolError> {
         let oracle = match oracle_kind.trim().to_ascii_lowercase().as_str() {
@@ -310,14 +325,14 @@ impl LiveVerifierTools {
         let probe = ProbeRequest {
             method: probe_method,
             path: probe_path,
-            headers: parse_headers_json(probe_headers_json.as_deref()).map_err(ToolError::msg)?,
+            headers: proof_headers(probe_headers_json.as_deref()).map_err(ToolError::msg)?,
             body: probe_body.unwrap_or_default(),
             cred_ref: probe_cred_ref,
         };
         let control = ProbeRequest {
             method: control_method,
             path: control_path,
-            headers: parse_headers_json(control_headers_json.as_deref()).map_err(ToolError::msg)?,
+            headers: proof_headers(control_headers_json.as_deref()).map_err(ToolError::msg)?,
             body: control_body.unwrap_or_default(),
             cred_ref: control_cred_ref,
         };
@@ -326,7 +341,7 @@ impl LiveVerifierTools {
                 Some(ProbeRequest {
                     method: m,
                     path: p,
-                    headers: parse_headers_json(setup_headers_json.as_deref())
+                    headers: proof_headers(setup_headers_json.as_deref())
                         .map_err(ToolError::msg)?,
                     body: setup_body.unwrap_or_default(),
                     cred_ref: setup_cred_ref,
@@ -335,10 +350,21 @@ impl LiveVerifierTools {
             _ => None,
         };
 
+        let witness = witness_path
+            .filter(|p| !p.trim().is_empty())
+            .map(|path| ProbeRequest {
+                method: probe.method.clone(),
+                path,
+                headers: probe.headers.clone(),
+                body: witness_body.unwrap_or_default(),
+                cred_ref: witness_cred_ref,
+            });
+
         let referenced_handles: std::collections::HashSet<&str> = [
             probe.cred_ref.as_deref(),
             control.cred_ref.as_deref(),
             setup.as_ref().and_then(|s| s.cred_ref.as_deref()),
+            witness.as_ref().and_then(|w| w.cred_ref.as_deref()),
         ]
         .into_iter()
         .flatten()
@@ -375,6 +401,7 @@ impl LiveVerifierTools {
             setup,
             control,
             probe,
+            witness,
             rationale,
         };
         let vault_snap = self
@@ -393,8 +420,17 @@ impl LiveVerifierTools {
         commit_http_proof(&self.store, self.finding.id, &spec, &res).map_err(ToolError::msg)?;
         if spec.shows_bug(&res) {
             self.proved.store(true, Ordering::SeqCst);
+            let can_show_fix = res
+                .baseline
+                .as_ref()
+                .is_some_and(|b| b.can_show_fix(&spec, res.last_control.as_ref()));
+            let hint = if can_show_fix {
+                ""
+            } else {
+                " No working witness was saved, so a later replay cannot show a fix. If you know a legitimate request that succeeds on this route, resubmit the same spec once with witness_*."
+            };
             Ok(format!(
-                "REPRODUCED and promoted to proof_level=executed: {}",
+                "REPRODUCED and promoted to proof_level=executed: {}.{hint}",
                 res.reason
             ))
         } else if res.reproduced {
@@ -446,6 +482,18 @@ fn parse_headers_json(raw: Option<&str>) -> Result<Vec<(String, String)>, String
         out.push((k.clone(), vs.to_owned()));
     }
     Ok(out)
+}
+
+/// Headers of a request that is saved with the proof. A saved proof keeps them as written,
+/// so a header with a secret name is refused; the vault holds credentials instead.
+fn proof_headers(raw: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let headers = parse_headers_json(raw)?;
+    match headers.iter().find(|(name, _)| is_secret_name(name)) {
+        Some((name, _)) => Err(format!(
+            "header '{name}' carries a secret and would be saved with the proof; remove it, store the credential with capture_auth_session or build_jwt_session, and pass its handle as cred_ref"
+        )),
+        None => Ok(headers),
+    }
 }
 
 #[derive(Debug, Default)]

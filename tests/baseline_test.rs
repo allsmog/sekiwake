@@ -2522,6 +2522,7 @@ async fn pr3_rust_nonce_oracles_and_live_verifier_end_to_end() {
                 body: String::new(),
                 cred_ref: None,
             },
+            witness: None,
             rationale: "500 must not count".to_owned(),
         },
         &vault,
@@ -2555,6 +2556,7 @@ async fn pr3_rust_nonce_oracles_and_live_verifier_end_to_end() {
                 body: String::new(),
                 cred_ref: None,
             },
+            witness: None,
             rationale: "reads package.json".to_owned(),
         },
         &vault,
@@ -2585,6 +2587,7 @@ async fn pr3_rust_nonce_oracles_and_live_verifier_end_to_end() {
                 body: String::new(),
                 cred_ref: None,
             },
+            witness: None,
             rationale: "open redirect".to_owned(),
         },
         &vault,
@@ -3881,6 +3884,7 @@ async fn verified_fixed_http_replay_and_assert_fixed_cli_gate() {
             body: String::new(),
             cred_ref: None,
         },
+        witness: None,
         rationale: "Computes fresh prime product A*B".to_owned(),
     };
 
@@ -3929,7 +3933,8 @@ async fn verified_fixed_http_replay_and_assert_fixed_cli_gate() {
     assert_eq!(after_outage[0].status, "open");
     assert_eq!(after_outage[0].proof_level, "executed");
 
-    // 4. Patched server with healthy 200 controls -> verified_fixed=true, status=fixed, proof_level stays executed.
+    // 4. Patched server with healthy 200 controls -> verified_fixed=true, proof_level stays executed.
+    //    The triage status stays open, because only the operator closes a finding.
     outage_500.store(false, Ordering::SeqCst);
     is_fixed.store(true, Ordering::SeqCst);
     let fixed_res = replay_saved_proof(&store, saved.id, &target, &repo)
@@ -3939,7 +3944,7 @@ async fn verified_fixed_http_replay_and_assert_fixed_cli_gate() {
     assert!(fixed_res.verified_fixed);
     assert!(fixed_res.reason.contains("verified_fixed"));
     let after_fix = list_findings_detailed(&store, run_id).unwrap();
-    assert_eq!(after_fix[0].status, "fixed");
+    assert_eq!(after_fix[0].status, "open");
     assert_eq!(after_fix[0].proof_level, "executed");
     assert!(
         after_fix[0].verifications[0]
@@ -6105,6 +6110,26 @@ async fn live_proof_keeps_credentials_out_of_the_record_and_still_replays() {
                 "body": r#"{"email":"a@b.c","password":"pw-canary"}"#
             }),
         )]),
+        // Inline credentials would be saved with the proof, so both of these are refused.
+        MockTurn::content([call(
+            "capture_auth_session",
+            "l1b",
+            json!({
+                "cred_ref": "u2", "method": "POST", "path": "/login",
+                "headers_json": r#"{"X-Api-Key":"tok-canary-1"}"#,
+                "body": r#"{"email":"a@b.c","password":"pw-canary"}"#
+            }),
+        )]),
+        MockTurn::content([call(
+            "submit_proof_spec",
+            "l1c",
+            json!({
+                "oracle_kind": "computed", "rationale": "inline token",
+                "probe_method": "GET", "probe_path": "/eval?e={{A}}*{{B}}",
+                "probe_headers_json": r#"{"Authorization":"Bearer tok-canary-1"}"#,
+                "control_method": "GET", "control_path": "/eval?e=x"
+            }),
+        )]),
         MockTurn::content([call(
             "submit_proof_spec",
             "l2",
@@ -6149,6 +6174,7 @@ async fn live_proof_keeps_credentials_out_of_the_record_and_still_replays() {
     // Only the replay spec keeps the throwaway login, so the proof still replays by itself.
     let specs = read("SELECT group_concat(twin_spec) FROM finding_verifications");
     assert!(specs.contains("pw-canary") && !specs.contains("tok-canary"));
+    assert!(!specs.contains("inline token"), "{specs}");
     let replay = replay_saved_proof(&store, summary.findings[0].id, &target, &repo)
         .await
         .unwrap();
@@ -6679,6 +6705,8 @@ impl ProofApp {
         fs::create_dir_all(root.join("repo")).unwrap();
         fs::write(root.join("repo/app.js"), "app.get('/note/:id', show);\n").unwrap();
         fs::write(root.join("repo/jwt.key"), "demo-signing-key").unwrap();
+        fs::write(root.join("repo/shop.bak"), "name = shop\nversion = 1.0.0\n").unwrap();
+        fs::write(root.join("repo/.node-version"), "4.17.1\n").unwrap();
         let store = Store::open(&root.join("data")).unwrap();
         let target_id = index_repo(&store, &root.join("repo")).unwrap().target_id;
         let (run_id, goal_id) = store
@@ -6725,8 +6753,9 @@ impl ProofApp {
                         }
                     }
                     let (status, body) = proof_app_reply(&raw, &mode, &notes);
+                    let location = if status == 302 { body.as_str() } else { "" };
                     let resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
@@ -6835,12 +6864,17 @@ fn proof_app_reply(
         .nth(1)
         .and_then(|t| t.lines().next())
         .unwrap_or("");
-    let fixed = mode == "fixed";
+    let fixed = mode == "fixed" || mode == "leaky";
     if path == "/login" {
         let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-        let email = v["email"].as_str().unwrap_or("");
+        let form = body
+            .split("email=")
+            .nth(1)
+            .and_then(|e| e.split('&').next());
+        let email = v["email"].as_str().or(form).unwrap_or("");
         let right = v["password"].as_str() == Some(&format!("pw-{email}"));
-        let bypass = !fixed && (email.contains("' OR 1=1") || email == "skip");
+        let bypass =
+            !fixed && mode != "empty_db" && (email.contains("' OR 1=1") || email == "skip");
         return if mode != "login_down" && (bypass || (right && "a b".contains(email))) {
             (200, json!({"authentication": {"token": email}}).to_string())
         } else {
@@ -6859,7 +6893,12 @@ fn proof_app_reply(
             return (403, json!({"error": "not yours"}).to_string());
         }
         let mut notes = notes.lock().unwrap();
-        if method == "PUT" {
+        if method == "PUT" && mode == "waf" {
+            return (403, "Request blocked".to_owned());
+        } else if method == "PUT" && mode == "queue" {
+            let earlier = notes.insert("queued".to_owned(), body.to_owned());
+            notes.insert(id.to_owned(), earlier.unwrap_or_default());
+        } else if method == "PUT" && (!id.starts_with('n') || body.parse::<i32>().is_ok()) {
             notes.insert(id.to_owned(), body.to_owned());
         }
         let note = notes.get(id).cloned().unwrap_or_default();
@@ -6868,10 +6907,90 @@ fn proof_app_reply(
             json!({"owner": format!("user-{id}"), "note": note}).to_string(),
         );
     }
+    let forged = !fixed && user.starts_with("eyJhbGciOi");
+    let (route, query) = path.split_once('=').unwrap_or((path, ""));
+    match route {
+        "/search?q" if !query.contains("UNION") => {
+            return (200, json!({"data": ["apple"]}).to_string());
+        }
+        "/search?q" if fixed => return (200, json!({"data": []}).to_string()),
+        "/search?q" if mode == "migrated" => {
+            return (400, json!({"error": "column count"}).to_string());
+        }
+        "/search?q" | "/total?mul" => {
+            let expr = query.rsplit("%20").next().unwrap_or("");
+            let product: u64 = expr
+                .split('*')
+                .filter_map(|n| n.parse::<u64>().ok())
+                .product();
+            return (200, json!({"data": [product]}).to_string());
+        }
+        "/go?to" => {
+            let known = if mode == "renamed" {
+                "https://ok.example/new"
+            } else {
+                "https://ok.example/old"
+            };
+            let pass = query.starts_with(known) || (!fixed && query.contains(known));
+            return if pass {
+                (302, query.to_owned())
+            } else {
+                (406, "unknown url".to_owned())
+            };
+        }
+        "/tenant?to" => {
+            let host = query.split('/').nth(2).unwrap_or("");
+            let pass = host.ends_with(".ok.example");
+            return if pass {
+                (302, query.to_owned())
+            } else {
+                (400, "bad host".to_owned())
+            };
+        }
+        "/echo?q" => return (200, query.replace('+', " ")),
+        "/file/legal.md" => return (200, "# Legal".to_owned()),
+        "/file/shop.bak%2500.md" if !fixed => {
+            return (200, "name = shop\nversion = 1.0.0\n".to_owned());
+        }
+        "/about" if mode == "leaky" => {
+            let all = notes.lock().unwrap();
+            return (200, all.values().cloned().collect::<Vec<_>>().join(","));
+        }
+        "/version" => return (200, json!({"version": "4.17.1"}).to_string()),
+        "/boom" => return (500, "oops".to_owned()),
+        "/whoami" if forged => return (200, json!({"user": {"email": "root@x"}}).to_string()),
+        "/whoami" => return (200, json!({"user": {}}).to_string()),
+        "/dash" if forged => return (200, "admin panel".to_owned()),
+        "/dash" => return (302, "/login".to_owned()),
+        "/introspect" if user.is_empty() => return (401, "token needed".to_owned()),
+        "/introspect" => return (200, json!({"active": false}).to_string()),
+        "/signup" if body.contains('@') => return (200, "check your inbox".to_owned()),
+        "/signup" => return (400, "bad email".to_owned()),
+        "/reviews" => {
+            // One page shows the five oldest reviews.
+            let mut notes = notes.lock().unwrap();
+            let all = notes.entry("reviews".to_owned()).or_default();
+            if method == "POST" {
+                all.push_str(&format!("{body}\n"));
+                return (201, String::new());
+            }
+            let page = all.lines().take(5).collect::<Vec<_>>().join("\n");
+            return (
+                200,
+                if fixed {
+                    page.replace('<', "&lt;")
+                } else {
+                    page
+                },
+            );
+        }
+        _ => {}
+    }
     match path {
+        "/admin" if user == "a" && mode != "auth_down" => (200, "admin panel".to_owned()),
         "/about" => (200, "about our company".to_owned()),
         "/home" => (200, "welcome home".to_owned()),
-        "/admin" if !fixed && user.starts_with("eyJhbGciOi") => (200, "admin panel".to_owned()),
+        "/admin" if forged && mode != "auth_down" => (200, "admin panel".to_owned()),
         "/admin" => (401, "sign in".to_owned()),
         _ => (404, format!("Cannot {method} {path}")),
     }
@@ -6881,12 +7000,51 @@ fn proof_req(method: &str, path: &str, body: &str, cred: Option<&str>) -> serde_
     json!({"method": method, "path": path, "headers": [], "body": body, "cred_ref": cred})
 }
 
+/// Login step that stores the session of `user` under `handle`.
+fn login_step(handle: &str, user: &str) -> serde_json::Value {
+    let body = json!({"email": user, "password": format!("pw-{user}")}).to_string();
+    json!({"cred_ref": handle, "request": proof_req("POST", "/login", &body, None)})
+}
+
+/// Adds a legitimate request that has to survive the fix.
+fn with_witness(mut spec: serde_json::Value, witness: serde_json::Value) -> serde_json::Value {
+    spec["witness"] = witness;
+    spec
+}
+
+fn valid_login() -> serde_json::Value {
+    login_step("", "a")["request"].clone()
+}
+
+/// User A writes to a review page and anyone reads it.
+fn review_spec(text: &str) -> serde_json::Value {
+    json!({
+        "oracle": {"kind": "planted"},
+        "setup": proof_req("POST", "/reviews", text, None),
+        "control": proof_req("GET", "/about", "", None),
+        "probe": proof_req("GET", "/reviews", "", None),
+    })
+}
+
+/// A spec without setup, sent without credentials.
+fn plain_spec(oracle: serde_json::Value, control: &str, probe: &str) -> serde_json::Value {
+    json!({"oracle": oracle, "control": proof_req("GET", control, "", None),
+           "probe": proof_req("GET", probe, "", None)})
+}
+
+/// User B writes into the note of A, who reads it back.
+fn cross_user_write_spec() -> serde_json::Value {
+    let mut spec = cross_user_read_spec();
+    spec["oracle"]["kind"] = json!("cross_user_write");
+    spec["setup"]["cred_ref"] = json!("b");
+    spec["control"] = proof_req("GET", "/note/11", "", Some("a"));
+    spec["probe"] = proof_req("GET", "/note/1", "", Some("a"));
+    spec
+}
+
 /// User B reads the note that its owner A planted.
 fn cross_user_read_spec() -> serde_json::Value {
-    let login = |u: &str| {
-        json!({"cred_ref": u, "request": proof_req("POST", "/login",
-        &json!({"email": u, "password": format!("pw-{u}")}).to_string(), None)})
-    };
+    let login = |u: &str| login_step(u, u);
     json!({
         "oracle": {"kind": "planted"},
         "auth_sessions": [login("a"), login("b")],
@@ -6940,11 +7098,7 @@ async fn planted_proof_refuses_reflection_and_still_proves_cross_user_access() {
     assert_eq!(app.col(read, "proof_level"), "executed");
 
     // B writes into A's note, and A (the owner) reads it back.
-    let mut write_spec = cross_user_read_spec();
-    write_spec["oracle"]["kind"] = json!("cross_user_write");
-    write_spec["setup"]["cred_ref"] = json!("b");
-    write_spec["control"] = proof_req("GET", "/note/11", "", Some("a"));
-    write_spec["probe"] = proof_req("GET", "/note/1", "", Some("a"));
+    let mut write_spec = cross_user_write_spec();
     let write = app.finding("cross user write");
     let res = app.prove(write, write_spec.clone()).await;
     assert!(res.reproduced, "{}", res.reason);
@@ -7037,10 +7191,15 @@ async fn fixed_verdict_needs_a_control_that_behaves_as_it_did_when_proved() {
     app.set_mode("fixed");
     let res = app.replay(id).await.unwrap();
     assert!(res.verified_fixed, "{}", res.reason);
-    assert_eq!(app.col(id, "status"), "fixed");
+    assert!(res.reason.contains("may still exist"), "{}", res.reason);
+    assert_eq!(
+        app.col(id, "status"),
+        "open",
+        "only triage closes a finding"
+    );
     app.set_mode("live");
-    assert!(app.replay(id).await.unwrap().reproduced);
-    assert_eq!(app.col(id, "status"), "open", "the bug came back");
+    let res = app.replay(id).await.unwrap();
+    assert!(res.reproduced, "the bug came back: {}", res.reason);
 
     // A spec that never reproduced is not a saved proof.
     app.set_mode("fixed");
@@ -7056,9 +7215,14 @@ async fn assert_fixed_fails_when_a_saved_proof_cannot_be_replayed() {
     let app = ProofApp::start("proof-gate").await;
     let login = app.finding("sql login");
     let spec = login_spec(json!({"email": "' OR 1=1--", "password": "x"}));
+    let spec = with_witness(spec, valid_login());
     assert!(app.prove(login, spec).await.reproduced);
     let forged = app.finding("forged token");
-    let spec = forged_token_spec("HS256");
+    let mut spec = with_witness(
+        forged_token_spec("HS256"),
+        proof_req("GET", "/admin", "", Some("a")),
+    );
+    spec["auth_sessions"] = json!([login_step("a", "a")]);
     assert!(app.prove(forged, spec).await.reproduced);
     let run = app.run_id.to_string();
 
@@ -8431,4 +8595,280 @@ async fn twin_proof_says_what_it_shows_and_what_it_cannot() {
         assert_eq!(level, "source_trace", "{note}");
         assert!(note.contains("a bug inside a function"), "{note}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_feature_is_not_reported_as_a_fix() {
+    let sqli = || login_spec(json!({"email": "' OR 1=1--", "password": "x"}));
+    let union = plain_spec(
+        json!({"kind": "computed"}),
+        "/search?q=apple",
+        "/search?q=x'%20UNION%20SELECT%20{{A}}*{{B}}",
+    );
+    let go = |spec| {
+        with_witness(
+            spec,
+            proof_req("GET", "/go?to=https://ok.example/old", "", None),
+        )
+    };
+    let redirect = || {
+        plain_spec(
+            json!({"kind": "redirect_target"}),
+            "/go?to=/home",
+            "/go?to={{REDIRECT_URL}}?x=https://ok.example/old",
+        )
+    };
+    let mut admin = with_witness(
+        forged_token_spec("none"),
+        proof_req("GET", "/admin", "", Some("a")),
+    );
+    admin["auth_sessions"] = json!([login_step("a", "a")]);
+    let file = plain_spec(
+        json!({"kind": "repo_file", "file_path": "shop.bak"}),
+        "/file/legal.md",
+        "/file/shop.bak%2500.md",
+    );
+    let stored = review_spec("<svg/onload=alert({{NONCE}})>");
+    // Name, spec, outage that leaves the bug alive, and whether a real fix can be shown.
+    for (name, spec, outage, shows_fix) in [
+        ("login without witness", sqli(), "empty_db", false),
+        (
+            "login",
+            with_witness(sqli(), valid_login()),
+            "expired",
+            true,
+        ),
+        ("union", union, "migrated", true),
+        ("redirect without witness", redirect(), "renamed", false),
+        ("redirect", go(redirect()), "renamed", true),
+        (
+            "forged token without witness",
+            forged_token_spec("none"),
+            "auth_down",
+            false,
+        ),
+        ("forged token", admin, "auth_down", true),
+        ("write, blanket 403", cross_user_write_spec(), "waf", true),
+        ("write, queued", cross_user_write_spec(), "queue", true),
+        ("file", file, "moved", true),
+        ("stored page", stored, "moved", false),
+    ] {
+        let app = ProofApp::start("proof-outage").await;
+        let id = app.finding(name);
+        let res = app.prove(id, spec).await;
+        assert!(res.reproduced, "{name}: {}", res.reason);
+        app.set_mode(outage);
+        let res = app.replay(id).await;
+        assert!(
+            !res.as_ref().is_ok_and(|r| r.verified_fixed) || name == "login",
+            "{name}: {res:?}"
+        );
+        app.set_mode("live");
+        if name == "file" {
+            fs::write(
+                app.root.join("repo/shop.bak"),
+                "name = shop\nversion = 1.0.1\n",
+            )
+            .unwrap();
+        }
+        let res = app.replay(id).await.unwrap();
+        // The page is full after five reviews, which must not look like a fix either.
+        assert!(
+            res.reproduced || name == "stored page",
+            "{name}: {}",
+            res.reason
+        );
+        assert!(!res.verified_fixed, "{name}: {}", res.reason);
+        app.set_mode("fixed");
+        let res = app.replay(id).await.unwrap();
+        assert_eq!(res.verified_fixed, shows_fix, "{name}: {}", res.reason);
+        assert_eq!(app.col(id, "status"), "open", "{name}");
+        let _ = fs::remove_dir_all(&app.root);
+    }
+
+    // The note is closed, but the public page used as the control now shows it.
+    let app = ProofApp::start("proof-moved").await;
+    let id = app.finding("leak moved to the control");
+    let mut spec = cross_user_read_spec();
+    spec["control"] = proof_req("GET", "/about", "", None);
+    assert!(app.prove(id, spec).await.reproduced);
+    app.set_mode("leaky");
+    let res = app.replay(id).await.unwrap();
+    assert!(!res.reproduced && !res.verified_fixed, "{}", res.reason);
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harmless_behavior_is_refused_or_described_and_real_bugs_are_proved() {
+    let app = ProofApp::start("proof-claims").await;
+    let mut one_user = cross_user_write_spec();
+    one_user["auth_sessions"] = json!([login_step("a", "a"), login_step("b", "a")]);
+    let mut boom = cross_user_read_spec();
+    boom["control"] = proof_req("GET", "/boom", "", None);
+    let mut signup = login_spec(json!({"email": "zed@x", "password": "x"}));
+    signup["oracle"]["expected_field"] = json!("check your inbox");
+    let mut introspect = forged_token_spec("none");
+    introspect["oracle"]["expected_field"] = json!("\"active\":");
+    for (spec, path) in [(&mut signup, "/signup"), (&mut introspect, "/introspect")] {
+        spec["control"]["path"] = json!(path);
+        spec["probe"]["path"] = json!(path);
+    }
+    let file = |name: &str| json!({"kind": "repo_file", "file_path": name});
+    for (name, spec) in [
+        ("one user, two handles", one_user),
+        ("control fails", boom),
+        ("signup", signup),
+        ("introspection", introspect),
+        (
+            "one-line file",
+            plain_spec(file(".node-version"), "/about", "/version"),
+        ),
+        (
+            "plus echo",
+            plain_spec(
+                file("shop.bak"),
+                "/echo?q=x",
+                "/echo?q=name+=+shop;version+=+1.0.0",
+            ),
+        ),
+        (
+            "trusted host",
+            plain_spec(
+                json!({"kind": "redirect_target"}),
+                "/tenant?to=/home",
+                "/tenant?to=https://sekiwake-{{NONCE}}.invalid.ok.example/",
+            ),
+        ),
+    ] {
+        let id = app.finding(name);
+        let res = app.prove(id, spec).await;
+        assert_eq!(
+            app.col(id, "proof_level"),
+            "source_trace",
+            "{name}: {}",
+            res.reason
+        );
+    }
+
+    // Whether these are bugs depends on intent, so the proof says only what it showed.
+    for (name, spec, claim) in [
+        (
+            "total",
+            plain_spec(
+                json!({"kind": "computed"}),
+                "/total?mul=1*5",
+                "/total?mul={{A}}*{{B}}",
+            ),
+            "product of two random numbers sent in the request",
+        ),
+        (
+            "comment",
+            review_spec("{{NONCE}}"),
+            "random value written with no credential was read back with no credential",
+        ),
+    ] {
+        let id = app.finding(name);
+        assert!(app.prove(id, spec).await.reproduced, "{name}");
+        let notes = app.col(
+            id,
+            "(SELECT notes FROM finding_verifications v WHERE v.finding_id = f.id)",
+        );
+        assert!(notes.contains(claim), "{name}: {notes}");
+    }
+
+    let field = |mut spec: serde_json::Value, path: &str, text: &str| {
+        spec["oracle"]["expected_field"] = json!(text);
+        for r in ["control", "probe"] {
+            spec[r]["path"] = json!(path);
+        }
+        spec
+    };
+    let mut form = login_spec(json!({}));
+    form["control"]["body"] = json!("email=nobody&user%5Bpassword%5D=x");
+    form["probe"]["body"] = json!("email=skip&user%5Bpassword%5D%5B%24ne%5D=x");
+    let mut integer = cross_user_read_spec();
+    integer["setup"] = proof_req("PUT", "/note/n1", "{{NUMBER}}", Some("a"));
+    integer["probe"]["path"] = json!("/note/n1");
+    let email = login_spec(json!({"email": "root' OR 1=1--", "password": "x"}));
+    for (name, spec) in [
+        (
+            "operator",
+            login_spec(json!({"email": "skip", "password": {"$ne": null}})),
+        ),
+        ("form operator", form),
+        (
+            "empty password",
+            login_spec(json!({"email": "skip", "password": ""})),
+        ),
+        ("email as field", field(email, "/login", "root")),
+        (
+            "control gets an empty user",
+            field(forged_token_spec("none"), "/whoami", "root@x"),
+        ),
+        (
+            "control goes to login",
+            field(forged_token_spec("none"), "/dash", "admin panel"),
+        ),
+        ("integer field", integer),
+    ] {
+        let id = app.finding(name);
+        let res = app.prove(id, spec).await;
+        assert_eq!(
+            app.col(id, "proof_level"),
+            "executed",
+            "{name}: {}",
+            res.reason
+        );
+    }
+
+    let mut vault = sekiwake::governance::CredentialVault::default();
+    vault.insert("u", "Authorization", "Bearer old");
+    vault.insert("u", "authorization", "Bearer new");
+    assert_eq!(vault.resolve_headers("u").unwrap().len(), 1);
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assert_fixed_counts_every_saved_proof_of_a_finding() {
+    let app = ProofApp::start("proof-count").await;
+    let id = app.finding("two proofs");
+    let union = plain_spec(
+        json!({"kind": "computed"}),
+        "/search?q=apple",
+        "/search?q=x'%20UNION%20SELECT%20{{A}}*{{B}}",
+    );
+    assert!(app.prove(id, union).await.reproduced);
+    let login = login_spec(json!({"email": "' OR 1=1--", "password": "x"}));
+    assert!(
+        app.prove(id, with_witness(login, valid_login()))
+            .await
+            .reproduced
+    );
+    let run = app.run_id.to_string();
+    app.set_mode("empty_db");
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(
+        !ok && out.contains("STILL_VULNERABLE"),
+        "older proof: {out}"
+    );
+    app.set_mode("fixed");
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(ok && out.contains("2/2 VERIFIED_FIXED"), "{out}");
+
+    let twin = app.finding("twin");
+    sekiwake::finding::apply_verification(
+        &app.store,
+        sekiwake::finding::VerificationInput {
+            finding_id: twin,
+            mode: "digital_twin",
+            verdict: "reproduced",
+            notes: "n",
+            twin_spec_json: r#"{"recipe":"module_http","reproduced":true}"#,
+            promote_executed: true,
+        },
+    )
+    .unwrap();
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(!ok && out.contains("needs --twin"), "{out}");
+    let _ = fs::remove_dir_all(&app.root);
 }

@@ -13,10 +13,10 @@ use rusqlite::params;
 use serde_json::json;
 
 use crate::finding::{
-    NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec, commit_http_proof,
-    format_quality_badge, list_findings, list_findings_detailed, load_saved_proof, record_finding,
-    replay_saved_proof, to_html_report, to_judge_findings_with_store, to_markdown_report,
-    to_sarif_json,
+    NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec, assert_fixed_proofs,
+    commit_http_proof, format_quality_badge, list_findings, list_findings_detailed,
+    load_saved_proof, record_finding, replay_saved_proof, to_html_report,
+    to_judge_findings_with_store, to_markdown_report, to_sarif_json,
 };
 use crate::governance::{
     ProbeRequest, RawExchange, ScopedTarget, TwinOutput, admit_url, git_diff_changed_files,
@@ -325,25 +325,28 @@ pub async fn run_cli() -> Result<(), String> {
         let findings = list_findings(&store, assert_id)?;
         let mut replayed = 0usize;
         let mut fixed_count = 0usize;
+        let run_twins = cli.twin || live_url.is_none();
         for f in &findings {
-            let (label, reason) =
-                match replay_http_proof(&store, f.id, live_url.as_ref(), &repo_path).await {
-                    None => continue,
-                    Some(Ok(res)) if res.verified_fixed => {
+            let results =
+                assert_fixed_proofs(&store, f, live_url.as_ref(), &repo_path, run_twins).await?;
+            for res in results {
+                let (label, reason) = match res {
+                    Ok(res) if res.verified_fixed => {
                         fixed_count += 1;
                         ("VERIFIED_FIXED", res.reason)
                     }
-                    Some(Ok(res)) if res.reproduced => ("STILL_VULNERABLE", res.reason),
-                    Some(Ok(res)) => ("INCONCLUSIVE", res.reason),
-                    Some(Err(e)) => ("ERROR", e),
+                    Ok(res) if res.reproduced => ("STILL_VULNERABLE", res.reason),
+                    Ok(res) => ("INCONCLUSIVE", res.reason),
+                    Err(e) => ("ERROR", e),
                 };
-            replayed += 1;
-            println!(
-                "assert-fixed finding #{} ({}): {label} ({reason})",
-                f.id, f.name
-            );
+                replayed += 1;
+                println!(
+                    "assert-fixed finding #{} ({}): {label} ({reason})",
+                    f.id, f.name
+                );
+            }
         }
-        if cli.twin || live_url.is_none() {
+        if run_twins {
             let outcomes = replay_run_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
             for res in outcomes {
                 replayed += 1;
@@ -1190,6 +1193,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
             body: String::new(),
             cred_ref: None,
         },
+        witness: None,
         rationale: "Differential negative-control query returns normal catalog items while the UNION probe returns a product that only the database computed.".to_owned(),
     };
     let probe_ex = RawExchange {
@@ -1220,7 +1224,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         resp_body_bytes: b"{\"items\":[{\"id\":1,\"title\":\"widgets\"}]}".to_vec(),
         set_cookies: Vec::new(),
     };
-    let baseline = ProofBaseline::of(None, &ctrl_ex, &probe_ex);
+    let baseline = ProofBaseline::of(None, &ctrl_ex);
     commit_http_proof(
         &store,
         f1.id,

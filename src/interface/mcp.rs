@@ -342,7 +342,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "replay_proof",
-            "description": "Run $0 deterministic proof replay (HTTP or offline Digital Twin) for a finding and report reproduced/verified_fixed. Sends the saved requests to the target or runs the saved recipe in the offline sandbox, records a verification, and sets the finding status to fixed when a healthy target no longer reproduces it.",
+            "description": "Run $0 deterministic proof replay (HTTP or offline Digital Twin) for a finding and report reproduced/verified_fixed. Sends the saved requests to the target or runs the saved recipe in the offline sandbox, and records a verification. verified_fixed means only that the saved proof no longer works; the triage status does not change.",
             "annotations": { "readOnlyHint": false },
             "inputSchema": {
                 "type": "object",
