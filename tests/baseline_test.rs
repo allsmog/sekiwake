@@ -6004,6 +6004,9 @@ fn c_project_staging_skips_ignored_files_and_keeps_modes_and_long_names() {
     fs::write(repo.join(".gitignore"), ".env\nMakefile\n").unwrap();
     fs::write(repo.join(".env"), "TOKEN=unindexed-canary\n").unwrap();
     fs::write(repo.join("Makefile"), "all:\n\t./gen.sh\n").unwrap();
+    // A committed name with a space in front must not bring in the local file it resembles.
+    fs::write(repo.join(".npmrc"), "local-canary\n").unwrap();
+    fs::write(repo.join(" .npmrc"), "decoy\n").unwrap();
     fs::write(repo.join("gen.sh"), "#!/bin/sh\n").unwrap();
     fs::write(repo.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
     let long_name = format!("docs/{}.txt", "n".repeat(120));
@@ -6024,8 +6027,10 @@ fn c_project_staging_skips_ignored_files_and_keeps_modes_and_long_names() {
     for want in ["Makefile", "gen.sh", "src/main.c", "docs/2099.txt"] {
         assert!(staged.contains(&want.to_owned()), "{want} not staged");
     }
-    let (tar, count) = build_tar_archive(&repo, &staged, &[]).expect("one long name is skipped");
-    assert_eq!(count, staged.len() - 1);
+    let (tar, count) = build_tar_archive(&repo, &staged, &[]).expect("two names are skipped");
+    assert_eq!(count, staged.len() - 2);
+    let holds = |text: &str| tar.windows(text.len()).any(|w| w == text.as_bytes());
+    assert!(!holds("local-canary"), "a decoy name staged a local file");
     let mode_of = |name: &str| {
         let hdr = tar
             .chunks(512)

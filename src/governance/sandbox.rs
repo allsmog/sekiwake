@@ -168,8 +168,10 @@ fn staged_mode(meta: &fs::Metadata) -> u32 {
 }
 
 fn normalize_tar_path(raw: &str) -> Result<String, String> {
-    let cleaned = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    let cleaned = raw.trim_start_matches("./").trim_start_matches('/');
+    // Trimming a name such as ` .env` would open another file, one that may be kept out.
     if cleaned.is_empty()
+        || cleaned.trim() != cleaned
         || cleaned.contains('\\')
         || cleaned.contains('\0')
         || cleaned.split('/').any(|seg| seg == ".." || seg.is_empty())
