@@ -27,7 +27,7 @@ use crate::finding::{FindingRecord, list_findings};
 use crate::governance::ScopedTarget;
 use crate::investigation::live_verifier::run_live_url_verification;
 use crate::investigation::planner::run_planner_round;
-use crate::investigation::repo::{finish_run, init_run_graph};
+use crate::investigation::repo::{RunHeartbeat, finish_run, init_run_graph};
 use crate::investigation::sweep::run_extract_sweep;
 use crate::investigation::threat_model::run_threat_model;
 use crate::investigation::variant::run_variant_analysis;
@@ -156,6 +156,7 @@ pub async fn run_review_with_diff(
         &cfg.provider_name,
         cfg.limit_turns,
     )?;
+    let _heartbeat = RunHeartbeat::start(store, run_id, goal_node_id);
 
     let initial_cov = coverage_counts(store, indexed.target_id, run_id)?;
     update_live(&cfg.live, |s| {

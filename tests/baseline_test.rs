@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use strands::ContentBlock;
+use strands::models::Model;
 use strands::testing::MockTurn;
 use strands::types::ToolUseBlock;
+use strands::{ContentBlock, Usage};
 
 use sekiwake::finding::to_judge_findings;
 use sekiwake::governance::confine_path;
@@ -4443,5 +4444,304 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
     assert!(html_cli.status.success());
     assert_eq!(String::from_utf8_lossy(&html_cli.stdout), html);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn durability_review_config(repo: PathBuf, model: std::sync::Arc<dyn Model>) -> RunConfig {
+    RunConfig {
+        repo_root: repo,
+        goal: "durability".to_owned(),
+        model_id: "claude-haiku-5-5".to_owned(),
+        provider_name: "anthropic".to_owned(),
+        model,
+        planner_model: None,
+        threat_model: ThreatModelMode::None,
+        enable_sweep: false,
+        enable_variant_analysis: false,
+        max_parallel_workers: 1,
+        limit_turns: 16,
+        budget: RunBudget::default(),
+        live_url: None,
+        twin: None,
+        live: None,
+    }
+}
+
+/// One planned intent whose worker records a finding and then never gets its next answer.
+fn durability_stalled_model() -> std::sync::Arc<dyn Model> {
+    fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({"summary": "Audit app", "scope_paths": "src/app.js", "rationale": "sink"}),
+        ))])
+        .with_usage(Usage::new(1000, 100, 1100)),
+        MockTurn::content(["Dispatched."]).with_usage(Usage::new(500, 20, 520)),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "record_finding",
+            "w1",
+            json!({
+                "vuln_class": "code_injection", "name": "eval on query", "severity": "high",
+                "file_path": "src/app.js", "line_start": 1, "line_end": 1,
+                "counterevidence": "Checked src/app.js; no guard.",
+                "summary": "req.query.x reaches eval", "report_md": "req.query.x reaches eval"
+            }),
+        ))]),
+        MockTurn::content(["Done."]).with_delay(Duration::from_secs(120)),
+    ])
+}
+
+fn durability_repo(root: &std::path::Path) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.js"), "eval(req.query.x);\n").unwrap();
+    repo
+}
+
+fn durability_sql(store: &Store, sql: &str) -> String {
+    store
+        .with_conn(|c| {
+            c.query_row(sql, [], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap()
+}
+
+const RUN_ROW: &str = "SELECT status || '|' || input_tokens || '|' || output_tokens || '|' || (finished_at IS NOT NULL) FROM runs WHERE id = 1";
+const INTENT_STATE: &str = "SELECT state FROM exploration_nodes WHERE kind = 'intent'";
+
+#[test]
+fn killed_run_keeps_its_usage_and_is_settled_once_its_heartbeat_is_stale() {
+    const CHILD_DIR: &str = "SEKIWAKE_TEST_KILLED_RUN_DIR";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // The test binary starts itself again so that a real process can be killed mid-run.
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let root = PathBuf::from(dir);
+        let store = Store::open(&root.join("data")).unwrap();
+        let cfg = durability_review_config(root.join("repo"), durability_stalled_model());
+        let _ = runtime.block_on(run_review(&store, cfg));
+        return;
+    }
+
+    let root = temp_dir("killed-run");
+    durability_repo(&root);
+    let data = root.join("data");
+    let store = Store::open(&data).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "killed_run_keeps_its_usage_and_is_settled_once_its_heartbeat_is_stale",
+        ])
+        .env(CHILD_DIR, &root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while durability_sql(&store, "SELECT CAST(COUNT(*) AS TEXT) FROM findings") == "0" {
+        assert!(std::time::Instant::now() < deadline, "child never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Another command opening the same data directory leaves the live run alone.
+    let live = Store::open(&data).unwrap();
+    assert_eq!(durability_sql(&live, RUN_ROW), "running|1500|120|0");
+    assert_eq!(durability_sql(&live, INTENT_STATE), "running");
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    store
+        .with_conn(|c| {
+            c.execute_batch("UPDATE exploration_nodes SET last_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes') WHERE kind = 'goal'")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let settled = Store::open(&data).unwrap();
+    assert_eq!(durability_sql(&settled, RUN_ROW), "stopped|1500|120|1");
+    assert_eq!(durability_sql(&settled, INTENT_STATE), "stopped");
+    let reason = durability_sql(&settled, "SELECT stop_reason FROM runs");
+    assert!(reason.contains("interrupted"), "reason: {reason}");
+    assert_eq!(
+        sekiwake::finding::list_findings(&settled, 1).unwrap().len(),
+        1
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancelled_run_is_settled_at_once_and_a_crashed_worker_leaves_no_running_intent() {
+    let root = temp_dir("cancelled-run");
+    let repo = durability_repo(&root);
+
+    // Quitting the terminal UI drops the review future.
+    let store = Store::open(&root.join("cancelled")).unwrap();
+    let cfg = durability_review_config(repo.clone(), durability_stalled_model());
+    let finding_saved = async {
+        while durability_sql(&store, "SELECT CAST(COUNT(*) AS TEXT) FROM findings") == "0" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _ = run_review(&store, cfg) => panic!("the stalled review finished"),
+        _ = finding_saved => {}
+    }
+    assert_eq!(durability_sql(&store, RUN_ROW), "stopped|1500|120|1");
+    assert_eq!(durability_sql(&store, INTENT_STATE), "stopped");
+
+    // A worker task that panics must not leave its intent running in a finished run.
+    let store = Store::open(&root.join("crashed")).unwrap();
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            "p1",
+            json!({"summary": "Audit app", "scope_paths": "src/app.js", "rationale": "sink"}),
+        ))]),
+        MockTurn::content(["Dispatched."]),
+        MockTurn::error(|| panic!("worker crash")),
+    ]);
+    run_review(&store, durability_review_config(repo, model))
+        .await
+        .unwrap();
+    assert_ne!(durability_sql(&store, "SELECT status FROM runs"), "running");
+    assert_eq!(durability_sql(&store, INTENT_STATE), "stopped");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn run_records_the_target_commit_and_is_created_whole_or_not_at_all() {
+    let root = temp_dir("run-commit");
+    let repo = durability_repo(&root);
+    let finish = || {
+        fake_model([MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "p1",
+            json!({"reason": "done"}),
+        ))])])
+    };
+    let (loose, packed) = ("a1".repeat(20), "b2".repeat(20));
+
+    // A plain checkout, a linked worktree with packed refs, a detached HEAD, and a HEAD
+    // that points outside refs/ (the target is untrusted, so nothing else is recorded).
+    let git = repo.join(".git");
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("refs/heads/main"), format!("{loose}\n")).unwrap();
+    fs::write(
+        git.join("packed-refs"),
+        format!("# pack-refs with: peeled\n{packed} refs/heads/topic\n"),
+    )
+    .unwrap();
+    let linked = root.join("linked");
+    fs::create_dir_all(git.join("worktrees/linked")).unwrap();
+    fs::write(git.join("worktrees/linked/commondir"), "../..\n").unwrap();
+    fs::write(git.join("worktrees/linked/HEAD"), "ref: refs/heads/topic\n").unwrap();
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(linked.join("app.js"), "eval(x);\n").unwrap();
+    fs::write(
+        linked.join(".git"),
+        "gitdir: ../repo/.git/worktrees/linked\n",
+    )
+    .unwrap();
+    fs::write(root.join("secret"), &loose).unwrap();
+
+    let store = Store::open(&root.join("data")).unwrap();
+    for (head, target, expected) in [
+        ("ref: refs/heads/main\n", &repo, loose.as_str()),
+        ("ref: refs/heads/main\n", &linked, packed.as_str()),
+        (packed.as_str(), &repo, packed.as_str()),
+        ("ref: refs/../../../secret\n", &repo, ""),
+    ] {
+        fs::write(git.join("HEAD"), head).unwrap();
+        run_review(&store, durability_review_config(target.clone(), finish()))
+            .await
+            .unwrap();
+        assert_eq!(
+            durability_sql(
+                &store,
+                "SELECT commit_sha FROM runs ORDER BY id DESC LIMIT 1"
+            ),
+            expected,
+            "HEAD {head:?} of {}",
+            target.display()
+        );
+    }
+
+    // A failure half way through creating a run leaves no run behind.
+    let store = Store::open(&root.join("faulty")).unwrap();
+    store
+        .with_conn(|c| {
+            c.execute_batch("CREATE TRIGGER t BEFORE INSERT ON exploration_edges BEGIN SELECT RAISE(ABORT, 'injected fault'); END;")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let err = run_review(&store, durability_review_config(repo, finish()))
+        .await
+        .unwrap_err();
+    assert!(err.contains("injected fault"), "{err}");
+    assert_eq!(
+        durability_sql(&store, "SELECT CAST(COUNT(*) AS TEXT) FROM runs"),
+        "0"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v0_2_0_database_upgrades_with_its_data_and_real_upgrade_errors_are_reported() {
+    let root = temp_dir("db-upgrade");
+    let raw = |dir: &str, sql: &str| {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        let conn = rusqlite::Connection::open(root.join(dir).join("sekiwake.db")).unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    let version = |store: &Store| {
+        durability_sql(
+            store,
+            "SELECT CAST(user_version AS TEXT) FROM pragma_user_version",
+        )
+    };
+
+    // migrations/0001_init.sql is the schema v0.1.0 and v0.2.0 shipped, with user_version 0.
+    // Run 1 died days ago; run 2 has fresh activity, so a v0.2.0 process may still own it.
+    raw(
+        "released",
+        &format!(
+            "{}
+             INSERT INTO targets(name, repo_path) VALUES ('t', '/tmp/t');
+             INSERT INTO runs(target_id, goal, model, provider, created_at) VALUES (1, 'dead', 'm', 'p', '2026-01-01T00:00:00.000Z');
+             INSERT INTO runs(target_id, goal, model, provider, created_at) VALUES (1, 'live', 'm', 'p', '2026-01-01T00:00:00.000Z');
+             INSERT INTO activity(run_id, kind) VALUES (2, 'tool_use');
+             INSERT INTO findings(run_id, vuln_class, name, severity, summary) VALUES (1, 'xss', 'kept', 'high', 's');",
+            include_str!("../migrations/0001_init.sql")
+        ),
+    );
+    for _ in 0..2 {
+        let store = Store::open(&root.join("released")).unwrap();
+        assert_eq!(version(&store), "1");
+        assert_eq!(durability_sql(&store, "SELECT name FROM findings"), "kept");
+        assert_eq!(
+            durability_sql(
+                &store,
+                "SELECT group_concat(goal || '=' || status) FROM runs"
+            ),
+            "dead=stopped,live=running"
+        );
+    }
+
+    // An upgrade that cannot be applied is an error and changes nothing.
+    raw("broken", "CREATE VIEW runs AS SELECT 1 AS id;");
+    let err = Store::open(&root.join("broken")).err().unwrap();
+    assert!(err.contains("cannot upgrade database"), "{err}");
+    let conn = rusqlite::Connection::open(root.join("broken/sekiwake.db")).unwrap();
+    let left: (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(left, (0, 0));
+
+    // A database from a later release is refused instead of being misread.
+    raw("later", "PRAGMA user_version = 99;");
+    let err = Store::open(&root.join("later")).err().unwrap();
+    assert!(err.contains("update sekiwake"), "{err}");
     let _ = fs::remove_dir_all(&root);
 }
