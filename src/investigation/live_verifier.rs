@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::finding::{
@@ -11,11 +10,11 @@ use crate::finding::{
     extract_session_credentials, populate_jwt_session,
 };
 use crate::governance::{CredentialVault, ProbeRequest, ScopedTarget, frame_untrusted, send_probe};
-use crate::investigation::budget::BudgetTracker;
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, run_text_search,
 };
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -459,12 +458,12 @@ pub struct LiveVerifySummary {
 }
 
 /// Runs Phase-1 loopback `--url` executed-proof verification over eligible
-/// `source_trace` findings from a run, bounded by `BudgetTracker`.
+/// `source_trace` findings from a run, bounded by the run's shared budget.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_live_url_verification(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -473,7 +472,6 @@ pub(crate) async fn run_live_url_verification(
     goal_node_id: i64,
     target: &ScopedTarget,
     findings: &[FindingRecord],
-    budget: &mut BudgetTracker,
 ) -> Result<LiveVerifySummary, String> {
     let mut summary = LiveVerifySummary::default();
 
@@ -504,7 +502,7 @@ pub(crate) async fn run_live_url_verification(
     }
 
     for f in eligible.into_iter().take(MAX_LIVE_FINDINGS_PER_RUN) {
-        if budget.can_dispatch_work().is_err() {
+        if model.budget().can_dispatch_work().is_err() {
             break;
         }
         summary.attempted += 1;
@@ -530,12 +528,13 @@ pub(crate) async fn run_live_url_verification(
 
         let worker_name = format!("live-verify-{}", f.id);
         let mut agent = Agent::builder()
-            .model(model.clone())
+            .model(model.model())
             .printer(false)
             .system_prompt(LIVE_VERIFIER_SYSTEM_PROMPT)
             .tools(tools_impl.tools())
             .build()
             .map_err(|e| format!("cannot build live verifier agent: {e}"))?;
+        let meter = model.attach(&mut agent);
         attach_activity_hooks(&mut agent, store, live, run_id, goal_node_id, &worker_name);
         attach_fail_loop_guard(&mut agent);
 
@@ -563,10 +562,9 @@ pub(crate) async fn run_live_url_verification(
         };
         let res = agent.invoke_with(prompt, opts).await;
         let _ = agent.shutdown().await;
-        if let Ok(r) = res {
-            let u = extract_usage(&r);
+        let u = meter.usage();
+        if res.is_ok() || u.total() > 0 {
             summary.usage.add(u);
-            budget.record(u);
             let _ = log_activity_with_usage(
                 store,
                 run_id,
@@ -575,7 +573,7 @@ pub(crate) async fn run_live_url_verification(
                 "live_verify_stop",
                 "",
                 "",
-                false,
+                res.is_err(),
                 &format!(
                     "finding={} proved={}",
                     f.id,

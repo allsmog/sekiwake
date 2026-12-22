@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions};
 
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::confine_path;
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::sweep::{CandidateBug, parse_json_loose};
 use crate::investigation::tools_common::extract_usage;
@@ -79,7 +79,7 @@ Return ONLY valid JSON:
 pub(crate) async fn run_variant_analysis(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -113,11 +113,12 @@ pub(crate) async fn run_variant_analysis(
     }
 
     let mut agent = Agent::builder()
-        .model(model.clone())
+        .model(model.model())
         .printer(false)
         .system_prompt(VARIANT_SYSTEM_PROMPT)
         .build()
         .map_err(|e| format!("cannot build variant agent: {e}"))?;
+    model.attach(&mut agent);
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {
             turns: Some(1),

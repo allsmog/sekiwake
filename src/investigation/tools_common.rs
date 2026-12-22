@@ -8,6 +8,7 @@ use strands::types::ToolResultContent;
 use strands::{Agent, AgentResult};
 
 use crate::governance::{confine_path, frame_untrusted};
+use crate::investigation::budget::split_usage;
 use crate::investigation::repo::log_activity;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -23,12 +24,7 @@ const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) fn extract_usage(res: &AgentResult) -> TokenUsage {
     res.metrics()
-        .map(|m| TokenUsage {
-            input_tokens: m.accumulated_usage.input_tokens,
-            output_tokens: m.accumulated_usage.output_tokens,
-            cache_read_tokens: m.accumulated_usage.cache_read_input_tokens.unwrap_or(0),
-            cache_write_tokens: m.accumulated_usage.cache_write_input_tokens.unwrap_or(0),
-        })
+        .map(|m| split_usage(&m.accumulated_usage))
         .unwrap_or_default()
 }
 

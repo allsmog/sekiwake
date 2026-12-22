@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use strands::models::Model;
 use tokio::sync::Semaphore;
 
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{insert_intent, log_step_error};
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::worker::run_worker;
@@ -22,7 +22,7 @@ const MAX_VERIFIER_BATCHES: usize = 10;
 pub(crate) async fn verify_candidates(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -143,6 +143,7 @@ pub(crate) async fn verify_candidates(
         let w_name = format!("verify-{batch_prefix}-{}", idx + 1);
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
+            w_model.budget().can_dispatch_work()?;
             run_worker(
                 &w_store, &w_repo, w_model, &w_files, w_symbols, &w_nonce, &w_live, run_id,
                 target_id, intent, &w_name, 7,

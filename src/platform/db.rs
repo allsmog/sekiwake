@@ -11,13 +11,14 @@ const INIT_SQL: &str = include_str!("../../migrations/0001_init.sql");
 /// Ordered schema upgrades applied after `INIT_SQL`. `PRAGMA user_version` counts the
 /// steps a database already has, so only ever append here. A CHECK list cannot be
 /// altered in place: its step has to rebuild the table (foreign keys are off meanwhile).
-const UPGRADES: &[fn(&Connection) -> rusqlite::Result<()>] = &[add_run_cache_columns];
+const UPGRADES: &[fn(&Connection) -> rusqlite::Result<()>] =
+    &[add_run_cache_columns, add_run_cost_column];
 
 /// `stop_reason` of a run whose process ended before the run finished.
-pub(crate) const INTERRUPTED_REASON: &str = "interrupted: the process ended before this run finished; token counts cover completed steps only";
+pub(crate) const INTERRUPTED_REASON: &str = "interrupted: the process ended before this run finished; token counts cover finished model calls only";
 
 /// Shared SQLite database handle and content-addressed blob root.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     blob_root: PathBuf,
@@ -148,6 +149,11 @@ fn add_run_cache_columns(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     Ok(())
+}
+
+/// NULL means the cost is unknown: an older run, or a model with no verified price.
+fn add_run_cost_column(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("ALTER TABLE runs ADD COLUMN cost_usd REAL")
 }
 
 /// Settles runs whose process is gone. A live run renews `last_heartbeat_at` on its goal

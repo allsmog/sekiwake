@@ -21,8 +21,8 @@ use crate::governance::{
     ProbeRequest, RawExchange, TwinOutput, admit_url, git_diff_changed_files, has_local_image,
 };
 use crate::investigation::{
-    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, LiveHandle,
-    LiveState, RunBudget, RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig,
+    DEFAULT_LIMIT_TURNS, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
+    LiveHandle, LiveState, RunBudget, RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig,
     commit_twin_proof, default_goal, replay_run_twins, run_review_with_diff, stop_run,
     verify_existing_run_live, verify_existing_run_twin,
 };
@@ -76,8 +76,8 @@ struct Cli {
     #[arg(long, default_value_t = 4)]
     workers: usize,
 
-    /// Maximum total turns across planner and workers for this run.
-    #[arg(long, default_value_t = 60)]
+    /// Maximum model turns for the whole run, shared by every phase.
+    #[arg(long, default_value_t = DEFAULT_LIMIT_TURNS)]
     limit: u64,
 
     /// Optional hard token budget across the run (holds a 5% wrap-up reserve).
@@ -85,7 +85,7 @@ struct Cli {
     max_tokens: Option<u64>,
 
     /// Optional hard estimated USD spend cap across the run (holds a 5% wrap-up reserve).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     max_cost: Option<f64>,
 
     /// Optional loopback target URL (e.g. http://127.0.0.1:3000) for Phase-1 executed-proof verification.
@@ -276,9 +276,14 @@ pub async fn run_cli() -> Result<(), String> {
     }
 
     let budget = RunBudget {
+        max_turns: Some(cli.limit),
         max_tokens: cli.max_tokens,
         max_cost_usd: cli.max_cost,
     };
+    budget.validate(&[
+        &cli.model,
+        cli.planner_model.as_deref().unwrap_or(&cli.model),
+    ])?;
 
     let twin_cfg = TwinVerifyConfig {
         c_image: cli.twin_c_image,
@@ -686,7 +691,7 @@ pub async fn run_cli() -> Result<(), String> {
 
     if cli.sarif {
         eprintln!(
-            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | stop: {}",
+            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
             summary.run_id,
             summary.indexed_files,
             summary.coverage.entry_points_audited,
@@ -696,6 +701,7 @@ pub async fn run_cli() -> Result<(), String> {
             summary.usage.output_tokens,
             summary.usage.cache_read_tokens,
             summary.usage.cache_write_tokens,
+            summary.spend,
             summary.stop_reason
         );
         let detailed = list_findings_detailed(&store, summary.run_id)?;
@@ -708,7 +714,7 @@ pub async fn run_cli() -> Result<(), String> {
 
     if cli.json {
         eprintln!(
-            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | stop: {}",
+            "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
             summary.run_id,
             summary.indexed_files,
             summary.coverage.entry_points_audited,
@@ -718,6 +724,7 @@ pub async fn run_cli() -> Result<(), String> {
             summary.usage.output_tokens,
             summary.usage.cache_read_tokens,
             summary.usage.cache_write_tokens,
+            summary.spend,
             summary.stop_reason
         );
         let judge_rows = to_judge_findings_with_store(&store, &summary.findings);
@@ -728,7 +735,7 @@ pub async fn run_cli() -> Result<(), String> {
     }
 
     println!(
-        "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | stop: {}",
+        "run #{} | files: {} | surfaces: {}/{} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
         summary.run_id,
         summary.indexed_files,
         summary.coverage.entry_points_audited,
@@ -738,6 +745,7 @@ pub async fn run_cli() -> Result<(), String> {
         summary.usage.output_tokens,
         summary.usage.cache_read_tokens,
         summary.usage.cache_write_tokens,
+        summary.spend,
         summary.stop_reason
     );
     let detailed = list_findings_detailed(&store, summary.run_id)?;

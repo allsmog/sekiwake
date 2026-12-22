@@ -4,14 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions};
 use tokio::sync::Semaphore;
 
 use crate::governance::{confine_path, frame_untrusted};
-use crate::investigation::repo::{
-    build_graph_overview, log_activity, log_activity_with_usage, log_step_error,
-};
+use crate::investigation::budget::MeteredModel;
+use crate::investigation::repo::{build_graph_overview, log_activity_with_usage, log_step_error};
 use crate::investigation::tools_common::extract_usage;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -116,7 +114,6 @@ If no clear missing-guard outliers exist, return {\"candidates\": []}.";
 pub(crate) struct SweepOutcome {
     pub candidates: Vec<CandidateBug>,
     pub files_swept: usize,
-    pub usage: TokenUsage,
 }
 
 /// Runs a single-shot parallel file-extract pass over unread primary code files,
@@ -125,7 +122,7 @@ pub(crate) struct SweepOutcome {
 pub(crate) async fn run_extract_sweep(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     symbols: &SymbolIndex,
     submodules: &[String],
     nonce: &str,
@@ -147,7 +144,6 @@ pub(crate) async fn run_extract_sweep(
         return Ok(SweepOutcome {
             candidates: Vec::new(),
             files_swept: 0,
-            usage: TokenUsage::default(),
         });
     }
 
@@ -172,7 +168,10 @@ pub(crate) async fn run_extract_sweep(
         let b_store = store.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
-            let res = run_single_shot_extract(b_model, &b_card, &batch.framed_body).await;
+            b_model.budget().can_dispatch_work()?;
+            let (res, batch_usage) = run_single_shot_extract(b_model, &b_card, &batch.framed_body)
+                .await
+                .inspect_err(|e| log_step_error(&b_store, run_id, goal_node_id, "sweep", e))?;
             // Durable queue: mark files audited ONLY when extraction succeeded and parsed cleanly.
             if res.is_ok() {
                 for fp in &batch.files {
@@ -183,7 +182,6 @@ pub(crate) async fn run_extract_sweep(
                 Ok(_) => batch.files.join(", "),
                 Err(err) => format!("{err}; not swept: {}", batch.files.join(", ")),
             };
-            let batch_usage = res.as_ref().map(|(_, u)| *u).unwrap_or_default();
             let _ = log_activity_with_usage(
                 &b_store,
                 run_id,
@@ -200,7 +198,6 @@ pub(crate) async fn run_extract_sweep(
         }));
     }
 
-    let mut total_usage = TokenUsage::default();
     let mut all_handlers: Vec<ExtractedHandler> = Vec::new();
     let mut candidates: Vec<CandidateBug> = Vec::new();
     for h in handles {
@@ -208,8 +205,7 @@ pub(crate) async fn run_extract_sweep(
         if let Err(err) = &joined {
             log_step_error(store, run_id, goal_node_id, "sweep", &err.to_string());
         }
-        if let Ok(Ok((parsed, u))) = joined {
-            total_usage.add(u);
+        if let Ok(Ok(parsed)) = joined {
             all_handlers.extend(parsed.handlers);
             for c in parsed.candidates {
                 if !c.file_path.trim().is_empty() && !c.name.trim().is_empty() {
@@ -230,7 +226,7 @@ pub(crate) async fn run_extract_sweep(
     }
 
     // Contrastive Missing-Guard Matrix pass grouped by top-level directory.
-    let (outlier_cands, outlier_usage) = run_outlier_matrix(
+    let outlier_cands = run_outlier_matrix(
         store,
         run_id,
         goal_node_id,
@@ -240,13 +236,11 @@ pub(crate) async fn run_extract_sweep(
         max_workers,
     )
     .await;
-    total_usage.add(outlier_usage);
     candidates.extend(outlier_cands);
 
     Ok(SweepOutcome {
         candidates,
         files_swept: total_files,
-        usage: total_usage,
     })
 }
 
@@ -360,17 +354,18 @@ fn build_context_card(
 }
 
 async fn run_single_shot_extract(
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     context_card: &str,
     framed_files: &str,
-) -> Result<(ExtractResponse, TokenUsage), String> {
+) -> Result<(Result<ExtractResponse, String>, TokenUsage), String> {
     let sys = format!("{EXTRACT_SYSTEM_PROMPT}\n\n{context_card}");
     let mut agent = Agent::builder()
-        .model(model)
+        .model(model.model())
         .printer(false)
         .system_prompt(sys)
         .build()
         .map_err(|e| format!("cannot build sweep agent: {e}"))?;
+    let meter = model.attach(&mut agent);
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {
             turns: Some(1),
@@ -387,22 +382,23 @@ async fn run_single_shot_extract(
         )
         .await;
     let _ = agent.shutdown().await;
-    let agent_res = res.map_err(|e| format!("sweep extract failed: {e}"))?;
-    let usage = extract_usage(&agent_res);
-    let parsed: ExtractResponse = parse_json_loose(&agent_res.to_string())
-        .ok_or_else(|| "sweep extract returned unparseable JSON".to_owned())?;
-    Ok((parsed, usage))
+    let parsed = match res {
+        Ok(agent_res) => parse_json_loose(&agent_res.to_string())
+            .ok_or_else(|| "sweep extract returned unparseable JSON".to_owned()),
+        Err(e) => Err(format!("sweep extract failed: {e}")),
+    };
+    Ok((parsed, meter.usage()))
 }
 
 async fn run_outlier_matrix(
     store: &Store,
     run_id: i64,
     goal_node_id: i64,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     context_card: &str,
     handlers: &[ExtractedHandler],
     max_workers: usize,
-) -> (Vec<CandidateBug>, TokenUsage) {
+) -> Vec<CandidateBug> {
     let mut clusters: BTreeMap<String, Vec<&ExtractedHandler>> = BTreeMap::new();
     for h in handlers {
         if h.file.trim().is_empty() {
@@ -448,15 +444,19 @@ async fn run_outlier_matrix(
         let c_store = store.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
+            if c_model.budget().can_dispatch_work().is_err() {
+                return Vec::new();
+            }
             let sys = format!("{OUTLIER_SYSTEM_PROMPT}\n\n{c_card}");
             let Ok(mut agent) = Agent::builder()
-                .model(c_model)
+                .model(c_model.model())
                 .printer(false)
                 .system_prompt(sys)
                 .build()
             else {
-                return (Vec::new(), TokenUsage::default());
+                return Vec::new();
             };
+            let meter = c_model.attach(&mut agent);
             let opts = InvokeOptions {
                 limits: Some(InvokeLimits {
                     turns: Some(1),
@@ -474,7 +474,7 @@ async fn run_outlier_matrix(
             let agent_res = match res {
                 Ok(r) => r,
                 Err(err) => {
-                    let _ = log_activity(
+                    let _ = log_activity_with_usage(
                         &c_store,
                         run_id,
                         goal_node_id,
@@ -484,11 +484,11 @@ async fn run_outlier_matrix(
                         "",
                         true,
                         &format!("{err}; cluster {dir}/"),
+                        meter.usage(),
                     );
-                    return (Vec::new(), TokenUsage::default());
+                    return Vec::new();
                 }
             };
-            let usage = extract_usage(&agent_res);
             let _ = log_activity_with_usage(
                 &c_store,
                 run_id,
@@ -499,11 +499,11 @@ async fn run_outlier_matrix(
                 "",
                 false,
                 &format!("cluster {dir}/"),
-                usage,
+                extract_usage(&agent_res),
             );
             let parsed: ExtractResponse =
                 parse_json_loose(&agent_res.to_string()).unwrap_or_default();
-            let cands = parsed
+            parsed
                 .candidates
                 .into_iter()
                 .filter(|c| !c.file_path.trim().is_empty() && !c.name.trim().is_empty())
@@ -518,20 +518,17 @@ async fn run_outlier_matrix(
                     guard_gap: c.guard_gap,
                     source_tag: "outlier".to_owned(),
                 })
-                .collect();
-            (cands, usage)
+                .collect()
         }));
     }
 
     let mut out = Vec::new();
-    let mut usage = TokenUsage::default();
     for h in handles {
-        if let Ok((cands, u)) = h.await {
-            usage.add(u);
+        if let Ok(cands) = h.await {
             out.extend(cands);
         }
     }
-    (out, usage)
+    out
 }
 
 pub(crate) fn parse_json_loose<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {

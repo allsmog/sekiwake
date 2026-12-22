@@ -412,8 +412,32 @@ pub async fn handle_api_request(
     }
 }
 
-fn estimate_cost_usd(model: &str, in_tok: i64, out_tok: i64, cr_tok: i64, cw_tok: i64) -> f64 {
-    crate::investigation::estimate_cost_usd_parts(model, in_tok, out_tok, cr_tok, cw_tok)
+/// Rounded cost for display, or `None` when the model has no verified price.
+fn estimate_cost_usd(
+    model: &str,
+    in_tok: i64,
+    out_tok: i64,
+    cr_tok: i64,
+    cw_tok: i64,
+) -> Option<f64> {
+    let tokens = |n: i64| n.max(0) as u64;
+    let usage = crate::investigation::TokenUsage {
+        input_tokens: tokens(in_tok),
+        output_tokens: tokens(out_tok),
+        cache_read_tokens: tokens(cr_tok),
+        cache_write_tokens: tokens(cw_tok),
+    };
+    crate::investigation::estimate_usage_cost_usd(model, usage).map(round_cost)
+}
+
+fn round_cost(cost: f64) -> f64 {
+    (cost * 10000.0).round() / 10000.0
+}
+
+fn cost_label(run: &Value) -> String {
+    run["est_cost_usd"]
+        .as_f64()
+        .map_or("unpriced".to_owned(), |cost| format!("${cost:.4}"))
 }
 
 fn detect_codeql() -> bool {
@@ -774,7 +798,8 @@ fn query_runs(store: &Store) -> Result<Value, String> {
                         r.cache_read_tokens, r.cache_write_tokens, r.created_at, COALESCE(r.finished_at, ''),
                         (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id),
                         (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status IN ('open','confirmed')),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive')
+                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive'),
+                        r.cost_usd
                  FROM runs r
                  JOIN targets t ON t.id = r.target_id
                  ORDER BY r.id DESC
@@ -810,7 +835,7 @@ fn query_runs(store: &Store) -> Result<Value, String> {
                     "cache_read_tokens": cr_opt,
                     "cache_write_tokens": cw_opt,
                     "cache_read_ratio": (cache_ratio * 1000.0).round() / 10.0,
-                    "est_cost_usd": (estimate_cost_usd(&model, in_tok, out_tok, cr, cw) * 10000.0).round() / 10000.0,
+                    "est_cost_usd": r.get::<_, Option<f64>>(17)?.map(round_cost).or_else(|| estimate_cost_usd(&model, in_tok, out_tok, cr, cw)),
                     "created_at": r.get::<_, String>(12)?,
                     "finished_at": r.get::<_, String>(13)?,
                     "findings_total": r.get::<_, i64>(14)?,
@@ -861,6 +886,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
         cw_opt: Option<i64>,
         created_at: String,
         finished_at: String,
+        cost_usd: Option<f64>,
     }
 
     let (target_id, repo_path, run_meta, model_name, lanes, threat_model) = store.with_conn(|conn| {
@@ -868,7 +894,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
             .query_row(
                 "SELECT r.target_id, t.name, t.repo_path, r.goal, r.model, r.status, r.stop_reason,
                         r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens,
-                        r.created_at, COALESCE(r.finished_at, '')
+                        r.created_at, COALESCE(r.finished_at, ''), r.cost_usd
                  FROM runs r JOIN targets t ON t.id = r.target_id
                  WHERE r.id = ?1",
                 params![run_id],
@@ -887,6 +913,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
                         cw_opt: r.get(10)?,
                         created_at: r.get(11)?,
                         finished_at: r.get(12)?,
+                        cost_usd: r.get(13)?,
                     })
                 },
             )
@@ -896,7 +923,10 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
         let cw = row.cw_opt.unwrap_or(0);
         let denom = (row.in_tok + cr + cw).max(0);
         let cache_ratio = if denom > 0 { cr as f64 / denom as f64 } else { 0.0 };
-        let est_cost = estimate_cost_usd(&row.model, row.in_tok, row.out_tok, cr, cw);
+        let est_cost = row
+            .cost_usd
+            .map(round_cost)
+            .or_else(|| estimate_cost_usd(&row.model, row.in_tok, row.out_tok, cr, cw));
         let repo_path = row.repo_path.clone();
         let run_meta = json!({
             "id": run_id,
@@ -912,7 +942,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
             "cache_read_tokens": row.cr_opt,
             "cache_write_tokens": row.cw_opt,
             "cache_read_ratio": (cache_ratio * 1000.0).round() / 10.0,
-            "est_cost_usd": (est_cost * 10000.0).round() / 10000.0,
+            "est_cost_usd": est_cost,
             "created_at": row.created_at,
             "finished_at": row.finished_at,
         });
@@ -981,7 +1011,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
                     "output_tokens": a.output_tokens,
                     "cache_read_tokens": a.cache_read_tokens,
                     "cache_write_tokens": a.cache_write_tokens,
-                    "est_cost_usd": (cost * 10000.0).round() / 10000.0,
+                    "est_cost_usd": cost,
                 })
             })
             .collect();
@@ -1498,13 +1528,13 @@ fn render_run_report_markdown(store: &Store, run_id: i64) -> Result<String, Stri
     if !finished.is_empty() {
         let _ = writeln!(&mut md, "| Finished | `{finished}` |");
     }
-    let est_cost = run["est_cost_usd"].as_f64().unwrap_or(0.0);
+    let est_cost = cost_label(run);
     let in_tok = run["input_tokens"].as_i64().unwrap_or(0);
     let out_tok = run["output_tokens"].as_i64().unwrap_or(0);
     let cache_ratio = run["cache_read_ratio"].as_f64().unwrap_or(0.0);
     let _ = writeln!(
         &mut md,
-        "| Usage & Spend | ${est_cost:.4} ({in_tok} in / {out_tok} out, {cache_ratio:.1}% cache hit) |"
+        "| Usage & Spend | {est_cost} ({in_tok} in / {out_tok} out, {cache_ratio:.1}% cache hit) |"
     );
     let _ = writeln!(
         &mut md,
@@ -1668,7 +1698,7 @@ fn render_run_report_html(store: &Store, run_id: i64) -> Result<String, String> 
     let goal = html_escape(run["goal"].as_str().unwrap_or(""));
     let model = html_escape(run["model"].as_str().unwrap_or(""));
     let status = html_escape(run["status"].as_str().unwrap_or(""));
-    let est_cost = run["est_cost_usd"].as_f64().unwrap_or(0.0);
+    let est_cost = cost_label(run);
     let cache_ratio = run["cache_read_ratio"].as_f64().unwrap_or(0.0);
 
     let mut html = String::with_capacity(8192);
@@ -1743,7 +1773,7 @@ pre {{ margin: 0; padding: 10px 12px; background: #090c12; border: 1px solid var
     <div class="meta-box"><div class="k">Included Findings</div><div class="v">{} ({executed} executed)</div><div style="font-size:12px;color:var(--muted)">{fp_count} false positive excluded</div></div>
     <div class="meta-box"><div class="k">Severity Mix</div><div class="v">{crit}C / {high}H / {med}M / {low}L</div><div style="font-size:12px;color:var(--muted)">Active + fixed findings</div></div>
     <div class="meta-box"><div class="k">Coverage</div><div class="v">{} / {} modules</div><div style="font-size:12px;color:var(--muted)">Surfaces: {}/{}</div></div>
-    <div class="meta-box"><div class="k">Usage & Spend</div><div class="v">${est_cost:.2}</div><div style="font-size:12px;color:var(--muted)">{cache_ratio:.1}% cache hit</div></div>
+    <div class="meta-box"><div class="k">Usage & Spend</div><div class="v">{est_cost}</div><div style="font-size:12px;color:var(--muted)">{cache_ratio:.1}% cache hit</div></div>
   </div>
 "#,
         included.len(),

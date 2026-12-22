@@ -1890,11 +1890,12 @@ async fn group1_guardrails_duplicate_intent_budget_spill_and_staleness() {
     );
 
     // 2. Hierarchical BudgetTracker with 5% wrap-up reserve.
-    let mut tracker = BudgetTracker::new(
+    let tracker = BudgetTracker::new(
         "claude-haiku-5-5",
         RunBudget {
             max_tokens: Some(100_000),
             max_cost_usd: Some(1.00),
+            ..RunBudget::default()
         },
     );
     assert_eq!(tracker.wrapup_reserve_tokens(), 20_000);
@@ -4713,9 +4714,16 @@ fn v0_2_0_database_upgrades_with_its_data_and_real_upgrade_errors_are_reported()
             include_str!("../migrations/0001_init.sql")
         ),
     );
+    let fresh = Store::open(&root.join("fresh")).unwrap();
     for _ in 0..2 {
         let store = Store::open(&root.join("released")).unwrap();
-        assert_eq!(version(&store), "1");
+        assert_ne!(version(&store), "0");
+        for state in [
+            "SELECT CAST(user_version AS TEXT) FROM pragma_user_version",
+            "SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_master ORDER BY name)",
+        ] {
+            assert_eq!(durability_sql(&store, state), durability_sql(&fresh, state));
+        }
         assert_eq!(durability_sql(&store, "SELECT name FROM findings"), "kept");
         assert_eq!(
             durability_sql(
@@ -5027,5 +5035,256 @@ async fn closing_the_terminal_ui_records_stopped_runs_and_returns_errors() {
     let text = close_tui_run(&store, &live, review, &data).await.unwrap();
     assert!(text.contains("completed, 0 finding(s)"), "{text}");
     assert_eq!(newest_run_outcome(&store).0, "completed");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Runs a review over a one-file repository and returns its summary with the run
+/// row that the workbench reports.
+async fn budget_run(
+    prefix: &str,
+    model: std::sync::Arc<dyn strands::Model>,
+    adjust: impl FnOnce(&mut RunConfig),
+) -> Result<
+    (
+        sekiwake::investigation::RunSummary,
+        serde_json::Value,
+        Store,
+    ),
+    String,
+> {
+    let root = temp_dir(prefix);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.js"), "eval(req.query.code);\n").unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let mut cfg = RunConfig {
+        repo_root: repo,
+        goal: "budget test".to_owned(),
+        model_id: "claude-haiku-5-5".to_owned(),
+        provider_name: "anthropic".to_owned(),
+        model,
+        planner_model: None,
+        threat_model: ThreatModelMode::None,
+        enable_sweep: false,
+        enable_variant_analysis: false,
+        max_parallel_workers: 1,
+        limit_turns: 16,
+        budget: RunBudget::default(),
+        live_url: None,
+        twin: None,
+        live: None,
+    };
+    adjust(&mut cfg);
+    let result = run_review(&store, cfg).await;
+    let runs = sekiwake::interface::handle_api_request(&store, "GET", "/api/runs", "").await;
+    let runs: serde_json::Value = serde_json::from_str(&runs.body).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    result.map(|summary| (summary, runs["runs"][0].clone(), store))
+}
+
+/// A model that asks to read the same file forever, so only a limit can stop it.
+fn endless_reader(usage: strands::Usage) -> std::sync::Arc<dyn strands::Model> {
+    fake_model([MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+        "read_file",
+        "r",
+        json!({"file_path": "src/app.js"}),
+    ))])
+    .with_usage(usage)])
+}
+
+fn intents_turn(summaries: &[&str]) -> MockTurn {
+    MockTurn::content(summaries.iter().enumerate().map(|(i, summary)| {
+        ContentBlock::from(ToolUseBlock::new(
+            "add_intent",
+            format!("i{i}"),
+            json!({"summary": summary, "scope_paths": "src/app.js", "rationale": "entry"}),
+        ))
+    }))
+}
+
+#[tokio::test]
+async fn limit_caps_model_turns_across_every_phase() {
+    for limit in [1u64, 24, 40] {
+        let model = endless_reader(strands::Usage::new(1_000, 100, 1_100));
+        let (summary, _, _) = budget_run("limit-turns", model, |cfg| {
+            cfg.limit_turns = limit;
+            cfg.enable_sweep = true;
+            cfg.max_parallel_workers = 4;
+        })
+        .await
+        .unwrap();
+        let turns = summary.usage.input_tokens / 1_000;
+        assert!(turns <= limit, "--limit {limit} allowed {turns} turns");
+        assert_eq!(summary.stop_reason, "budget_exhausted");
+    }
+}
+
+#[tokio::test]
+async fn limit_reserve_lets_a_worker_save_what_it_found() {
+    let read = |id: &str| {
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "read_file",
+            id,
+            json!({"file_path": "src/app.js"}),
+        ))])
+    };
+    let mut turns = vec![
+        intents_turn(&["Audit eval sink", "Check tenant isolation on exports"]),
+        MockTurn::text("Dispatched."),
+    ];
+    // Worker 1 uses turns 3 to 10, so worker 2 starts just above the four-turn reserve.
+    turns.extend((3..10).map(|i| read(&format!("a{i}"))));
+    turns.push(MockTurn::text("Nothing here."));
+    turns.extend([read("b11"), read("b12")]);
+    turns.push(MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+        "record_finding",
+        "f13",
+        json!({
+            "vuln_class": "code_injection",
+            "name": "eval on query string",
+            "severity": "critical",
+            "file_path": "src/app.js",
+            "line_start": 1,
+            "line_end": 1,
+            "counterevidence": "src/app.js has no sanitizer before eval.",
+            "summary": "req.query.code reaches eval",
+            "report_md": "req.query.code reaches eval at src/app.js:1."
+        }),
+    ))]));
+    turns.push(MockTurn::text("Done."));
+
+    let (summary, _, _) = budget_run("limit-reserve", fake_model(turns), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(summary.findings.len(), 1, "the finding must be saved");
+    assert_eq!(summary.stop_reason, "budget_exhausted");
+}
+
+#[tokio::test]
+async fn max_cost_stops_inside_a_phase_and_prices_each_prompt() {
+    // 200,000 prompt tokens is over the Haiku 5.5 threshold, so one call costs $0.10.
+    let model = endless_reader(strands::Usage::new(200_000, 0, 200_000));
+    let (summary, run, _) = budget_run("max-cost", model, |cfg| {
+        cfg.limit_turns = 300;
+        cfg.enable_sweep = true;
+        cfg.max_parallel_workers = 4;
+        cfg.budget = RunBudget {
+            max_cost_usd: Some(0.50),
+            ..RunBudget::default()
+        };
+    })
+    .await
+    .unwrap();
+    let calls = summary.usage.input_tokens / 200_000;
+    assert!((4..=6).contains(&calls), "$0.50 allowed {calls} calls");
+    let cost = run["est_cost_usd"].as_f64().unwrap();
+    assert!(
+        (cost - calls as f64 * 0.10).abs() < 0.001,
+        "reported {cost}"
+    );
+}
+
+#[tokio::test]
+async fn failed_calls_and_cached_prompt_tokens_are_counted_once() {
+    // OpenAI reports cached tokens inside the prompt count, so the total is input plus output.
+    let usage = || strands::Usage::new(1_000, 100, 1_100).with_cache_read_input_tokens(800);
+    let model = fake_model([
+        intents_turn(&["Audit eval sink", "Check tenant isolation on exports"]).with_usage(usage()),
+        MockTurn::text("Dispatched.").with_usage(usage()),
+        MockTurn::text("partial")
+            .with_usage(usage())
+            .with_error(|| strands::Error::other("connection reset")),
+        MockTurn::text("Nothing here."),
+    ]);
+    let (summary, _, store) = budget_run("failed-usage", model, |_| {}).await.unwrap();
+    assert_eq!(summary.status, "partial");
+    assert_eq!(summary.usage.cache_read_tokens, 2_400);
+    assert_eq!(summary.usage.input_tokens, 600);
+    assert_eq!(summary.usage.output_tokens, 300);
+    let worker_error_tokens: i64 = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT output_tokens FROM activity WHERE kind = 'worker_error'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(worker_error_tokens, 100);
+}
+
+#[tokio::test]
+async fn cost_uses_the_planner_price_and_never_guesses_an_unknown_model() {
+    let usage = || strands::Usage::new(50_000, 0, 50_000);
+    let planner = |id: &str| {
+        let model = fake_model([
+            intents_turn(&["Audit eval sink"]).with_usage(usage()),
+            MockTurn::text("Dispatched.").with_usage(usage()),
+        ]);
+        model
+            .update_config(strands::BaseModelConfig {
+                model_id: Some(id.to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        model
+    };
+    // 100,000 planner tokens at $4 per million plus 50,000 Haiku tokens at $0.10.
+    let worker = || fake_model([MockTurn::text("Nothing here.").with_usage(usage())]);
+    let (_, run, _) = budget_run("planner-price", worker(), |cfg| {
+        cfg.planner_model = Some(planner("claude-opus-5-6"));
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["est_cost_usd"], json!(0.405));
+
+    // A name that only contains a known model is still unknown.
+    for unknown in ["gpt-5.4", "claude-haiku-5-5-turbo", "claude-opus-9"] {
+        let (_, run, _) = budget_run("unpriced", worker(), |cfg| {
+            cfg.model_id = unknown.to_owned();
+        })
+        .await
+        .unwrap();
+        assert!(run["est_cost_usd"].is_null(), "{unknown}: {run}");
+    }
+
+    let err = budget_run("unpriced-cap", worker(), |cfg| {
+        cfg.planner_model = Some(planner("gpt-5.4"));
+        cfg.budget = RunBudget {
+            max_cost_usd: Some(1.0),
+            ..RunBudget::default()
+        };
+    })
+    .await
+    .expect_err("an unpriced planner cannot be capped by cost");
+    assert!(err.contains("gpt-5.4") && err.contains("--max-tokens"));
+}
+
+#[test]
+fn cli_rejects_limits_that_cannot_be_enforced() {
+    let root = temp_dir("bad-limits");
+    for (args, expected) in [
+        (vec!["--max-cost", "0"], "--max-cost must be above 0"),
+        (vec!["--max-cost", "-1"], "--max-cost must be above 0"),
+        (vec!["--max-tokens", "0"], "--max-tokens must be above 0"),
+        (vec!["--limit", "0"], "--limit must be above 0"),
+        (
+            vec!["--max-cost", "1", "--model", "gpt-5.4"],
+            "use --max-tokens",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+            .args([root.to_str().unwrap(), "--plain"])
+            .args(&args)
+            .env_clear()
+            .env("HOME", &root)
+            .output()
+            .expect("run sekiwake binary");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!root.join(".sekiwake").exists());
+    }
     let _ = fs::remove_dir_all(&root);
 }

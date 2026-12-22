@@ -262,7 +262,11 @@ fn draw(frame: &mut Frame, target: &str, model: &str, state: &LiveState, view: T
         ])
         .split(frame.area());
 
-    let est_cost = estimate_usage_cost_usd(model, state.usage);
+    let est_cost = match &state.spend {
+        Some(spend) => spend.cost_usd,
+        None => estimate_usage_cost_usd(model, state.usage),
+    }
+    .map_or("unpriced".to_owned(), |cost| format!("${cost:.2}"));
     let cache_pct = compute_cache_hit_pct(state.usage);
     let status_color = if state.error.is_some() || state.status == "failed" {
         Color::Red
@@ -294,7 +298,7 @@ fn draw(frame: &mut Frame, target: &str, model: &str, state: &LiveState, view: T
             state.coverage.entry_points_total,
         )),
         Span::styled(
-            format!("${est_cost:.2}"),
+            est_cost,
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),

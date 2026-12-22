@@ -3,19 +3,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use strands::hooks::BeforeToolCallEvent;
-use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
 
 use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::frame_untrusted;
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::playbooks::{format_repo_rules_block, get_playbook, load_repo_rules};
 use crate::investigation::prompts::{SETTLEMENT_WRAPUP_PROMPT, WORKER_SYSTEM_PROMPT};
 use crate::investigation::repo::{
-    build_worker_projection, insert_fact, log_activity, log_activity_with_usage, set_intent_state,
+    build_worker_projection, insert_fact, log_activity_with_usage, set_intent_state,
 };
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice,
-    read_spill_slice, run_ast_search, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, read_spill_slice,
+    run_ast_search, run_text_search,
 };
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage};
 use crate::platform::Store;
@@ -360,7 +360,7 @@ impl WorkerTools {
 pub(crate) async fn run_worker(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -394,7 +394,7 @@ pub(crate) async fn run_worker(
 pub(crate) async fn run_worker_with_rules(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     repo_rules: Option<&str>,
@@ -422,12 +422,13 @@ pub(crate) async fn run_worker_with_rules(
     });
 
     let mut agent = Agent::builder()
-        .model(model)
+        .model(model.model())
         .printer(false)
         .system_prompt(WORKER_SYSTEM_PROMPT)
         .tools(worker_tools.tools())
         .build()
         .map_err(|e| format!("cannot build worker agent: {e}"))?;
+    let meter = model.attach(&mut agent);
     attach_activity_hooks(&mut agent, store, live, run_id, intent.node_id, worker_name);
     attach_fail_loop_guard(&mut agent);
 
@@ -471,9 +472,10 @@ pub(crate) async fn run_worker_with_rules(
 
     match res {
         Ok(r) => {
-            let usage = extract_usage(&r);
+            let usage = meter.usage();
             let reason = r.stop_reason();
             let final_state = match reason {
+                _ if meter.cut_off() => "exhausted",
                 StopReason::EndTurn | StopReason::StopSequence => "done",
                 StopReason::Refusal
                 | StopReason::ContentFiltered
@@ -497,7 +499,7 @@ pub(crate) async fn run_worker_with_rules(
         }
         Err(err) => {
             let msg = err.to_string();
-            let _ = log_activity(
+            let _ = log_activity_with_usage(
                 store,
                 run_id,
                 intent.node_id,
@@ -507,6 +509,7 @@ pub(crate) async fn run_worker_with_rules(
                 "",
                 true,
                 &msg,
+                meter.usage(),
             );
             let _ = set_intent_state(store, intent.node_id, "blocked", worker_name);
             Err(format!("{worker_name} (intent #{}): {msg}", intent.node_id))

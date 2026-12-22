@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
 use crate::governance::frame_untrusted;
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::playbooks::format_repo_rules_block;
 use crate::investigation::prompts::PLANNER_SYSTEM_PROMPT;
 use crate::investigation::repo::{
@@ -16,7 +16,7 @@ use crate::investigation::tools_common::{
     attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice,
     read_spill_slice, run_ast_search, run_text_search,
 };
-use crate::investigation::{IntentTask, LiveHandle, TokenUsage};
+use crate::investigation::{IntentTask, LiveHandle};
 use crate::platform::Store;
 use crate::surface::SymbolIndex;
 
@@ -25,7 +25,6 @@ pub(crate) const MAX_INTENTS_PER_ROUND: usize = 4;
 pub(crate) struct PlannerOutcome {
     pub intents: Vec<IntentTask>,
     pub finished: bool,
-    pub usage: TokenUsage,
 }
 
 struct PlannerTools {
@@ -261,7 +260,7 @@ fn format_diff_scope_block(nonce: &str, diff_scope: &[String]) -> String {
 pub(crate) async fn run_planner_round(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: &SymbolIndex,
     submodules: &[String],
@@ -293,12 +292,13 @@ pub(crate) async fn run_planner_round(
     });
 
     let mut planner = Agent::builder()
-        .model(model.clone())
+        .model(model.model())
         .printer(false)
         .system_prompt(PLANNER_SYSTEM_PROMPT)
         .tools(planner_tools.tools())
         .build()
         .map_err(|e| format!("cannot build planner agent: {e}"))?;
+    model.attach(&mut planner);
     attach_activity_hooks(&mut planner, store, live, run_id, goal_node_id, "planner");
     attach_fail_loop_guard(&mut planner);
 
@@ -329,7 +329,6 @@ pub(crate) async fn run_planner_round(
         }
     };
     let first_usage = extract_usage(&agent_res);
-    let mut usage = first_usage;
     let mut intents = added.lock().map(|g| g.clone()).unwrap_or_default();
     let _ = log_activity_with_usage(
         store,
@@ -353,12 +352,13 @@ pub(crate) async fn run_planner_round(
     // mid-tool-call), start a FRESH Agent session so orphaned tool_use blocks can never trigger 400.
     if intents.is_empty() && !finished.load(Ordering::SeqCst) {
         let mut retry_agent = Agent::builder()
-            .model(model)
+            .model(model.model())
             .printer(false)
             .system_prompt(PLANNER_SYSTEM_PROMPT)
             .tools(planner_tools.tools())
             .build()
             .map_err(|e| format!("cannot build retry planner agent: {e}"))?;
+        model.attach(&mut retry_agent);
         attach_activity_hooks(
             &mut retry_agent,
             store,
@@ -374,7 +374,6 @@ pub(crate) async fn run_planner_round(
         match retry_agent.invoke_with(retry_prompt, opts).await {
             Ok(r2) => {
                 let retry_usage = extract_usage(&r2);
-                usage.add(retry_usage);
                 intents = added.lock().map(|g| g.clone()).unwrap_or_default();
                 let _ = log_activity_with_usage(
                     store,
@@ -478,6 +477,5 @@ pub(crate) async fn run_planner_round(
     Ok(PlannerOutcome {
         intents,
         finished: finished.load(Ordering::SeqCst),
-        usage,
     })
 }

@@ -17,11 +17,11 @@ use crate::governance::{
     AdmittedSandbox, TwinOutput, TwinSpec, admit_sandbox, build_tar_archive, confine_path,
     frame_untrusted, has_local_image, run_twin,
 };
-use crate::investigation::budget::{BudgetTracker, RunBudget};
+use crate::investigation::budget::{BudgetTracker, MeteredModel, RunBudget};
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, extract_usage, read_repo_slice, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, run_text_search,
 };
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::{Store, hex_sha256};
@@ -1153,10 +1153,10 @@ impl TwinVerifierTools {
 /// findings (`TwinNative`, `TwinSolidity`, and optionally `LiveHttp` Node modules when
 /// `--url` is not set). Never falls back to host execution if Docker or an image is missing.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_digital_twin_verification(
+pub(crate) async fn run_digital_twin_verification(
     store: &Store,
     repo_root: &Path,
-    model: Arc<dyn Model>,
+    model: MeteredModel,
     files: &[String],
     symbols: Arc<SymbolIndex>,
     nonce: &str,
@@ -1166,7 +1166,6 @@ pub async fn run_digital_twin_verification(
     twin_cfg: &TwinVerifyConfig,
     allow_node_fallback: bool,
     findings: &[FindingRecord],
-    budget: &mut BudgetTracker,
 ) -> Result<TwinVerifySummary, String> {
     let mut summary = TwinVerifySummary::default();
 
@@ -1241,7 +1240,7 @@ pub async fn run_digital_twin_verification(
     let mut announced_missing: BTreeSet<String> = BTreeSet::new();
 
     for (f, recipe) in eligible_capped {
-        if budget.can_dispatch_work().is_err() {
+        if model.budget().can_dispatch_work().is_err() {
             break;
         }
         let req_image = recipe.image(twin_cfg);
@@ -1293,12 +1292,13 @@ pub async fn run_digital_twin_verification(
 
         let worker_name = format!("twin-verify-{}", f.id);
         let mut agent = Agent::builder()
-            .model(model.clone())
+            .model(model.model())
             .printer(false)
             .system_prompt(TWIN_VERIFIER_SYSTEM_PROMPT)
             .tools(tools_impl.tools())
             .build()
             .map_err(|e| format!("cannot build digital twin verifier agent: {e}"))?;
+        let meter = model.attach(&mut agent);
         attach_activity_hooks(&mut agent, store, live, run_id, goal_node_id, &worker_name);
         attach_fail_loop_guard(&mut agent);
 
@@ -1410,10 +1410,9 @@ pub async fn run_digital_twin_verification(
         };
         let res = agent.invoke_with(prompt, opts).await;
         let _ = agent.shutdown().await;
-        if let Ok(r) = res {
-            let u = extract_usage(&r);
+        let u = meter.usage();
+        if res.is_ok() || u.total() > 0 {
             summary.usage.add(u);
-            budget.record(u);
             let _ = log_activity_with_usage(
                 store,
                 run_id,
@@ -1422,7 +1421,7 @@ pub async fn run_digital_twin_verification(
                 "twin_verify_stop",
                 recipe.as_str(),
                 "",
-                false,
+                res.is_err(),
                 &format!(
                     "finding={} proved={}",
                     f.id,
@@ -1451,6 +1450,7 @@ pub async fn verify_existing_run_twin(
     twin_cfg: &TwinVerifyConfig,
     budget: RunBudget,
 ) -> Result<TwinVerifySummary, String> {
+    budget.validate(&[model_id])?;
     let indexed = index_repo(store, repo_root)?;
     let goal_node_id: i64 = store.with_conn(|conn| {
         conn.query_row(
@@ -1471,7 +1471,7 @@ pub async fn verify_existing_run_twin(
     let nonce = hex_sha256(format!("sekiwake-twin-{run_id}-{}", std::process::id()).as_bytes())
         [..16]
         .to_owned();
-    let mut tracker = BudgetTracker::new(model_id, budget);
+    let model = BudgetTracker::new(model_id, budget).meter(model, model_id);
     run_digital_twin_verification(
         store,
         repo_root,
@@ -1485,7 +1485,6 @@ pub async fn verify_existing_run_twin(
         twin_cfg,
         true,
         &findings,
-        &mut tracker,
     )
     .await
 }

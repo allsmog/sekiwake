@@ -174,6 +174,35 @@ pub(crate) fn init_run_graph(
     })
 }
 
+/// Writes the totals of a run in progress. `spend` is read under the store lock, so a slower
+/// writer cannot put back older totals. A NULL cost means a model used in the run has no
+/// verified price.
+pub(crate) fn save_run_spend(
+    store: &Store,
+    run_id: i64,
+    spend: impl FnOnce() -> (TokenUsage, Option<f64>),
+) -> Result<(), String> {
+    store.with_conn(|conn| {
+        let (usage, cost_usd) = spend();
+        conn.execute(
+            "UPDATE runs
+             SET input_tokens = ?2, output_tokens = ?3, cache_read_tokens = ?4,
+                 cache_write_tokens = ?5, cost_usd = ?6
+             WHERE id = ?1 AND status = 'running'",
+            params![
+                run_id,
+                usage.input_tokens as i64,
+                usage.output_tokens as i64,
+                usage.cache_read_tokens as i64,
+                usage.cache_write_tokens as i64,
+                cost_usd
+            ],
+        )
+        .map_err(|e| format!("save run spend failed: {e}"))?;
+        Ok(())
+    })
+}
+
 /// Commit checked out at `repo_path`, read straight from the .git files because the target
 /// is untrusted and running git would honor its config. `None` when there is no readable commit.
 fn head_commit(repo_path: &Path) -> Option<String> {
@@ -365,6 +394,7 @@ pub(crate) fn settle_run(
     run_id: i64,
     goal_node_id: i64,
     stop_reason: &str,
+    limit: Option<&str>,
     usage: TokenUsage,
 ) -> Result<RunOutcome, String> {
     let (lost, nothing_worked, first_error) = store.with_conn(|conn| {
@@ -432,6 +462,7 @@ pub(crate) fn settle_run(
     })?;
 
     let limit_hit = stop_reason == "budget_exhausted";
+    let limit = limit.unwrap_or("raise the limit to cover more");
     if lost.is_empty() && !limit_hit {
         finish_run(store, run_id, goal_node_id, "completed", stop_reason, usage)?;
         return Ok(RunOutcome {
@@ -449,21 +480,23 @@ pub(crate) fn settle_run(
         ("failed", message.clone(), message)
     } else {
         let (saved_reason, why) = match (limit_hit, what.is_empty()) {
-            (true, true) => (stop_reason.to_owned(), "the limit was reached".to_owned()),
+            (true, true) => (
+                format!("{stop_reason}: {limit}"),
+                format!("the limit was reached: {limit}"),
+            ),
             (true, false) => (
-                format!("{stop_reason}; {what}"),
-                format!("the limit was reached, {what}"),
+                format!("{stop_reason}: {limit}; {what}"),
+                format!("{what}, and the limit was reached: {limit}"),
             ),
             (false, _) => (format!("{stop_reason}; {what}"), what),
         };
         let next = if limit_hit {
-            "Raise the limit to cover more."
+            ""
         } else {
-            "Run the same command again to retry."
+            " Run the same command again to retry."
         };
-        let message = format!(
-            "run #{run_id} is incomplete: {why}. Findings recorded so far are kept. {next}"
-        );
+        let message =
+            format!("run #{run_id} is incomplete: {why}. Findings recorded so far are kept.{next}");
         ("partial", saved_reason, message)
     };
     finish_run(store, run_id, goal_node_id, status, &saved_reason, usage)?;
@@ -748,23 +781,6 @@ pub(crate) fn log_activity_with_usage(
             ],
         )
         .map_err(|e| format!("insert activity failed: {e}"))?;
-        // Keep the run's totals current so a killed run still shows what it spent.
-        // `finish_run` writes the final figures.
-        conn.execute(
-            "UPDATE runs
-             SET input_tokens = input_tokens + ?2, output_tokens = output_tokens + ?3,
-                 cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?4,
-                 cache_write_tokens = COALESCE(cache_write_tokens, 0) + ?5
-             WHERE id = ?1 AND status = 'running' AND ?2 + ?3 + ?4 + ?5 > 0",
-            params![
-                run_id,
-                usage.input_tokens as i64,
-                usage.output_tokens as i64,
-                usage.cache_read_tokens as i64,
-                usage.cache_write_tokens as i64,
-            ],
-        )
-        .map_err(|e| format!("save run usage failed: {e}"))?;
         Ok(())
     })
 }

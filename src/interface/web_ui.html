@@ -479,6 +479,10 @@ const state = {
 
 const sevRank = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
+function usd(cost, digits) {
+  return cost === null ? 'unpriced' : `$${cost.toFixed(digits)}`;
+}
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }
@@ -571,7 +575,7 @@ async function loadRuns(keepSelection = true) {
   for (const r of state.runs) {
     const opt = document.createElement('option');
     opt.value = r.id;
-    opt.textContent = `Run #${r.id} | ${r.target_name} (${r.findings_total} bugs | $${r.est_cost_usd.toFixed(2)} | ${r.status})`;
+    opt.textContent = `Run #${r.id} | ${r.target_name} (${r.findings_total} bugs | ${usd(r.est_cost_usd, 2)} | ${r.status})`;
     sel.appendChild(opt);
   }
   if (!keepSelection || !state.runId || !state.runs.some(r => r.id === state.runId)) {
@@ -624,12 +628,12 @@ function renderAll() {
     <div class="metric"><div class="k">Policy Gate (Decoupled)</div><div class="v"><span class="badge ${gate.cls}">${esc(gate.label)}</span></div><div class="sub">Recomputes live on triage</div></div>
     <div class="metric"><div class="k">Findings &amp; Proofs</div><div class="v">${activeCount} active <span style="font-size:13px;color:var(--muted)">/ ${fnds.length} total</span></div><div class="sub">${execCount} executed | ${fpCount} FP</div></div>
     <div class="metric"><div class="k">Module Coverage</div><div class="v">${cov.modules_audited} / ${cov.modules_total}</div><div class="sub">Surfaces: ${cov.entry_points_audited}/${cov.entry_points_total}</div></div>
-    <div class="metric"><div class="k">Estimated Spend</div><div class="v">$${r.est_cost_usd.toFixed(2)}</div><div class="sub">${(r.input_tokens/1000).toFixed(1)}k in | ${(r.output_tokens/1000).toFixed(1)}k out</div></div>
+    <div class="metric"><div class="k">Estimated Spend</div><div class="v">${usd(r.est_cost_usd, 2)}</div><div class="sub">${(r.input_tokens/1000).toFixed(1)}k in | ${(r.output_tokens/1000).toFixed(1)}k out</div></div>
     <div class="metric"><div class="k">Prompt Cache Read</div><div class="v">${esc(cacheTxt)}</div><div class="sub">${r.cache_read_tokens === null ? 'pre-migration run' : `${((r.cache_read_tokens||0)/1000).toFixed(0)}k cached`}</div></div>
   `;
 
   document.getElementById('laneRow').innerHTML = (state.overview.lanes || []).map(l => `
-    <div class="lane-pill"><strong>${esc(l.lane)}</strong> | ${l.tool_calls} calls | ${l.errors} err | $${l.est_cost_usd.toFixed(3)}</div>
+    <div class="lane-pill"><strong>${esc(l.lane)}</strong> | ${l.tool_calls} calls | ${l.errors} err | ${usd(l.est_cost_usd, 3)}</div>
   `).join('');
 
   renderFindings();
@@ -1548,7 +1552,7 @@ function buildCmdkItems(query) {
     items.push({
       cat: 'Run',
       label: `Run #${r.id} - ${r.target_name}`,
-      sub: `${r.findings_total} findings | $${r.est_cost_usd.toFixed(2)} | ${r.status}`,
+      sub: `${r.findings_total} findings | ${usd(r.est_cost_usd, 2)} | ${r.status}`,
       run: () => {
         state.runId = r.id;
         document.getElementById('runSelect').value = r.id;
