@@ -2584,7 +2584,7 @@ dependencies = [
 
 [[package]]
 name = "sekiwake"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",

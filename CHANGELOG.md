@@ -2,7 +2,9 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
-## Unreleased
+## v0.3.0
+
+Released on 2026-12-21.
 
 Sekiwake is now a command line tool with short commands and a new terminal
 view. Proofs and fix checks are stricter, and secrets are better protected.
@@ -14,6 +16,9 @@ view. Proofs and fix checks are stricter, and secrets are better protected.
 - **Commands replace the mode flags.** `--replay-run 1` is now
   `sekiwake replay 1`, and `--ui` is `sekiwake ui`. An old flag prints the new
   command.
+- **Update the GitHub Action to `allsmog/sekiwake@v0.3.0`.** The v0.2.0 action
+  installs the latest release and uses the old flags, so its replay mode stops
+  working.
 - **The default `--limit` is 300 turns**, up from 60. The limit now covers every
   step of a run. Set `--max-cost` to cap spending.
 - **Costs of Claude Haiku 5.5 were shown ten times too high.**

@@ -3,7 +3,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml"><img src="https://github.com/allsmog/sekiwake/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md#v020"><img src="https://img.shields.io/badge/Release-v0.2.0-dc234b?style=flat-square" alt="Release v0.2.0"></a>
+  <a href="CHANGELOG.md#v030"><img src="https://img.shields.io/badge/Release-v0.3.0-dc234b?style=flat-square" alt="Release v0.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a085?style=flat-square" alt="License MIT"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.96%2B-e07949?style=flat-square" alt="Rust 1.96+"></a>
   <a href="#export-sarif-for-github-code-scanning"><img src="https://img.shields.io/badge/SARIF-2.1.0-0891b2?style=flat-square" alt="SARIF 2.1.0"></a>
@@ -170,7 +170,7 @@ Use the included reusable action for PR-diff reviews with SARIF Code Scanning
 upload or `$0` fix-assertion gates:
 
 ```yaml
-- uses: allsmog/sekiwake@v0.2.0
+- uses: allsmog/sekiwake@v0.3.0
   with:
     mode: review
     diff: origin/main..HEAD

@@ -149,11 +149,13 @@ jobs:
           import re
 
           tag = os.environ["TAG"]
+          # A trial such as v0.3.0-rc.1 uses the entry of the release it leads to.
+          version, _, trial = tag.partition("-")
           repo = os.environ["REPO"]
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
 
           pattern = re.compile(
-              r"^##\s+" + re.escape(tag) + r"\b.*?\n(.*?)(?=^##\s+|\Z)",
+              r"^##\s+" + re.escape(version) + r"\b.*?\n(.*?)(?=^##\s+|\Z)",
               re.MULTILINE | re.DOTALL,
           )
           match = pattern.search(changelog)
@@ -161,6 +163,9 @@ jobs:
               body = match.group(1).strip()
           else:
               body = f"Release `{tag}` of Sekiwake. See `CHANGELOG.md` for full details."
+
+          if trial:
+              body = f"Trial build of {version}, for testing the release itself.\n\n{body}"
 
           verify_section = f"""
           ### Verification
@@ -188,6 +193,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # GitHub never serves a prerelease as "latest", so install.sh skips a trial.
+          trial=()
+          case "${TAG}" in *-*) trial=(--prerelease) ;; esac
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "${TAG}" --notes-file release-notes.md
             gh release upload "${TAG}" dist/sekiwake-*.tar.gz dist/SHA256SUMS.txt --clobber
@@ -195,7 +203,8 @@ jobs:
             gh release create "${TAG}" dist/sekiwake-*.tar.gz dist/SHA256SUMS.txt \
               --title "${TAG}" \
               --notes-file release-notes.md \
-              --verify-tag
+              --verify-tag \
+              "${trial[@]}"
           fi
 
   docker:
@@ -241,7 +250,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Build and push multi-arch image
         id: push
