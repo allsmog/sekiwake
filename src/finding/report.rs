@@ -1,10 +1,13 @@
 use std::fmt::Write as _;
+use std::path::Path;
 
 use rusqlite::params;
+use serde::Serialize;
 
 use crate::finding::{
     DetailedFinding, FindingQuality, FindingRecord, JudgeFinding, list_findings_detailed,
 };
+use crate::governance::{confine_path, redact_secrets};
 use crate::platform::Store;
 use crate::surface::{CoverageCounts, coverage_counts};
 
@@ -103,7 +106,7 @@ fn load_executed_poe_summary(store: &Store, finding_id: i64) -> Option<String> {
                 .unwrap_or_default();
             let resp_preview = if !resp_sha.is_empty() {
                 let body = std::fs::read_to_string(store.blob_path(&resp_sha)).unwrap_or_default();
-                crate::governance::redact_secrets(&body)
+                redact_secrets(&body)
                     .chars()
                     .take(320)
                     .collect::<String>()
@@ -345,10 +348,7 @@ fn load_bound_artifacts(store: &Store, finding_id: i64) -> Vec<BoundArtifact> {
                             p.push_str(body.trim());
                         }
                     }
-                    crate::governance::redact_secrets(&p)
-                        .chars()
-                        .take(800)
-                        .collect()
+                    redact_secrets(&p).chars().take(800).collect()
                 } else if kind == "twin_log" && !blob_sha256.is_empty() {
                     std::fs::read_to_string(store.blob_path(&blob_sha256))
                         .unwrap_or_default()
@@ -374,6 +374,251 @@ fn load_bound_artifacts(store: &Store, finding_id: i64) -> Vec<BoundArtifact> {
             Ok(out)
         })
         .unwrap_or_default()
+}
+
+/// One saved request and its answer, bound to a finding.
+#[derive(Debug, Clone, Serialize)]
+pub struct HttpExchange {
+    pub snapshot_id: String,
+    pub role: String,
+    pub note: String,
+    pub position: i64,
+    pub method: String,
+    pub url: String,
+    pub http_status: i64,
+    pub req_head: String,
+    pub resp_head: String,
+    pub blob_sha256: String,
+    pub blob_len: i64,
+    pub resp_sha256: String,
+    pub resp_len: i64,
+    pub req_body_preview: String,
+    pub resp_body_preview: String,
+    pub captured_at: String,
+}
+
+/// The saved output of one offline proof run, bound to a finding.
+#[derive(Debug, Clone, Serialize)]
+pub struct TwinLog {
+    pub snapshot_id: String,
+    pub role: String,
+    pub note: String,
+    pub position: i64,
+    pub recipe: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub blob_sha256: String,
+    pub blob_len: i64,
+    pub log_preview: String,
+    pub captured_at: String,
+}
+
+/// A proof recipe as it was saved with a verification.
+#[derive(Debug, Clone)]
+pub struct SavedSpec {
+    pub mode: String,
+    pub verdict: String,
+    /// The recipe as JSON.
+    pub spec: String,
+    pub created_at: String,
+}
+
+/// Everything a view needs to show the proof of one finding and the code around it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProofDetail {
+    pub node_id: Option<i64>,
+    pub http_exchanges: Vec<HttpExchange>,
+    pub twin_logs: Vec<TwinLog>,
+    pub context_before: Vec<String>,
+    pub context_after: Vec<String>,
+    pub context_start_line: i64,
+    /// Newest first.
+    #[serde(skip)]
+    pub saved: Vec<SavedSpec>,
+}
+
+const MAX_HTTP_REQ_PREVIEW_CHARS: usize = 4096;
+const MAX_HTTP_RESP_PREVIEW_CHARS: usize = 6144;
+const MAX_TWIN_LOG_PREVIEW_CHARS: usize = 12_000;
+
+pub(crate) fn read_blob_preview(store: &Store, sha256: &str, max_chars: usize) -> String {
+    let trimmed = sha256.trim();
+    if trimmed.len() < 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    let Ok(raw) = std::fs::read(store.blob_path(trimmed)) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("\n... [truncated]");
+    }
+    out
+}
+
+fn parse_twin_log_header(preview: &str) -> (Option<i32>, bool) {
+    let mut exit_code = None;
+    let mut timed_out = false;
+    for line in preview.lines().take(6) {
+        if let Some(rest) = line.strip_prefix("exit_code=") {
+            exit_code = rest.trim().parse::<i32>().ok();
+        } else if let Some(rest) = line.strip_prefix("timed_out=") {
+            timed_out = rest.trim().eq_ignore_ascii_case("true");
+        }
+    }
+    (exit_code, timed_out)
+}
+
+/// Up to three lines on each side of a finding, and the number of the first one. Empty
+/// when the file changed since, because the saved lines would no longer fit between them.
+fn load_code_context(repo_path: &str, f: &DetailedFinding) -> (Vec<String>, Vec<String>, i64) {
+    let nothing = (Vec::new(), Vec::new(), f.line_start.max(1));
+    if f.quality.stale_on_disk || repo_path.is_empty() || f.file_path.is_empty() || f.line_start < 1
+    {
+        return nothing;
+    }
+    let src = confine_path(Path::new(repo_path), &f.file_path)
+        .and_then(|abs| std::fs::read_to_string(abs).map_err(|e| e.to_string()))
+        .unwrap_or_default();
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() {
+        return nothing;
+    }
+    let start = (f.line_start as usize).min(lines.len());
+    let end = (f.line_end.max(f.line_start) as usize).min(lines.len());
+    let first = start.saturating_sub(3).max(1);
+    let owned = |part: &[&str]| part.iter().map(|l| (*l).to_owned()).collect();
+    (
+        owned(&lines[first - 1..start - 1]),
+        owned(&lines[end..(end + 3).min(lines.len())]),
+        first as i64,
+    )
+}
+
+/// Loads the proof of one finding. Every view shows a proof from this.
+pub fn load_proof_detail(
+    store: &Store,
+    f: &DetailedFinding,
+    repo_path: &str,
+) -> Result<ProofDetail, String> {
+    let mut proof = store.with_conn(|conn| {
+        let failed = |e: rusqlite::Error| format!("cannot load the proof of #{}: {e}", f.id);
+        let http_exchanges = conn
+            .prepare(
+                "SELECT b.role, b.note, b.position,
+                        e.id, e.method, e.url, COALESCE(e.http_status, 0),
+                        e.req_head, e.resp_head,
+                        e.blob_sha256, e.blob_len, e.resp_sha256, e.resp_len,
+                        e.captured_at
+                 FROM finding_evidence_bindings b
+                 JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                 WHERE b.finding_id = ?1 AND e.kind = 'http_exchange'
+                 ORDER BY b.position ASC, b.id ASC",
+            )
+            .map_err(failed)?
+            .query_map(params![f.id], |r| {
+                Ok(HttpExchange {
+                    role: r.get(0)?,
+                    note: r.get(1)?,
+                    position: r.get(2)?,
+                    snapshot_id: r.get(3)?,
+                    method: r.get(4)?,
+                    url: r.get(5)?,
+                    http_status: r.get(6)?,
+                    req_head: r.get(7)?,
+                    resp_head: r.get(8)?,
+                    blob_sha256: r.get(9)?,
+                    blob_len: r.get(10)?,
+                    resp_sha256: r.get(11)?,
+                    resp_len: r.get(12)?,
+                    req_body_preview: String::new(),
+                    resp_body_preview: String::new(),
+                    captured_at: r.get(13)?,
+                })
+            })
+            .map_err(failed)?
+            .flatten()
+            .collect();
+        let twin_logs = conn
+            .prepare(
+                "SELECT b.role, b.note, b.position,
+                        e.id, e.file_path, e.blob_sha256, e.blob_len, e.captured_at
+                 FROM finding_evidence_bindings b
+                 JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                 WHERE b.finding_id = ?1 AND e.kind = 'twin_log'
+                 ORDER BY b.position ASC, b.id ASC",
+            )
+            .map_err(failed)?
+            .query_map(params![f.id], |r| {
+                Ok(TwinLog {
+                    role: r.get(0)?,
+                    note: r.get(1)?,
+                    position: r.get(2)?,
+                    snapshot_id: r.get(3)?,
+                    recipe: r.get(4)?,
+                    exit_code: None,
+                    timed_out: false,
+                    blob_sha256: r.get(5)?,
+                    blob_len: r.get(6)?,
+                    log_preview: String::new(),
+                    captured_at: r.get(7)?,
+                })
+            })
+            .map_err(failed)?
+            .flatten()
+            .collect();
+        let saved = conn
+            .prepare(
+                "SELECT mode, verdict, twin_spec, created_at
+                 FROM finding_verifications
+                 WHERE finding_id = ?1 AND twin_spec IS NOT NULL
+                   AND twin_spec != '' AND twin_spec != '{}'
+                 ORDER BY id DESC",
+            )
+            .map_err(failed)?
+            .query_map(params![f.id], |r| {
+                Ok(SavedSpec {
+                    mode: r.get(0)?,
+                    verdict: r.get(1)?,
+                    spec: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })
+            .map_err(failed)?
+            .flatten()
+            .collect();
+        let node_id = conn
+            .query_row(
+                "SELECT node_id FROM findings WHERE id = ?1",
+                params![f.id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        Ok(ProofDetail {
+            node_id,
+            http_exchanges,
+            twin_logs,
+            saved,
+            ..ProofDetail::default()
+        })
+    })?;
+    for ex in &mut proof.http_exchanges {
+        let body = |sha: &str, max| redact_secrets(&read_blob_preview(store, sha, max));
+        ex.req_body_preview = body(&ex.blob_sha256, MAX_HTTP_REQ_PREVIEW_CHARS);
+        ex.resp_body_preview = body(&ex.resp_sha256, MAX_HTTP_RESP_PREVIEW_CHARS);
+    }
+    for log in &mut proof.twin_logs {
+        log.log_preview = read_blob_preview(store, &log.blob_sha256, MAX_TWIN_LOG_PREVIEW_CHARS);
+        (log.exit_code, log.timed_out) = parse_twin_log_header(&log.log_preview);
+    }
+    (
+        proof.context_before,
+        proof.context_after,
+        proof.context_start_line,
+    ) = load_code_context(repo_path, f);
+    Ok(proof)
 }
 
 fn md_fence(content: &str) -> &'static str {
@@ -471,108 +716,118 @@ pub fn to_markdown_report(store: &Store, run_id: i64) -> Result<String, String> 
         return Ok(md);
     }
 
-    for (idx, f) in data.findings.iter().enumerate() {
-        let loc = if f.file_path.is_empty() {
-            "n/a".to_owned()
-        } else {
-            format!("{}:{}-{}", f.file_path, f.line_start, f.line_end)
-        };
-        let _ = writeln!(
-            md,
-            "### #{} [{}] {}",
-            f.id,
-            f.severity.to_ascii_uppercase(),
-            f.name
-        );
-        let _ = writeln!(md);
-        let _ = writeln!(md, "- **Class:** `{}`", f.vuln_class);
-        let _ = writeln!(md, "- **Status:** `{}`", f.status);
-        let _ = writeln!(md, "- **Quality:** {}", format_quality_badge(&f.quality));
-        let _ = writeln!(md, "- **Location:** `{loc}`");
-        if let Some(earlier) = f.possible_duplicate_of {
-            let _ = writeln!(md, "- **Possible duplicate of:** #{earlier}");
-        }
-        if !f.blob_sha256.is_empty() {
-            let _ = writeln!(md, "- **Code Slice SHA-256:** `{}`", f.blob_sha256);
-        }
-        if !f.worker.is_empty() {
-            let _ = writeln!(md, "- **Worker:** `{}`", f.worker);
-        }
-        if f.quality.stale_on_disk {
-            let _ = writeln!(
-                md,
-                "- **Staleness Warning:** {}",
-                f.quality.staleness_reason
-            );
-        }
-        let _ = writeln!(md);
-        let _ = writeln!(md, "**Summary:** {}", f.summary);
-        if !f.counterevidence.trim().is_empty() {
-            let _ = writeln!(md);
-            let _ = writeln!(md, "**Guard Check:** {}", f.counterevidence);
-        }
-        if !f.report_md.trim().is_empty() {
-            let _ = writeln!(md);
-            let _ = writeln!(md, "{}", f.report_md.trim());
-        }
-        if !f.code_slice.trim().is_empty() {
-            let fence = md_fence(&f.code_slice);
-            let _ = writeln!(md);
-            let _ = writeln!(md, "**Code Evidence (`{loc}`):**");
-            let _ = writeln!(md, "{fence}");
-            let _ = writeln!(md, "{}", f.code_slice.trim_end());
-            let _ = writeln!(md, "{fence}");
-        }
-
-        let arts = &data.artifacts[idx];
-        if !arts.is_empty() {
-            let _ = writeln!(md);
-            let _ = writeln!(md, "**Bound Proof Artifacts:**");
-            for a in arts {
-                if a.kind == "http_exchange" {
-                    let _ = writeln!(
-                        md,
-                        "- `{}` ({}, {}): `{} {}` -> HTTP {} | req SHA-256: `{}` | resp SHA-256: `{}`",
-                        a.kind,
-                        a.role,
-                        a.note,
-                        a.method,
-                        a.url,
-                        a.http_status.unwrap_or(0),
-                        a.blob_sha256,
-                        a.resp_sha256
-                    );
-                } else {
-                    let _ = writeln!(
-                        md,
-                        "- `{}` ({}, {}): recipe `{}` | log SHA-256: `{}`",
-                        a.kind, a.role, a.note, a.file_path, a.blob_sha256
-                    );
-                }
-                if !a.preview.trim().is_empty() {
-                    let fence = md_fence(&a.preview);
-                    let _ = writeln!(md, "{fence}");
-                    let _ = writeln!(md, "{}", a.preview.trim_end());
-                    let _ = writeln!(md, "{fence}");
-                }
-            }
-        }
-
-        if !f.verifications.is_empty() {
-            let _ = writeln!(md);
-            let _ = writeln!(md, "**Verification History:**");
-            for v in &f.verifications {
-                let _ = writeln!(
-                    md,
-                    "- `{}` [{}] ({}): {}",
-                    v.mode, v.verdict, v.created_at, v.notes
-                );
-            }
-        }
-        let _ = writeln!(md);
+    for (f, arts) in data.findings.iter().zip(&data.artifacts) {
+        write_finding_markdown(&mut md, f, arts);
     }
 
     Ok(md)
+}
+
+/// One finding as Markdown, the same text the run report has for it.
+pub fn to_markdown_finding(store: &Store, f: &DetailedFinding) -> String {
+    let mut md = String::new();
+    write_finding_markdown(&mut md, f, &load_bound_artifacts(store, f.id));
+    md
+}
+
+fn write_finding_markdown(md: &mut String, f: &DetailedFinding, arts: &[BoundArtifact]) {
+    let loc = if f.file_path.is_empty() {
+        "n/a".to_owned()
+    } else {
+        format!("{}:{}-{}", f.file_path, f.line_start, f.line_end)
+    };
+    let _ = writeln!(
+        md,
+        "### #{} [{}] {}",
+        f.id,
+        f.severity.to_ascii_uppercase(),
+        f.name
+    );
+    let _ = writeln!(md);
+    let _ = writeln!(md, "- **Class:** `{}`", f.vuln_class);
+    let _ = writeln!(md, "- **Status:** `{}`", f.status);
+    let _ = writeln!(md, "- **Quality:** {}", format_quality_badge(&f.quality));
+    let _ = writeln!(md, "- **Location:** `{loc}`");
+    if let Some(earlier) = f.possible_duplicate_of {
+        let _ = writeln!(md, "- **Possible duplicate of:** #{earlier}");
+    }
+    if !f.blob_sha256.is_empty() {
+        let _ = writeln!(md, "- **Code Slice SHA-256:** `{}`", f.blob_sha256);
+    }
+    if !f.worker.is_empty() {
+        let _ = writeln!(md, "- **Worker:** `{}`", f.worker);
+    }
+    if f.quality.stale_on_disk {
+        let _ = writeln!(
+            md,
+            "- **Staleness Warning:** {}",
+            f.quality.staleness_reason
+        );
+    }
+    let _ = writeln!(md);
+    let _ = writeln!(md, "**Summary:** {}", f.summary);
+    if !f.counterevidence.trim().is_empty() {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "**Guard Check:** {}", f.counterevidence);
+    }
+    if !f.report_md.trim().is_empty() {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "{}", f.report_md.trim());
+    }
+    if !f.code_slice.trim().is_empty() {
+        let fence = md_fence(&f.code_slice);
+        let _ = writeln!(md);
+        let _ = writeln!(md, "**Code Evidence (`{loc}`):**");
+        let _ = writeln!(md, "{fence}");
+        let _ = writeln!(md, "{}", f.code_slice.trim_end());
+        let _ = writeln!(md, "{fence}");
+    }
+
+    if !arts.is_empty() {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "**Bound Proof Artifacts:**");
+        for a in arts {
+            if a.kind == "http_exchange" {
+                let _ = writeln!(
+                    md,
+                    "- `{}` ({}, {}): `{} {}` -> HTTP {} | req SHA-256: `{}` | resp SHA-256: `{}`",
+                    a.kind,
+                    a.role,
+                    a.note,
+                    a.method,
+                    a.url,
+                    a.http_status.unwrap_or(0),
+                    a.blob_sha256,
+                    a.resp_sha256
+                );
+            } else {
+                let _ = writeln!(
+                    md,
+                    "- `{}` ({}, {}): recipe `{}` | log SHA-256: `{}`",
+                    a.kind, a.role, a.note, a.file_path, a.blob_sha256
+                );
+            }
+            if !a.preview.trim().is_empty() {
+                let fence = md_fence(&a.preview);
+                let _ = writeln!(md, "{fence}");
+                let _ = writeln!(md, "{}", a.preview.trim_end());
+                let _ = writeln!(md, "{fence}");
+            }
+        }
+    }
+
+    if !f.verifications.is_empty() {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "**Verification History:**");
+        for v in &f.verifications {
+            let _ = writeln!(
+                md,
+                "- `{}` [{}] ({}): {}",
+                v.mode, v.verdict, v.created_at, v.notes
+            );
+        }
+    }
+    let _ = writeln!(md);
 }
 
 fn escape_html(raw: &str) -> String {

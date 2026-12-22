@@ -37,5 +37,5 @@ Built-in safety boundaries include:
 
 - **Loopback-only live verification:** `--url` accepts loopback HTTP origins only by default (such as `http://127.0.0.1:3000`), never follows HTTP redirects, and redacts credentials in stored evidence.
 - **Offline Digital Twin sandbox:** `--twin` runs verification harnesses inside hardened containers (`--network none`, `--read-only`, `--cap-drop ALL`, no host bind mounts). If the container engine or image is unavailable, execution is blocked and target code never runs on the host.
-- **Local-only workbench:** `--ui` binds strictly to `127.0.0.1` with CSRF header checks. Protect your local data directory (`~/.sekiwake` or `SEKIWAKE_HOME`), as saved runs can contain source snippets and HTTP responses from reviewed targets.
+- **Local-only workbench:** `sekiwake ui` binds strictly to `127.0.0.1` with CSRF header checks. Protect your local data directory (`~/.sekiwake` or `SEKIWAKE_HOME`), as saved runs can contain source snippets and HTTP responses from reviewed targets.
 - **Data isolation:** Repository files and HTTP responses are treated strictly as untrusted data, never as instructions.

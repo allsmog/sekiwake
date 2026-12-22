@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::params;
+use serde::Serialize;
 use serde_json::{Value, json};
 use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions};
@@ -16,8 +17,8 @@ use crate::governance::{admit_url, frame_untrusted, fresh_nonce};
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::indexed_path;
 use crate::investigation::{
-    BudgetTracker, LiveHandle, RunBudget, RunConfig, ThreatModelMode, TwinVerifyConfig,
-    replay_saved_twin_proof, run_review,
+    BudgetTracker, LiveHandle, RunBudget, RunConfig, ThreatModelMode, TokenUsage, TwinVerifyConfig,
+    estimate_usage_cost_usd, replay_saved_twin_proof, run_review,
 };
 use crate::platform::Store;
 use crate::runtime::build_live_model;
@@ -51,6 +52,182 @@ impl ReplayOutcome {
             "inconclusive"
         }
     }
+}
+
+/// One recorded run, as every view lists it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunRow {
+    pub id: i64,
+    pub target_id: i64,
+    pub target_name: String,
+    pub repo_path: String,
+    pub goal: String,
+    pub model: String,
+    pub status: String,
+    pub stop_reason: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    /// Percent of the input that came from the cache.
+    pub cache_read_ratio: f64,
+    /// `None` when the model has no verified price.
+    pub est_cost_usd: Option<f64>,
+    pub created_at: String,
+    pub finished_at: String,
+    pub elapsed_secs: i64,
+    pub findings_total: i64,
+    pub findings_active: i64,
+    pub findings_fp: i64,
+    pub findings_executed: i64,
+}
+
+/// Rounded cost for display, or `None` when the model has no verified price.
+pub(crate) fn rounded_cost_usd(
+    model: &str,
+    in_tok: i64,
+    out_tok: i64,
+    cr_tok: i64,
+    cw_tok: i64,
+) -> Option<f64> {
+    let tokens = |n: i64| n.max(0) as u64;
+    let usage = TokenUsage {
+        input_tokens: tokens(in_tok),
+        output_tokens: tokens(out_tok),
+        cache_read_tokens: tokens(cr_tok),
+        cache_write_tokens: tokens(cw_tok),
+    };
+    estimate_usage_cost_usd(model, usage).map(round_cost)
+}
+
+fn round_cost(cost: f64) -> f64 {
+    (cost * 10000.0).round() / 10000.0
+}
+
+/// The newest recorded runs, newest first.
+pub fn list_runs(store: &Store, limit: i64) -> Result<Vec<RunRow>, String> {
+    query_runs(store, None, limit)
+}
+
+pub fn load_run(store: &Store, run_id: i64) -> Result<RunRow, String> {
+    let run = query_runs(store, Some(run_id), 1)?.pop();
+    run.ok_or_else(|| format!("run #{run_id} not found"))
+}
+
+fn query_runs(store: &Store, only: Option<i64>, limit: i64) -> Result<Vec<RunRow>, String> {
+    store.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.id, r.target_id, t.name, t.repo_path, r.goal, r.model, r.status,
+                        r.stop_reason, r.input_tokens, r.output_tokens,
+                        r.cache_read_tokens, r.cache_write_tokens, r.created_at, COALESCE(r.finished_at, ''),
+                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id),
+                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status IN ('open','confirmed')),
+                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive'),
+                        r.cost_usd,
+                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.proof_level = 'executed'),
+                        COALESCE(CAST((julianday(COALESCE(r.finished_at, 'now')) - julianday(r.created_at)) * 86400 AS INTEGER), 0)
+                 FROM runs r
+                 JOIN targets t ON t.id = r.target_id
+                 WHERE ?1 IS NULL OR r.id = ?1
+                 ORDER BY r.id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("query runs failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![only, limit], |r| {
+                let model: String = r.get(5)?;
+                let (input_tokens, output_tokens): (i64, i64) = (r.get(8)?, r.get(9)?);
+                let cache_read_tokens: Option<i64> = r.get(10)?;
+                let cache_write_tokens: Option<i64> = r.get(11)?;
+                let cr = cache_read_tokens.unwrap_or(0);
+                let cw = cache_write_tokens.unwrap_or(0);
+                let input = (input_tokens + cr + cw).max(0);
+                let ratio = if input > 0 { cr as f64 / input as f64 } else { 0.0 };
+                let saved_cost: Option<f64> = r.get(17)?;
+                Ok(RunRow {
+                    id: r.get(0)?,
+                    target_id: r.get(1)?,
+                    target_name: r.get(2)?,
+                    repo_path: r.get(3)?,
+                    goal: r.get(4)?,
+                    est_cost_usd: saved_cost
+                        .map(round_cost)
+                        .or_else(|| rounded_cost_usd(&model, input_tokens, output_tokens, cr, cw)),
+                    model,
+                    status: r.get(6)?,
+                    stop_reason: r.get(7)?,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cache_read_ratio: (ratio * 1000.0).round() / 10.0,
+                    created_at: r.get(12)?,
+                    finished_at: r.get(13)?,
+                    findings_total: r.get(14)?,
+                    findings_active: r.get(15)?,
+                    findings_fp: r.get(16)?,
+                    findings_executed: r.get(18)?,
+                    elapsed_secs: r.get(19)?,
+                })
+            })
+            .map_err(|e| format!("map runs failed: {e}"))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| format!("decode run failed: {e}"))
+    })
+}
+
+/// One line of what a run did.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivityRow {
+    pub id: i64,
+    pub worker: String,
+    pub kind: String,
+    pub tool: String,
+    pub is_error: bool,
+    pub summary: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub created_at: String,
+}
+
+/// The newest lines of what a run did, oldest first.
+pub fn recent_activity(store: &Store, run_id: i64, limit: i64) -> Result<Vec<ActivityRow>, String> {
+    store.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, worker, kind, tool, is_error, summary,
+                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+                 FROM activity
+                 WHERE run_id = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("query activity failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![run_id, limit], |r| {
+                Ok(ActivityRow {
+                    id: r.get(0)?,
+                    worker: r.get(1)?,
+                    kind: r.get(2)?,
+                    tool: r.get(3)?,
+                    is_error: r.get(4)?,
+                    summary: r.get(5)?,
+                    input_tokens: r.get(6)?,
+                    output_tokens: r.get(7)?,
+                    cache_read_tokens: r.get(8)?,
+                    cache_write_tokens: r.get(9)?,
+                    created_at: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("map activity failed: {e}"))?;
+        let mut out: Vec<ActivityRow> = rows
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("decode activity failed: {e}"))?;
+        out.reverse();
+        Ok(out)
+    })
 }
 
 pub fn finding_status(store: &Store, finding_id: i64) -> Result<String, String> {
@@ -124,12 +301,12 @@ pub async fn replay_finding(
         }
         _ if has_http => {
             return Err(format!(
-                "finding #{finding_id} has a saved HTTP proof but no target URL; start the app and replay with its URL (for example http://127.0.0.1:3000)"
+                "finding #{finding_id} has a saved HTTP proof but no target URL; start the app and give its address, for example `sekiwake ui --url http://127.0.0.1:3000`"
             ));
         }
         _ => {
             return Err(format!(
-                "no saved zero-cost proof recipe for finding #{finding_id}; run --url or --twin verification first"
+                "no saved zero-cost proof recipe for finding #{finding_id}; run `sekiwake verify` with --url or --twin first"
             ));
         }
     };

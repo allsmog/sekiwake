@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -8,13 +7,16 @@ use strands::{Agent, InvokeLimits, InvokeOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::finding::{REPORT_CSP, list_findings_detailed, to_sarif_json, update_finding_status};
+use crate::finding::{
+    REPORT_CSP, list_findings_detailed, load_proof_detail, to_sarif_json, update_finding_status,
+};
 use crate::governance::{
-    confine_path, frame_untrusted, fresh_nonce, has_local_image, redact_secrets,
+    ScopedTarget, frame_untrusted, fresh_nonce, has_local_image, redact_secrets,
 };
 use crate::investigation::{
     BudgetTracker, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
-    RunBudget, replay_finding, retest_with_model, start_file_audit,
+    RunBudget, list_runs, load_run, recent_activity, replay_finding, retest_with_model,
+    rounded_cost_usd, start_file_audit,
 };
 use crate::platform::Store;
 use crate::runtime::{DEFAULT_MODEL, build_live_model};
@@ -22,9 +24,6 @@ use crate::surface::coverage_counts;
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
-const MAX_HTTP_REQ_PREVIEW_CHARS: usize = 4096;
-const MAX_HTTP_RESP_PREVIEW_CHARS: usize = 6144;
-const MAX_TWIN_LOG_PREVIEW_CHARS: usize = 12_000;
 
 #[derive(Debug, Serialize)]
 pub struct HttpResponse {
@@ -101,7 +100,8 @@ struct RetestRequest {
 
 /// Starts the localhost-only (`127.0.0.1`) embedded HTTP server serving the Sekiwake
 /// workbench UI and JSON APIs directly from the SQLite WAL store.
-pub async fn serve_ui(store: Store, port: u16) -> Result<(), String> {
+/// `target` is the running app that replays go to instead of the saved address.
+pub async fn serve_ui(store: Store, port: u16, target: Option<ScopedTarget>) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr)
         .await
@@ -119,6 +119,7 @@ pub async fn serve_ui(store: Store, port: u16) -> Result<(), String> {
             }
         };
         let st = store.clone();
+        let target = target.clone();
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(8192);
             let mut tmp = [0u8; 4096];
@@ -193,7 +194,7 @@ pub async fn serve_ui(store: Store, port: u16) -> Result<(), String> {
             let body_slice = &buf[hend..buf.len().min(hend + content_len)];
             let body = String::from_utf8_lossy(body_slice).to_string();
 
-            let resp = handle_api_request(&st, method, path, &body).await;
+            let resp = handle_api_request_for(&st, target.as_ref(), method, path, &body).await;
             let _ = write_http_response(&mut stream, &resp).await;
         });
     }
@@ -278,9 +279,20 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Pure request router exposed publicly for deterministic unit/integration testing.
+/// `handle_api_request_for` a workbench that was started without a target address.
 pub async fn handle_api_request(
     store: &Store,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> HttpResponse {
+    handle_api_request_for(store, None, method, path, body).await
+}
+
+/// Pure request router exposed publicly for deterministic unit/integration testing.
+pub async fn handle_api_request_for(
+    store: &Store,
+    target: Option<&ScopedTarget>,
     method: &str,
     path: &str,
     body: &str,
@@ -289,8 +301,8 @@ pub async fn handle_api_request(
         return HttpResponse::workbench();
     }
     if method == "GET" && path == "/api/runs" {
-        return match query_runs(store) {
-            Ok(v) => HttpResponse::ok_json(v),
+        return match list_runs(store, 50) {
+            Ok(runs) => HttpResponse::ok_json(json!({ "runs": runs })),
             Err(e) => HttpResponse::err_json(500, e),
         };
     }
@@ -371,7 +383,7 @@ pub async fn handle_api_request(
             let Ok(finding_id) = id_s.parse::<i64>() else {
                 return HttpResponse::err_json(400, "invalid finding_id");
             };
-            replay_response(store, finding_id).await
+            replay_response(store, target, finding_id).await
         }
         ("POST", ["api", "findings", id_s, "retest"]) => {
             let Ok(finding_id) = id_s.parse::<i64>() else {
@@ -380,7 +392,7 @@ pub async fn handle_api_request(
             // Only an explicit force_llm spends money; anything else is the free replay.
             let req = serde_json::from_str::<RetestRequest>(body).unwrap_or_default();
             if !req.force_llm {
-                return replay_response(store, finding_id).await;
+                return replay_response(store, target, finding_id).await;
             }
             match retest_with_model(store, finding_id, None).await {
                 Ok((verdict, notes)) => HttpResponse::ok_json(json!({
@@ -432,8 +444,12 @@ pub async fn handle_api_request(
     }
 }
 
-async fn replay_response(store: &Store, finding_id: i64) -> HttpResponse {
-    match replay_finding(store, finding_id, None).await {
+async fn replay_response(
+    store: &Store,
+    target: Option<&ScopedTarget>,
+    finding_id: i64,
+) -> HttpResponse {
+    match replay_finding(store, finding_id, target.map(ScopedTarget::origin)).await {
         Ok(res) => HttpResponse::ok_json(json!({
             "finding_id": finding_id,
             "mode": format!("{}_replay_zero_cost", res.mode),
@@ -446,28 +462,6 @@ async fn replay_response(store: &Store, finding_id: i64) -> HttpResponse {
         Err(e) if e.ends_with("not found") => HttpResponse::err_json(404, e),
         Err(e) => HttpResponse::err_json(409, e),
     }
-}
-
-/// Rounded cost for display, or `None` when the model has no verified price.
-fn estimate_cost_usd(
-    model: &str,
-    in_tok: i64,
-    out_tok: i64,
-    cr_tok: i64,
-    cw_tok: i64,
-) -> Option<f64> {
-    let tokens = |n: i64| n.max(0) as u64;
-    let usage = crate::investigation::TokenUsage {
-        input_tokens: tokens(in_tok),
-        output_tokens: tokens(out_tok),
-        cache_read_tokens: tokens(cr_tok),
-        cache_write_tokens: tokens(cw_tok),
-    };
-    crate::investigation::estimate_usage_cost_usd(model, usage).map(round_cost)
-}
-
-fn round_cost(cost: f64) -> f64 {
-    (cost * 10000.0).round() / 10000.0
 }
 
 fn cost_label(run: &Value) -> String {
@@ -529,35 +523,6 @@ async fn query_preflight() -> Value {
         "twin_node_image": twin_node_image,
         "codeql_available": codeql_available,
     })
-}
-
-pub(super) fn read_blob_preview(store: &Store, sha256: &str, max_chars: usize) -> String {
-    let trimmed = sha256.trim();
-    if trimmed.len() < 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return String::new();
-    }
-    let Ok(raw) = std::fs::read(store.blob_path(trimmed)) else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(&raw);
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        out.push_str("\n... [truncated]");
-    }
-    out
-}
-
-fn parse_twin_log_header(preview: &str) -> (Option<i32>, bool) {
-    let mut exit_code = None;
-    let mut timed_out = false;
-    for line in preview.lines().take(6) {
-        if let Some(rest) = line.strip_prefix("exit_code=") {
-            exit_code = rest.trim().parse::<i32>().ok();
-        } else if let Some(rest) = line.strip_prefix("timed_out=") {
-            timed_out = rest.trim().eq_ignore_ascii_case("true");
-        }
-    }
-    (exit_code, timed_out)
 }
 
 /// A sandbox proof input as text for the page: redacted, and cut to a readable length.
@@ -632,269 +597,28 @@ fn parse_twin_spec_meta(mode: &str, verdict: &str, raw_spec: &str, created_at: &
     Value::Null
 }
 
-fn load_code_context_lines(
-    repo_path: &str,
-    file_path: &str,
-    line_start: i64,
-    line_end: i64,
-    stale_on_disk: bool,
-) -> (Vec<String>, Vec<String>, i64) {
-    if stale_on_disk || repo_path.is_empty() || file_path.is_empty() || line_start < 1 {
-        return (Vec::new(), Vec::new(), line_start.max(1));
-    }
-    let repo = PathBuf::from(repo_path);
-    let Ok(abs) = confine_path(&repo, file_path) else {
-        return (Vec::new(), Vec::new(), line_start.max(1));
-    };
-    let Ok(src) = std::fs::read_to_string(&abs) else {
-        return (Vec::new(), Vec::new(), line_start.max(1));
-    };
-    let lines: Vec<&str> = src.lines().collect();
-    if lines.is_empty() {
-        return (Vec::new(), Vec::new(), line_start.max(1));
-    }
-    let s = (line_start as usize).min(lines.len());
-    let e = (line_end.max(line_start) as usize).min(lines.len());
-    let before_start = s.saturating_sub(3).max(1);
-    let after_end = (e + 3).min(lines.len());
-    let before = if before_start < s {
-        lines[before_start - 1..s - 1]
-            .iter()
-            .map(|l| (*l).to_owned())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let after = if e < after_end {
-        lines[e..after_end]
-            .iter()
-            .map(|l| (*l).to_owned())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    (before, after, before_start as i64)
-}
-
+/// The findings of a run as the page reads them: each with its proof and code around it.
 fn enrich_findings_with_proofs(
     store: &Store,
     findings: &[crate::finding::DetailedFinding],
     repo_path: &str,
 ) -> Result<Vec<Value>, String> {
-    store.with_conn(|conn| {
-        let mut http_stmt = conn
-            .prepare(
-                "SELECT b.role, b.note, b.position,
-                        e.id, e.method, e.url, COALESCE(e.http_status, 0),
-                        e.req_head, e.resp_head,
-                        e.blob_sha256, e.blob_len, e.resp_sha256, e.resp_len,
-                        e.captured_at
-                 FROM finding_evidence_bindings b
-                 JOIN evidence_snapshots e ON e.id = b.snapshot_id
-                 WHERE b.finding_id = ?1 AND e.kind = 'http_exchange'
-                 ORDER BY b.position ASC, b.id ASC",
-            )
-            .map_err(|e| format!("prepare http_exchange query failed: {e}"))?;
-        let mut twin_stmt = conn
-            .prepare(
-                "SELECT b.role, b.note, b.position,
-                        e.id, e.file_path, e.blob_sha256, e.blob_len, e.captured_at
-                 FROM finding_evidence_bindings b
-                 JOIN evidence_snapshots e ON e.id = b.snapshot_id
-                 WHERE b.finding_id = ?1 AND e.kind = 'twin_log'
-                 ORDER BY b.position ASC, b.id ASC",
-            )
-            .map_err(|e| format!("prepare twin_log query failed: {e}"))?;
-        let mut spec_stmt = conn
-            .prepare(
-                "SELECT mode, verdict, twin_spec, created_at
-                 FROM finding_verifications
-                 WHERE finding_id = ?1 AND twin_spec IS NOT NULL
-                   AND twin_spec != '' AND twin_spec != '{}'
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .map_err(|e| format!("prepare twin_spec query failed: {e}"))?;
-        let mut node_stmt = conn
-            .prepare("SELECT node_id FROM findings WHERE id = ?1")
-            .map_err(|e| format!("prepare finding node_id query failed: {e}"))?;
-
-        let mut enriched = Vec::with_capacity(findings.len());
-        for f in findings {
-            let mut obj = serde_json::to_value(f)
-                .map_err(|e| format!("serialize finding #{} failed: {e}", f.id))?;
-            let node_id: Option<i64> = node_stmt
-                .query_row(params![f.id], |r| r.get(0))
-                .ok()
-                .flatten();
-
-            let http_exchanges: Vec<Value> = http_stmt
-                .query_map(params![f.id], |r| {
-                    let role: String = r.get(0)?;
-                    let note: String = r.get(1)?;
-                    let position: i64 = r.get(2)?;
-                    let snapshot_id: String = r.get(3)?;
-                    let method: String = r.get(4)?;
-                    let url: String = r.get(5)?;
-                    let http_status: i64 = r.get(6)?;
-                    let req_head: String = r.get(7)?;
-                    let resp_head: String = r.get(8)?;
-                    let blob_sha256: String = r.get(9)?;
-                    let blob_len: i64 = r.get(10)?;
-                    let resp_sha256: String = r.get(11)?;
-                    let resp_len: i64 = r.get(12)?;
-                    let captured_at: String = r.get(13)?;
-                    let req_body_preview =
-                        read_blob_preview(store, &blob_sha256, MAX_HTTP_REQ_PREVIEW_CHARS);
-                    let resp_body_preview =
-                        read_blob_preview(store, &resp_sha256, MAX_HTTP_RESP_PREVIEW_CHARS);
-                    Ok(json!({
-                        "snapshot_id": snapshot_id,
-                        "role": role,
-                        "note": note,
-                        "position": position,
-                        "method": method,
-                        "url": url,
-                        "http_status": http_status,
-                        "req_head": req_head,
-                        "resp_head": resp_head,
-                        "blob_sha256": blob_sha256,
-                        "blob_len": blob_len,
-                        "resp_sha256": resp_sha256,
-                        "resp_len": resp_len,
-                        "req_body_preview": redact_secrets(&req_body_preview),
-                        "resp_body_preview": redact_secrets(&resp_body_preview),
-                        "captured_at": captured_at,
-                    }))
-                })
-                .map_err(|e| format!("query http_exchanges for #{} failed: {e}", f.id))?
-                .flatten()
-                .collect();
-
-            let twin_logs: Vec<Value> = twin_stmt
-                .query_map(params![f.id], |r| {
-                    let role: String = r.get(0)?;
-                    let note: String = r.get(1)?;
-                    let position: i64 = r.get(2)?;
-                    let snapshot_id: String = r.get(3)?;
-                    let recipe: String = r.get(4)?;
-                    let blob_sha256: String = r.get(5)?;
-                    let blob_len: i64 = r.get(6)?;
-                    let captured_at: String = r.get(7)?;
-                    let log_preview =
-                        read_blob_preview(store, &blob_sha256, MAX_TWIN_LOG_PREVIEW_CHARS);
-                    let (exit_code, timed_out) = parse_twin_log_header(&log_preview);
-                    Ok(json!({
-                        "snapshot_id": snapshot_id,
-                        "role": role,
-                        "note": note,
-                        "position": position,
-                        "recipe": recipe,
-                        "exit_code": exit_code,
-                        "timed_out": timed_out,
-                        "blob_sha256": blob_sha256,
-                        "blob_len": blob_len,
-                        "log_preview": log_preview,
-                        "captured_at": captured_at,
-                    }))
-                })
-                .map_err(|e| format!("query twin_logs for #{} failed: {e}", f.id))?
-                .flatten()
-                .collect();
-
-            let twin_spec: Value = spec_stmt
-                .query_row(params![f.id], |r| {
-                    let mode: String = r.get(0)?;
-                    let verdict: String = r.get(1)?;
-                    let raw: String = r.get(2)?;
-                    let created_at: String = r.get(3)?;
-                    Ok(parse_twin_spec_meta(&mode, &verdict, &raw, &created_at))
-                })
-                .unwrap_or(Value::Null);
-
-            let (context_before, context_after, context_start_line) = load_code_context_lines(
-                repo_path,
-                &f.file_path,
-                f.line_start,
-                f.line_end,
-                f.quality.stale_on_disk,
-            );
-
-            if let Some(map) = obj.as_object_mut() {
-                map.insert("node_id".to_owned(), json!(node_id));
-                map.insert("http_exchanges".to_owned(), json!(http_exchanges));
-                map.insert("twin_logs".to_owned(), json!(twin_logs));
-                map.insert("twin_spec".to_owned(), twin_spec);
-                map.insert("context_before".to_owned(), json!(context_before));
-                map.insert("context_after".to_owned(), json!(context_after));
-                map.insert("context_start_line".to_owned(), json!(context_start_line));
-            }
-            enriched.push(obj);
+    let mut enriched = Vec::with_capacity(findings.len());
+    for f in findings {
+        let proof = load_proof_detail(store, f, repo_path)?;
+        let twin_spec = proof.saved.first().map_or(Value::Null, |s| {
+            parse_twin_spec_meta(&s.mode, &s.verdict, &s.spec, &s.created_at)
+        });
+        let fail = |e| format!("serialize finding #{} failed: {e}", f.id);
+        let mut obj = serde_json::to_value(f).map_err(fail)?;
+        let extra = serde_json::to_value(&proof).map_err(fail)?;
+        if let (Value::Object(map), Value::Object(extra)) = (&mut obj, extra) {
+            map.extend(extra);
+            map.insert("twin_spec".to_owned(), twin_spec);
         }
-        Ok(enriched)
-    })
-}
-
-fn query_runs(store: &Store) -> Result<Value, String> {
-    store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT r.id, r.target_id, t.name, t.repo_path, r.goal, r.model, r.status,
-                        r.stop_reason, r.input_tokens, r.output_tokens,
-                        r.cache_read_tokens, r.cache_write_tokens, r.created_at, COALESCE(r.finished_at, ''),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status IN ('open','confirmed')),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive'),
-                        r.cost_usd
-                 FROM runs r
-                 JOIN targets t ON t.id = r.target_id
-                 ORDER BY r.id DESC
-                 LIMIT 50",
-            )
-            .map_err(|e| format!("query runs failed: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                let model: String = r.get(5)?;
-                let in_tok: i64 = r.get(8)?;
-                let out_tok: i64 = r.get(9)?;
-                let cr_opt: Option<i64> = r.get(10)?;
-                let cw_opt: Option<i64> = r.get(11)?;
-                let cr = cr_opt.unwrap_or(0);
-                let cw = cw_opt.unwrap_or(0);
-                let denom = (in_tok + cr + cw).max(0);
-                let cache_ratio = if denom > 0 {
-                    cr as f64 / denom as f64
-                } else {
-                    0.0
-                };
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "target_id": r.get::<_, i64>(1)?,
-                    "target_name": r.get::<_, String>(2)?,
-                    "repo_path": r.get::<_, String>(3)?,
-                    "goal": r.get::<_, String>(4)?,
-                    "model": model,
-                    "status": r.get::<_, String>(6)?,
-                    "stop_reason": r.get::<_, String>(7)?,
-                    "input_tokens": in_tok,
-                    "output_tokens": out_tok,
-                    "cache_read_tokens": cr_opt,
-                    "cache_write_tokens": cw_opt,
-                    "cache_read_ratio": (cache_ratio * 1000.0).round() / 10.0,
-                    "est_cost_usd": r.get::<_, Option<f64>>(17)?.map(round_cost).or_else(|| estimate_cost_usd(&model, in_tok, out_tok, cr, cw)),
-                    "created_at": r.get::<_, String>(12)?,
-                    "finished_at": r.get::<_, String>(13)?,
-                    "findings_total": r.get::<_, i64>(14)?,
-                    "findings_active": r.get::<_, i64>(15)?,
-                    "findings_fp": r.get::<_, i64>(16)?,
-                }))
-            })
-            .map_err(|e| format!("map runs failed: {e}"))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("decode run failed: {e}"))?);
-        }
-        Ok(json!({ "runs": out }))
-    })
+        enriched.push(obj);
+    }
+    Ok(enriched)
 }
 
 fn classify_lane(worker: &str, kind: &str) -> &'static str {
@@ -917,83 +641,8 @@ fn classify_lane(worker: &str, kind: &str) -> &'static str {
 }
 
 fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
-    struct RunMetaRow {
-        target_id: i64,
-        t_name: String,
-        repo_path: String,
-        goal: String,
-        model: String,
-        status: String,
-        stop_reason: String,
-        in_tok: i64,
-        out_tok: i64,
-        cr_opt: Option<i64>,
-        cw_opt: Option<i64>,
-        created_at: String,
-        finished_at: String,
-        cost_usd: Option<f64>,
-    }
-
-    let (target_id, repo_path, run_meta, model_name, lanes, threat_model) = store.with_conn(|conn| {
-        let row = conn
-            .query_row(
-                "SELECT r.target_id, t.name, t.repo_path, r.goal, r.model, r.status, r.stop_reason,
-                        r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens,
-                        r.created_at, COALESCE(r.finished_at, ''), r.cost_usd
-                 FROM runs r JOIN targets t ON t.id = r.target_id
-                 WHERE r.id = ?1",
-                params![run_id],
-                |r| {
-                    Ok(RunMetaRow {
-                        target_id: r.get(0)?,
-                        t_name: r.get(1)?,
-                        repo_path: r.get(2)?,
-                        goal: r.get(3)?,
-                        model: r.get(4)?,
-                        status: r.get(5)?,
-                        stop_reason: r.get(6)?,
-                        in_tok: r.get(7)?,
-                        out_tok: r.get(8)?,
-                        cr_opt: r.get(9)?,
-                        cw_opt: r.get(10)?,
-                        created_at: r.get(11)?,
-                        finished_at: r.get(12)?,
-                        cost_usd: r.get(13)?,
-                    })
-                },
-            )
-            .map_err(|_| format!("run #{run_id} not found"))?;
-
-        let cr = row.cr_opt.unwrap_or(0);
-        let cw = row.cw_opt.unwrap_or(0);
-        let denom = (row.in_tok + cr + cw).max(0);
-        let cache_ratio = if denom > 0 { cr as f64 / denom as f64 } else { 0.0 };
-        let est_cost = row
-            .cost_usd
-            .map(round_cost)
-            .or_else(|| estimate_cost_usd(&row.model, row.in_tok, row.out_tok, cr, cw));
-        let repo_path = row.repo_path.clone();
-        let run_meta = json!({
-            "id": run_id,
-            "target_id": row.target_id,
-            "target_name": row.t_name,
-            "repo_path": row.repo_path,
-            "goal": row.goal,
-            "model": row.model,
-            "status": row.status,
-            "stop_reason": row.stop_reason,
-            "input_tokens": row.in_tok,
-            "output_tokens": row.out_tok,
-            "cache_read_tokens": row.cr_opt,
-            "cache_write_tokens": row.cw_opt,
-            "cache_read_ratio": (cache_ratio * 1000.0).round() / 10.0,
-            "est_cost_usd": est_cost,
-            "created_at": row.created_at,
-            "finished_at": row.finished_at,
-        });
-        let target_id = row.target_id;
-        let model = row.model;
-
+    let run = load_run(store, run_id)?;
+    let (lanes, threat_model) = store.with_conn(|conn| {
         #[derive(Default)]
         struct LaneAcc {
             tool_calls: i64,
@@ -1041,8 +690,8 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
         let lanes: Vec<Value> = by_lane
             .into_iter()
             .map(|(lane, a)| {
-                let cost = estimate_cost_usd(
-                    &model,
+                let cost = rounded_cost_usd(
+                    &run.model,
                     a.input_tokens,
                     a.output_tokens,
                     a.cache_read_tokens,
@@ -1072,15 +721,14 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
             )
             .unwrap_or_default();
 
-        Ok((target_id, repo_path, run_meta, model, lanes, threat_model))
+        Ok((lanes, threat_model))
     })?;
 
-    let coverage = coverage_counts(store, target_id, run_id)?;
+    let coverage = coverage_counts(store, run.target_id, run_id)?;
     let detailed = list_findings_detailed(store, run_id)?;
-    let findings = enrich_findings_with_proofs(store, &detailed, &repo_path)?;
-    let _ = model_name;
+    let findings = enrich_findings_with_proofs(store, &detailed, &run.repo_path)?;
     Ok(json!({
-        "run": run_meta,
+        "run": run,
         "coverage": coverage,
         "lanes": lanes,
         "threat_model": threat_model,
@@ -1100,6 +748,7 @@ fn query_run_sarif(store: &Store, run_id: i64) -> Result<Value, String> {
 }
 
 fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
+    let activity = recent_activity(store, run_id, 200)?;
     store.with_conn(|conn| {
         let target_id: i64 = conn
             .query_row("SELECT target_id FROM runs WHERE id = ?1", params![run_id], |r| {
@@ -1293,40 +942,6 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                 edges.push(r);
             }
         }
-
-        let mut activity = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT id, worker, kind, tool, is_error, summary,
-                            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
-                     FROM activity
-                     WHERE run_id = ?1
-                     ORDER BY id DESC LIMIT 200",
-                )
-                .map_err(|e| format!("query activity failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "worker": r.get::<_, String>(1)?,
-                        "kind": r.get::<_, String>(2)?,
-                        "tool": r.get::<_, String>(3)?,
-                        "is_error": r.get::<_, i64>(4)? != 0,
-                        "summary": r.get::<_, String>(5)?,
-                        "input_tokens": r.get::<_, i64>(6)?,
-                        "output_tokens": r.get::<_, i64>(7)?,
-                        "cache_read_tokens": r.get::<_, i64>(8)?,
-                        "cache_write_tokens": r.get::<_, i64>(9)?,
-                        "created_at": r.get::<_, String>(10)?,
-                    }))
-                })
-                .map_err(|e| format!("map activity failed: {e}"))?;
-            for r in rows.flatten() {
-                activity.push(r);
-            }
-        }
-        activity.reverse();
 
         Ok(json!({
             "goals": goals,
@@ -1974,6 +1589,7 @@ mod tests {
     use crate::governance::TwinOutput;
     use crate::investigation::commit_twin_proof;
     use crate::surface::index_repo;
+    use std::path::PathBuf;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

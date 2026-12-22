@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -550,6 +551,46 @@ pub fn git_diff_changed_files(
         }
     }
     Ok(files.into_iter().collect())
+}
+
+/// Runs a program the operator chose, such as `$EDITOR`, in the operator's terminal and waits
+/// for it. It starts directly, without a shell, so an argument is never read as a command.
+pub(crate) fn run_operator_program(argv: &[OsString]) -> std::io::Result<ExitStatus> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| std::io::Error::other("no program was given"))?;
+    Command::new(program).args(args).status()
+}
+
+/// Gives `text` to a clipboard tool. False when the tool is missing, fails, or hangs.
+pub(crate) fn pipe_to_operator_program(tool: &str, args: &[&str], text: &str) -> bool {
+    let Ok(mut child) = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return written && status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

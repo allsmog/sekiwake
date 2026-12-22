@@ -4,10 +4,10 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::finding::{
-    list_findings_detailed, to_markdown_report, to_sarif_json, update_finding_status,
+    list_findings_detailed, read_blob_preview, to_markdown_report, to_sarif_json,
+    update_finding_status,
 };
 use crate::governance::{frame_untrusted, fresh_nonce, redact_secrets};
-use crate::interface::web::read_blob_preview;
 use crate::investigation::{finding_status, replay_finding};
 use crate::platform::Store;
 
@@ -195,8 +195,8 @@ fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
 fn tool_ok(id: Value, source: &str, text: String, mut structured: Value) -> Value {
     if text.len() > MAX_RESULT_BYTES {
         let hint = match source {
-            "export_sarif" => "run `sekiwake --sarif-run <run_id>` to get the whole file",
-            "export_markdown" => "run `sekiwake --markdown-run <run_id>` to get the whole file",
+            "export_sarif" => "run `sekiwake report <run_id> --format sarif` to get the whole file",
+            "export_markdown" => "run `sekiwake report <run_id>` to get the whole file",
             _ => "ask for one finding or run at a time",
         };
         let msg = format!(
@@ -494,7 +494,7 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-fn ensure_run_exists(store: &Store, run_id: i64) -> Result<(), String> {
+pub(super) fn ensure_run_exists(store: &Store, run_id: i64) -> Result<(), String> {
     store.with_conn(|conn| {
         conn.query_row("SELECT id FROM runs WHERE id = ?1", params![run_id], |r| {
             r.get::<_, i64>(0)
@@ -504,7 +504,7 @@ fn ensure_run_exists(store: &Store, run_id: i64) -> Result<(), String> {
     })
 }
 
-fn tool_list_runs(store: &Store, limit: i64) -> Result<Value, String> {
+pub(super) fn tool_list_runs(store: &Store, limit: i64) -> Result<Value, String> {
     store.with_conn(|conn| {
         let mut stmt = conn
             .prepare(

@@ -539,7 +539,7 @@ const RELATION = { spawns: 'starts', derived_from: 'comes from', yields: 'found'
 const KIND = { goal: 'Goal', intent: 'Check', fact: 'Fact', finding: 'Finding' };
 
 /* Every command the page tells you to type. */
-const COMMAND = { start: 'sekiwake ../my-app', open: 'sekiwake --ui', app: '--url http://127.0.0.1:3000', sandbox: '--twin' };
+const COMMAND = { start: 'sekiwake ../my-app', open: 'sekiwake ui', app: '--url http://127.0.0.1:3000', sandbox: '--twin' };
 
 const say = (map, key) => (Object.hasOwn(map, key) ? map[key] : String(key ?? '').replaceAll('_', ' '));
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;

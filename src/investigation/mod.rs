@@ -44,8 +44,10 @@ use crate::surface::{CoverageCounts, SymbolIndex, coverage_counts, index_repo};
 pub use budget::{
     BudgetTracker, DEFAULT_LIMIT_TURNS, RunBudget, SpendSummary, estimate_usage_cost_usd,
 };
+pub(crate) use followup::rounded_cost_usd;
 pub use followup::{
-    ReplayOutcome, finding_status, replay_finding, retest_with_model, start_file_audit,
+    ActivityRow, ReplayOutcome, RunRow, finding_status, list_runs, load_run, recent_activity,
+    replay_finding, retest_with_model, start_file_audit,
 };
 pub use live_verifier::LiveVerifySummary;
 use playbooks::REPO_RULES_PATH;

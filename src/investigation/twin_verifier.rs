@@ -1972,7 +1972,7 @@ fn alter_finding_code(
     };
     if picked.is_empty() || code.functions.len() < saved.len() {
         return Err(format!(
-            "`{}` is no longer all in {file}: it was renamed, moved, or given other parameters; run --twin-run again",
+            "`{}` is no longer all in {file}: it was renamed, moved, or given other parameters; run `sekiwake verify` with --twin again",
             target.code.names()
         ));
     }
@@ -2174,7 +2174,7 @@ impl TwinJob<'_> {
     fn text(&self, key: &str) -> Result<&str, String> {
         self.spec[key].as_str().ok_or_else(|| {
             format!(
-                "saved {} twin_spec is missing {key}; run --twin-run again",
+                "saved {} twin_spec is missing {key}; run `sekiwake verify` with --twin again",
                 self.recipe
             )
         })
@@ -2518,7 +2518,7 @@ fn still_reaches_target(
 ) -> Result<Result<&'static str, String>, String> {
     if target.code.functions.is_empty() {
         return Ok(Err(
-            "this older proof does not name the function it used; run --twin-run again".to_owned(),
+            "this older proof does not name the function it used; run `sekiwake verify` with --twin again".to_owned(),
         ));
     }
     let marked = match alter_finding_code(job.repo_root, target, Alter::Mark, &job.marker) {
@@ -2528,7 +2528,7 @@ fn still_reaches_target(
     let names = target.code.names();
     if marked.code.functions != target.code.functions {
         return Ok(Err(format!(
-            "the parameters of `{names}` changed, so the old probe may not call it correctly; run --twin-run again"
+            "the parameters of `{names}` changed, so the old probe may not call it correctly; run `sekiwake verify` with --twin again"
         )));
     }
     let known = &target.code.entry_points;

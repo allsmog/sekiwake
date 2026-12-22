@@ -22,9 +22,11 @@ pub use repo::{
     VerificationInput, apply_verification, list_findings, list_findings_detailed, record_finding,
     record_verification, update_finding_status,
 };
+pub(crate) use report::read_blob_preview;
 pub use report::{
-    REPORT_CSP, format_quality_badge, to_html_report, to_judge_findings,
-    to_judge_findings_with_store, to_markdown_report,
+    HttpExchange, ProofDetail, REPORT_CSP, SavedSpec, TwinLog, format_quality_badge,
+    load_proof_detail, to_html_report, to_judge_findings, to_judge_findings_with_store,
+    to_markdown_finding, to_markdown_report,
 };
 pub use sarif::to_sarif_json;
 

@@ -3723,21 +3723,23 @@ async fn sarif_210_export_and_ui_endpoint_preserve_triage_and_proof_metadata() {
     assert!(ui_home.body.contains("data-action=\"downloadSarif\""));
     assert!(ui_home.body.contains("Export SARIF"));
 
-    // Verify CLI --sarif-run exports valid SARIF 2.1.0 at $0 with no API key.
+    // Verify CLI report --format sarif exports valid SARIF 2.1.0 at $0 with no API key.
     let cli_out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
         .args([
-            "--sarif-run",
+            "report",
             &run_id.to_string(),
+            "--format",
+            "sarif",
             "--data-dir",
             data.to_str().unwrap(),
         ])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .output()
-        .expect("run sekiwake --sarif-run");
+        .expect("run sekiwake report --format sarif");
     assert!(
         cli_out.status.success(),
-        "expected --sarif-run to succeed without API key, stderr: {}",
+        "expected the SARIF report to succeed without API key, stderr: {}",
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let cli_sarif: serde_json::Value =
@@ -3901,11 +3903,12 @@ async fn verified_fixed_http_replay_and_assert_fixed_cli_gate() {
     assert!(!init_res.verified_fixed);
     commit_http_proof(&store, saved.id, &spec, &init_res).unwrap();
 
-    // 2. CLI --assert-fixed while still vulnerable -> exits non-zero and prints STILL_VULNERABLE.
+    // 2. CLI replay --assert-fixed while still vulnerable -> exits non-zero and prints STILL_VULNERABLE.
     let vuln_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
         .args([
-            "--assert-fixed",
+            "replay",
             &run_id.to_string(),
+            "--assert-fixed",
             "--url",
             &url_str,
             "--data-dir",
@@ -3952,11 +3955,12 @@ async fn verified_fixed_http_replay_and_assert_fixed_cli_gate() {
             .contains("verified_fixed")
     );
 
-    // 5. CLI --assert-fixed on patched server -> exits 0 and prints VERIFIED_FIXED.
+    // 5. CLI replay --assert-fixed on patched server -> exits 0 and prints VERIFIED_FIXED.
     let fixed_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
         .args([
-            "--assert-fixed",
+            "replay",
             &run_id.to_string(),
+            "--assert-fixed",
             "--url",
             &url_str,
             "--data-dir",
@@ -4243,16 +4247,16 @@ async fn mcp_stdio_server_handles_protocol_and_all_seven_tools() {
     );
     srv.abort();
 
-    // 7. Real subprocess stdio transport (`sekiwake --mcp`) with zero API keys.
+    // 7. Real subprocess stdio transport (`sekiwake mcp`) with zero API keys.
     let mut child = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
-        .args(["--mcp", "--data-dir", data.to_str().unwrap()])
+        .args(["mcp", "--data-dir", data.to_str().unwrap()])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn sekiwake --mcp");
+        .expect("spawn sekiwake mcp");
     {
         let mut stdin = child.stdin.take().unwrap();
         writeln!(
@@ -4272,7 +4276,7 @@ async fn mcp_stdio_server_handles_protocol_and_all_seven_tools() {
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
-        "sekiwake --mcp failed: {}",
+        "sekiwake mcp failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
@@ -4353,14 +4357,14 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
     );
     assert!(!err_anth.contains(secret_anth));
 
-    // 2. --check prints version, key set/unset (never value), 3 twin images, and codeql status.
+    // 2. check prints version, key set/unset (never value), 3 twin images, and codeql status.
     let check_out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
-        .arg("--check")
+        .arg("check")
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("OPENAI_API_KEY", secret_oai)
         .output()
-        .expect("run sekiwake --check");
+        .expect("run sekiwake check");
     assert!(check_out.status.success());
     let check_txt = String::from_utf8_lossy(&check_out.stdout);
     assert!(check_txt.contains(env!("CARGO_PKG_VERSION")));
@@ -4372,16 +4376,16 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
     assert!(check_txt.contains("node:24-alpine"));
     assert!(check_txt.contains("codeql:"));
 
-    // 3. --demo seeds a realistic run at $0 with zero API keys.
+    // 3. demo seeds a realistic run at $0 with zero API keys.
     let demo_out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
-        .args(["--demo", "--data-dir", data.to_str().unwrap()])
+        .args(["demo", "--data-dir", data.to_str().unwrap()])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .output()
-        .expect("run sekiwake --demo");
+        .expect("run sekiwake demo");
     assert!(
         demo_out.status.success(),
-        "sekiwake --demo failed: {}",
+        "sekiwake demo failed: {}",
         String::from_utf8_lossy(&demo_out.stderr)
     );
     let demo_stdout = String::from_utf8_lossy(&demo_out.stdout);
@@ -4426,7 +4430,7 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
     )
     .unwrap();
 
-    // 4. to_markdown_report & --markdown-run exclude false_positive, include scorecard, coverage, staleness, SHA-256.
+    // 4. to_markdown_report & report exclude false_positive, include scorecard, coverage, staleness, SHA-256.
     let md = to_markdown_report(&store, run_id).unwrap();
     assert!(md.contains("## Scorecard Summary"));
     assert!(md.contains("### Severity x Proof Level"));
@@ -4437,7 +4441,7 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
 
     let md_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
         .args([
-            "--markdown-run",
+            "report",
             &run_id.to_string(),
             "--data-dir",
             data.to_str().unwrap(),
@@ -4445,11 +4449,11 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .output()
-        .expect("run sekiwake --markdown-run");
+        .expect("run sekiwake report");
     assert!(md_cli.status.success());
     assert_eq!(String::from_utf8_lossy(&md_cli.stdout), md);
 
-    // 5. to_html_report & --report-run exclude false_positive, escape untrusted HTML, and include print-to-PDF CSS.
+    // 5. to_html_report & report --format html exclude false_positive, escape untrusted HTML, and include print-to-PDF CSS.
     let html = to_html_report(&store, run_id).unwrap();
     assert!(html.contains("<!DOCTYPE html>"));
     assert!(html.contains("@media print"));
@@ -4461,15 +4465,17 @@ fn zero_key_check_demo_smart_key_hint_and_markdown_html_reports() {
 
     let html_cli = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
         .args([
-            "--report-run",
+            "report",
             &run_id.to_string(),
+            "--format",
+            "html",
             "--data-dir",
             data.to_str().unwrap(),
         ])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .output()
-        .expect("run sekiwake --report-run");
+        .expect("run sekiwake report --format html");
     assert!(html_cli.status.success());
     assert_eq!(String::from_utf8_lossy(&html_cli.stdout), html);
 
@@ -5029,7 +5035,7 @@ async fn closing_the_terminal_ui_records_stopped_runs_and_returns_errors() {
     }
     let text = close_tui_run(&store, &live, review, &data).await.unwrap();
     assert!(text.contains("Run #1 stopped"), "{text}");
-    assert!(text.contains("sekiwake --markdown-run 1"), "{text}");
+    assert!(text.contains("sekiwake open 1"), "{text}");
     let (status, _, goal, intents) = newest_run_outcome(&store);
     assert_eq!(
         (status.as_str(), goal.as_str(), intents.as_str()),
@@ -7357,22 +7363,22 @@ async fn assert_fixed_fails_when_a_saved_proof_cannot_be_replayed() {
     let run = app.run_id.to_string();
 
     app.set_mode("fixed");
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(ok && out.contains("2/2 VERIFIED_FIXED"), "{out}");
 
     fs::remove_file(app.root.join("repo/jwt.key")).unwrap();
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(!ok && out.contains("1/2 VERIFIED_FIXED"), "{out}");
     assert!(
         out.contains(&format!("finding #{forged} (forged token): ERROR")),
         "{out}"
     );
-    let (_, out) = app.cli(&["--replay-run", &run, "--url", &app.url]);
+    let (_, out) = app.cli(&["replay", &run, "--url", &app.url]);
     assert!(
         out.contains(&format!("finding #{forged} (forged token): ERROR")),
         "{out}"
     );
-    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed"]);
     assert!(!ok && out.contains("--url"), "{out}");
     let _ = fs::remove_dir_all(&app.root);
 }
@@ -7391,18 +7397,26 @@ fn workbench_get(port: u16, path: &str) -> std::io::Result<(String, String)> {
     Ok((head.to_ascii_lowercase(), body.to_owned()))
 }
 
-/// Starts `sekiwake --demo --ui` on a free port and waits until it answers.
+/// Starts `sekiwake ui` over a demo run on a free port and waits until it answers.
 fn spawn_demo_workbench(data: &std::path::Path, open_files: u32) -> (std::process::Child, u16) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
+    let seeded = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args(["demo", "--data-dir"])
+        .arg(data)
+        .env_clear()
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(seeded.success());
     let mut child = Command::new("sh")
         .args(["-c", "ulimit -n \"$1\"; shift; exec \"$@\"", "sh"])
         .arg(open_files.to_string())
         .arg(env!("CARGO_BIN_EXE_sekiwake"))
-        .args(["--demo", "--ui", "--port", &port.to_string(), "--data-dir"])
+        .args(["ui", "--port", &port.to_string(), "--data-dir"])
         .arg(data)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -7690,7 +7704,7 @@ async fn mcp_marks_untrusted_text_bounds_output_and_reports_state_changes() {
         export["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("--markdown-run")
+            .contains("sekiwake report <run_id>")
     );
 
     // State changes name the old and the new status.
@@ -7728,7 +7742,7 @@ async fn mcp_marks_untrusted_text_bounds_output_and_reports_state_changes() {
     // Bytes that are not UTF-8 and oversized lines get an error; the server lives on.
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
-        .args(["--mcp", "--data-dir"])
+        .args(["mcp", "--data-dir"])
         .arg(root.join("data"))
         .env_clear()
         .stdin(std::process::Stdio::piped())
@@ -8976,13 +8990,13 @@ async fn assert_fixed_counts_every_saved_proof_of_a_finding() {
     );
     let run = app.run_id.to_string();
     app.set_mode("empty_db");
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(
         !ok && out.contains("STILL_VULNERABLE"),
         "older proof: {out}"
     );
     app.set_mode("fixed");
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(ok && out.contains("2/2 VERIFIED_FIXED"), "{out}");
 
     let twin = app.finding("twin");
@@ -8998,7 +9012,7 @@ async fn assert_fixed_counts_every_saved_proof_of_a_finding() {
         },
     )
     .unwrap();
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(!ok && out.contains("needs --twin"), "{out}");
     let _ = fs::remove_dir_all(&app.root);
 }
@@ -9028,12 +9042,12 @@ async fn assert_fixed_counts_every_saved_twin_proof_of_a_finding() {
     save_twin(&app, id, spec("AAAA", "one"));
     save_twin(&app, id, spec("AAAA", "two"));
     save_twin(&app, id, spec("BBBB", "one"));
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(!ok && out.contains("0/2 VERIFIED_FIXED"), "{out}");
     let mut other = spec("BBBB", "one");
     other["code"]["functions"] = json!({"g": ""});
     save_twin(&app, id, other);
-    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed", "--url", &app.url]);
     assert!(!ok && out.contains("0/3 VERIFIED_FIXED"), "{out}");
     let _ = fs::remove_dir_all(&app.root);
 }
@@ -9065,19 +9079,19 @@ async fn an_older_twin_proof_that_still_works_is_not_hidden_by_a_fixed_one() {
         );
     }
     // The replays are saved too, and they must not count as more proofs.
-    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed"]);
     assert!(!ok && out.contains("0/2 VERIFIED_FIXED"), "{out}");
     source(safe, call);
-    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed"]);
     assert!(!ok && out.contains("1/2 VERIFIED_FIXED"), "{out}");
     assert!(out.contains("STILL_VULNERABLE"), "{out}");
-    let (_, out) = app.cli(&["--replay-run", &run]);
+    let (_, out) = app.cli(&["replay", &run]);
     assert!(
         out.contains("1 still vulnerable, 0 verified_fixed"),
         "{out}"
     );
     source(safe, safe);
-    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed"]);
     assert!(ok && out.contains("2/2 VERIFIED_FIXED"), "{out}");
     let _ = fs::remove_dir_all(&app.root);
 }
@@ -9654,4 +9668,577 @@ async fn findings_without_a_matching_check_stay_unproven_and_say_why() {
         "{said}"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Runs the binary with an empty environment and a home of its own, inside `dir`.
+fn run_in(dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir.join("home"))
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn commands_are_short_and_a_folder_named_like_one_can_still_be_reviewed() {
+    let root = temp_dir("commands");
+    fs::create_dir_all(root.join("open")).unwrap();
+    fs::create_dir_all(root.join("my-app")).unwrap();
+
+    // Alone, it shows where to start. Help is grouped, and a command lists only its own flags.
+    let (code, out, _) = run_in(&root, &[]);
+    assert_eq!(code, Some(0));
+    for first in ["demo", "check", "./my-app", "open"] {
+        assert!(out.contains(&format!("\n  sekiwake {first} ")), "{out}");
+    }
+    let (_, help, _) = run_in(&root, &["--help"]);
+    for group in ["Commands:", "What to review:", "Limits:", "Proof:"] {
+        assert!(help.contains(group), "{help}");
+    }
+    let (_, help, _) = run_in(&root, &["report", "--help"]);
+    assert!(help.contains("--format") && !help.contains("--model"));
+
+    // A path is a review, which stops at the missing key. A bare command name is the command.
+    for path in ["my-app", "./my-app", "./open"] {
+        let (code, _, err) = run_in(&root, &[path, "--plain"]);
+        assert_eq!(code, Some(1));
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{path}: {err}");
+    }
+    let (_, _, err) = run_in(&root, &["open"]);
+    assert!(err.contains("no saved runs yet"), "{err}");
+    let (code, _, err) = run_in(&root, &["--plain", "open"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("./open to review the folder"), "{err}");
+    let (_, _, err) = run_in(&root, &["opne"]);
+    assert!(err.contains("not found: opne"), "{err}");
+
+    // Every flag that became a command says so in one line, and names a command that exists.
+    for (flag, command) in [
+        ("--ui", "ui"),
+        ("--port", "ui --port PORT"),
+        ("--mcp", "mcp"),
+        ("--check", "check"),
+        ("--demo", "demo"),
+        ("--verify-run", "verify 7 --url URL"),
+        ("--twin-run", "verify 7 --twin"),
+        ("--replay-run", "replay 7"),
+        ("--assert-fixed", "replay 7 --assert-fixed"),
+        ("--markdown-run", "report 7"),
+        ("--report-run", "report 7 --format html"),
+        ("--sarif-run", "report 7 --format sarif"),
+    ] {
+        let (code, out, err) = run_in(&root, &[flag, "7"]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{flag}");
+        assert_eq!(
+            err,
+            format!("error: {flag} is now a command: run `sekiwake {command}`\n")
+        );
+        let help = [&command.split(' ').collect::<Vec<_>>()[..1], &["--help"]].concat();
+        assert_eq!(run_in(&root, &help).0, Some(0), "{command}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn saved_runs_are_listed_opened_and_exported_by_number() {
+    let root = temp_dir("saved-runs");
+    fs::create_dir_all(&root).unwrap();
+    let (code, out, _) = run_in(&root, &["runs"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("No saved runs yet"), "{out}");
+
+    let (_, out, _) = run_in(&root, &["demo"]);
+    assert!(out.contains("\n  sekiwake open 1\n"), "{out}");
+    let (_, out, _) = run_in(&root, &["demo", "--data-dir", "my runs"]);
+    assert!(
+        out.contains("sekiwake open 1 --data-dir 'my runs'"),
+        "{out}"
+    );
+    run_in(&root, &["demo"]);
+    let (_, out, _) = run_in(&root, &["runs"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].starts_with("#2 ") && lines[0].contains("completed"));
+    assert!(lines[0].contains("3 finding(s)") && lines[0].contains("demo-repo"));
+
+    // Without a number `open` takes the latest run. It needs a terminal, which a test has not.
+    let (code, _, err) = run_in(&root, &["open"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("`sekiwake report 2`"), "{err}");
+    assert!(
+        run_in(&root, &["open", "1"])
+            .2
+            .contains("`sekiwake report 1`")
+    );
+    for command in ["open", "report", "replay"] {
+        let (code, _, err) = run_in(&root, &[command, "9"]);
+        assert_eq!(code, Some(1));
+        assert!(err.contains("run #9 not found"), "{command}: {err}");
+    }
+
+    let (_, page, _) = run_in(&root, &["report", "1", "--format", "html"]);
+    let (code, out, _) = run_in(
+        &root,
+        &["report", "1", "--format", "html", "--output", "r.html"],
+    );
+    assert_eq!((code, out.as_str()), (Some(0), ""));
+    assert_eq!(fs::read_to_string(root.join("r.html")).unwrap(), page);
+
+    // Verifying costs money, so it asks for one method before anything else.
+    let live = ["--url", "http://127.0.0.1:1"];
+    for how in [&[][..], &["--twin", live[0], live[1]]] {
+        let (code, _, err) = run_in(&root, &[&["verify", "1"], how].concat());
+        assert_eq!(code, Some(1));
+        assert!(err.contains("choose one way to verify"), "{err}");
+    }
+    for how in [&["--twin"][..], &live] {
+        let (_, _, err) = run_in(&root, &[&["verify", "1"], how].concat());
+        assert!(err.contains("missing ANTHROPIC_API_KEY"), "{err}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Runs install.sh against release files in `root` as if on the given system. No network.
+fn run_installer(
+    root: &std::path::Path,
+    script: &str,
+    system: (&str, &str),
+    into: &str,
+) -> (Option<i32>, String) {
+    let path = format!(
+        "{}:{}",
+        root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("sh")
+        .args(["-c", script])
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", root.join("home"))
+        .env("FAKE_OS", system.0)
+        .env("FAKE_ARCH", system.1)
+        .env("SEKIWAKE_VERSION", "9.9.9")
+        .env("SEKIWAKE_INSTALL_DIR", root.join(into))
+        .env(
+            "SEKIWAKE_RELEASES_URL",
+            format!("file://{}", root.display()),
+        )
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+/// release.yml names the archives, and install.sh has to find each one under that name.
+#[test]
+fn install_script_finds_every_release_archive_and_refuses_a_wrong_checksum() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| fs::read_to_string(repo.join(name)).unwrap();
+    let (script, workflow) = (read("install.sh"), read(".github/workflows/release.yml"));
+    let field = |start: &str| -> Vec<String> {
+        workflow
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix(start))
+            .map(|v| v.trim_matches('"').to_owned())
+            .collect()
+    };
+    let targets = field("- target: ");
+    let name = field("ARCHIVE=").remove(0);
+    let action = read("action.yml");
+    assert!(action.contains("/install.sh\"") && !action.contains(".tar.gz"));
+
+    let root = temp_dir("install");
+    let files = root.join("download/v9.9.9");
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let program = |path: PathBuf, text: &str| {
+        fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program(
+        root.join("bin/uname"),
+        r#"if [ "$1" = -s ]; then echo "$FAKE_OS"; else echo "$FAKE_ARCH"; fi"#,
+    );
+    program(root.join("bin/sysctl"), "exit 1");
+
+    let mut sums = String::new();
+    for target in &targets {
+        let archive = name
+            .replace("${TAG}", "v9.9.9")
+            .replace("${TARGET}", target);
+        program(
+            root.join("sekiwake"),
+            &format!("echo sekiwake 9.9.9 {target}"),
+        );
+        let packed = Command::new("tar")
+            .arg("-czf")
+            .arg(files.join(&archive))
+            .arg("-C")
+            .args([&root, std::path::Path::new("sekiwake")])
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        let sum = sekiwake::platform::hex_sha256(&fs::read(files.join(&archive)).unwrap());
+        sums += &format!("{sum}  {archive}\n");
+    }
+    fs::write(files.join("SHA256SUMS.txt"), &sums).unwrap();
+
+    // Every target that is built can be installed, also into a folder with a space.
+    let systems = [
+        ("Linux", "x86_64"),
+        ("Linux", "aarch64"),
+        ("Darwin", "arm64"),
+        ("Darwin", "x86_64"),
+    ];
+    let mut found = Vec::new();
+    for system in systems {
+        let (code, out) = run_installer(&root, &script, system, "my tools");
+        assert_eq!(code, Some(0), "{system:?}: {out}");
+        assert!(out.contains("\n  sekiwake demo "), "{out}");
+        let (_, target) = out.split_once("sekiwake 9.9.9 ").unwrap();
+        found.push(target.split(' ').next().unwrap().to_owned());
+    }
+    found.sort();
+    let mut built = targets.clone();
+    built.sort();
+    assert_eq!(found, built, "install.sh and release.yml disagree");
+    let installed = fs::read(root.join("my tools/sekiwake")).unwrap();
+
+    // Refusals install nothing and leave the copy that is there alone.
+    let refuse = |sums: &str, script: &str, code: i32, expected: &str| {
+        fs::write(files.join("SHA256SUMS.txt"), sums).unwrap();
+        for into in ["my tools", "empty"] {
+            let (got, out) = run_installer(&root, script, systems[0], into);
+            assert_eq!(got, Some(code), "{out}");
+            assert!(out.contains(expected), "{out}");
+        }
+        assert_eq!(fs::read(root.join("my tools/sekiwake")).unwrap(), installed);
+        assert!(!root.join("empty").exists());
+    };
+    let wrong = sums
+        .lines()
+        .map(|l| format!("{}{}\n", "0".repeat(64), &l[64..]))
+        .collect::<String>();
+    refuse(&wrong, &script, 1, "checksum of sekiwake-v9.9.9-x86_64");
+    refuse("", &script, 1, "does not list sekiwake-v9.9.9-x86_64");
+    fs::remove_dir_all(&files).unwrap();
+    fs::create_dir_all(&files).unwrap();
+    refuse(&sums, &script, 3, "cargo install --locked --git");
+    // A script that was cut off before its last line does nothing.
+    let cut = &script[..script.trim_end().rfind('\n').unwrap()];
+    refuse(&sums, cut, 0, "");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workbench_replays_against_the_url_it_was_started_with() {
+    use sekiwake::governance::admit_url;
+    use sekiwake::interface::handle_api_request_for;
+    let app = ProofApp::start("webui-url").await;
+    let id = app.finding("cross user read");
+    assert!(app.prove(id, cross_user_read_spec()).await.reproduced);
+    let target = admit_url(&app.url, &[]).unwrap();
+    let ask = async |action: &str, target| {
+        let path = format!("/api/findings/{id}/{action}");
+        let resp = handle_api_request_for(&app.store, target, "POST", &path, "{}").await;
+        let body: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+        (resp.status, body)
+    };
+
+    // Without an address the page says how to give one.
+    let (status, body) = ask("replay", None).await;
+    assert_eq!(status, 409);
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("sekiwake ui --url"), "{error}");
+
+    // The address given at the start wins over a saved one that no longer answers.
+    app.store
+        .with_conn(|c| {
+            c.execute("UPDATE targets SET live_url = 'http://127.0.0.1:1'", [])
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(ask("replay", None).await.0, 409);
+    for action in ["replay", "retest"] {
+        app.set_mode("live");
+        let (status, body) = ask(action, Some(&target)).await;
+        assert_eq!((status, &body["reproduced"]), (200, &json!(true)), "{body}");
+        app.set_mode("fixed");
+        let (status, body) = ask(action, Some(&target)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["reproduced"], false, "{body}");
+        assert_eq!(body["verified_fixed"], true, "{body}");
+    }
+
+    // An address outside this machine is refused before the page starts.
+    for command in ["ui", "open"] {
+        let (ok, out) = app.cli(&[command, "--url", "http://192.0.2.1:80"]);
+        assert!(!ok && out.contains("loopback"), "{command}: {out}");
+    }
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+/// `script` runs a shell line in a pseudo-terminal of its own.
+#[cfg(unix)]
+fn in_a_terminal(line: &str) -> Command {
+    let mut command = Command::new("script");
+    if cfg!(target_os = "linux") {
+        command.args(["-qec", line, "/dev/null"]);
+    } else {
+        command.args(["-q", "/dev/null", "sh", "-c", line]);
+    }
+    command
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
+        .env("TERM", "xterm-256color")
+        .env_remove("VISUAL")
+        .env_remove("NO_COLOR")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    command
+}
+
+/// Ends the program that wrote its process id here when a test fails halfway. A test that
+/// passes removes the file with its folder.
+#[cfg(unix)]
+struct EndsWithTheTest(PathBuf);
+
+#[cfg(unix)]
+impl Drop for EndsWithTheTest {
+    fn drop(&mut self) {
+        if let Ok(pid) = fs::read_to_string(&self.0) {
+            let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+        }
+    }
+}
+
+/// The real binary in a pseudo-terminal: a review that fails at once, then a saved run opened,
+/// marked, edited, and copied from the same screen. The model address is a local stand-in that
+/// turns every call down, so nothing leaves the machine.
+#[cfg(unix)]
+#[test]
+fn the_terminal_ui_opens_a_saved_run_acts_on_it_and_gives_the_terminal_back() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let (root, store, _, _) = offline_demo("terminal-ui");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("app.js"), "export const a = 1;\n").unwrap();
+    let editor = root.join("editor");
+    let opened = root.join("opened");
+    let script = "#!/bin/sh\necho \"$#:$1\" > \"$OPENED\"\nexit 3\n";
+    fs::write(&editor, script).unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", model.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in model.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.read(&mut [0; 65536]);
+            let body = r#"{"type":"error","error":{"type":"authentication_error","message":"no"}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    // With an empty PATH no clipboard tool is found.
+    let line = r#"stty rows 40 cols 120; sh -c 'echo $$ > "$PID"; exec env PATH=/nowhere "$BIN" "$REPO" --data-dir "$DATA"'; code=$?; echo; echo "left with $code"; stty -a"#;
+    let mut child = in_a_terminal(line)
+        .env("BIN", env!("CARGO_BIN_EXE_sekiwake"))
+        .env("REPO", &repo)
+        .env("DATA", root.join("data"))
+        .env("PID", root.join("pid"))
+        .env("OPENED", &opened)
+        .env("EDITOR", &editor)
+        .env("ANTHROPIC_BASE_URL", &address)
+        .spawn()
+        .expect("the script tool makes the pseudo-terminal");
+    let _guard = EndsWithTheTest(root.join("pid"));
+    let output = Arc::new(Mutex::new(String::new()));
+    let mut from = child.stdout.take().unwrap();
+    let into = output.clone();
+    let reader = std::thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        while let Ok(n) = from.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            into.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    });
+    let mut keys = child.stdin.take().unwrap();
+    let mut press = |text: &str| {
+        keys.write_all(text.as_bytes()).unwrap();
+        keys.flush().unwrap();
+    };
+    let wait = |what: &str, done: &dyn Fn(&str) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done(&output.lock().unwrap()) {
+            let so_far = output.lock().unwrap().clone();
+            let shown: String = so_far.chars().take(20_000).collect();
+            assert!(std::time::Instant::now() < deadline, "{what}:\n{shown:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // The view stays open on the failed review. The demo is the oldest run, so it is listed last.
+    wait("the review ends", &|s| s.contains("failed"));
+    press("3G\r");
+    wait("the saved run opens", &|s| s.contains("strcpy"));
+    press("jc");
+    wait("the mark is saved", &|_| {
+        count(
+            &store,
+            "SELECT COUNT(*) FROM findings WHERE status = 'confirmed'",
+        ) == 1
+    });
+    press("e");
+    wait("the failed editor is reported", &|s| {
+        s.matches("\x1b[?1049h").count() == 2 && s.contains("ended with an error")
+    });
+    let argument = fs::read_to_string(&opened).unwrap();
+    assert!(argument.starts_with("1:/"), "{argument}");
+    assert!(argument.trim().ends_with("demo-repo/src/parser.c"));
+    press("y");
+    wait("the finding is copied", &|s| s.contains("\x1b]52;c;"));
+    press("\x03");
+    wait("the terminal is back", &|s| {
+        s.contains("left with ") && s.contains("icanon")
+    });
+    drop(keys);
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+    let text = output.lock().unwrap().clone();
+    let closed = text.rfind("\x1b[?1049l").unwrap();
+    let after = &text[closed..];
+    assert!(after.contains("left with 1"), "{after:?}");
+    assert!(!after.contains("-icanon") && !after.contains("-echo "));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Processor seconds a process has used. `ps` prints them as [hours:]minutes:seconds.
+#[cfg(unix)]
+fn cpu_seconds(pid: &str) -> f64 {
+    let out = Command::new("ps").args(["-o", "time=", "-p", pid]).output();
+    let text = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+    text.trim()
+        .split(':')
+        .fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap())
+}
+
+/// Closing the terminal window, or SIGTERM, ends the program within two seconds, whether a
+/// review is running or a saved run is open. A running review is recorded as stopped and makes
+/// no further model call. Until then the open view leaves the processor alone.
+#[cfg(unix)]
+#[test]
+fn a_closed_terminal_or_sigterm_ends_the_program_and_its_review() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (live, sigterm) in [(false, false), (true, false), (true, true), (false, true)] {
+        let case = format!("live: {live}, sigterm: {sigterm}");
+        let (root, store, _, _) = offline_demo("closed-terminal");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("app.js"), "export const a = 1;\n").unwrap();
+        // The model turns every call down, or holds every call so that the review stays busy.
+        let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", model.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for mut stream in model.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if live {
+                    held.push(stream);
+                    continue;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = stream.read(&mut [0; 65536]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let line =
+            r#"stty rows 40 cols 120; echo $$ > "$PID"; exec "$BIN" "$REPO" --data-dir "$DATA""#;
+        let mut child = in_a_terminal(line)
+            .env("BIN", env!("CARGO_BIN_EXE_sekiwake"))
+            .env("REPO", &repo)
+            .env("DATA", root.join("data"))
+            .env("PID", root.join("pid"))
+            .env("ANTHROPIC_BASE_URL", &address)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the script tool makes the pseudo-terminal");
+        let _guard = EndsWithTheTest(root.join("pid"));
+        let wait = |what: &str, seconds: u64, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{case}: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let status = if live { "running" } else { "failed" };
+        let newest = format!(
+            "SELECT COUNT(*) FROM runs WHERE id = (SELECT MAX(id) FROM runs) AND id > 1 AND status = '{status}'"
+        );
+        wait("the review gets there", 30, &|| {
+            count(&store, &newest) == 1 && (!live || calls.load(Ordering::SeqCst) > 0)
+        });
+        if !live {
+            std::thread::sleep(Duration::from_millis(500));
+            let keys = child.stdin.as_mut().unwrap();
+            keys.write_all(b"3G\r").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let pid = fs::read_to_string(root.join("pid")).unwrap();
+        let pid = pid.trim();
+        let before = cpu_seconds(pid);
+        std::thread::sleep(Duration::from_secs(2));
+        let used = cpu_seconds(pid) - before;
+        assert!(used <= 1.0, "{case}: {used}s of processor time in 2s");
+
+        let asked = calls.load(Ordering::SeqCst);
+        if sigterm {
+            let sent = Command::new("kill").args(["-TERM", pid]).status();
+            assert!(sent.unwrap().success());
+        } else {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        // A finished child of `script` can stay as a zombie for a moment.
+        wait("the program ends within two seconds", 2, &|| {
+            let state = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+            let state = String::from_utf8_lossy(&state.unwrap().stdout).into_owned();
+            state.trim().is_empty() || state.trim().starts_with('Z')
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(calls.load(Ordering::SeqCst), asked, "{case}");
+        let running = count(&store, "SELECT COUNT(*) FROM runs WHERE status = 'running'");
+        let stopped = count(&store, "SELECT COUNT(*) FROM runs WHERE status = 'stopped'");
+        assert_eq!((running, stopped), (0, i64::from(live)), "{case}");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

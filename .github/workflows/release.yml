@@ -16,18 +16,32 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    # Empty on the Mac rows, which then build on the runner itself.
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        # The default shell in a container is sh, which has no pipefail.
+        shell: bash
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
+        # GitHub retires runner images, and a job on a retired one is cancelled at once.
+        # Current labels: https://github.com/actions/runner-images#available-images
+        # Linux builds in Debian 11, whose glibc 2.31 is then the oldest that can run the program.
+        # The digest pins that image; it covers x86_64 and arm64.
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
+            container: rust:1-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            container: rust:1-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-26
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -72,8 +86,11 @@ jobs:
   release:
     name: Attest and Publish GitHub Release
     needs: [build]
+    # Runs even when a build failed or was cancelled, so that the check below can say so.
+    if: always()
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write
@@ -82,6 +99,23 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+
+      # All platforms or none: install.sh offers every target, and "latest" must serve them all.
+      - name: Stop unless every platform was built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          built="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --jq '.artifacts[].name')"
+          missing=""
+          while read -r target; do
+            grep -qx "dist-${target}" <<<"${built}" || missing="${missing} ${target}"
+          done < <(sed -n 's/^ *- target: //p' .github/workflows/release.yml)
+          if [ -n "${missing}" ]; then
+            echo "::error title=${TAG} was not released::No build for:${missing}. Nothing was published. Rerun the failed jobs, or fix the workflow and tag a new version."
+            exit 1
+          fi
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
