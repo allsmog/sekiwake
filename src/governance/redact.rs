@@ -2,14 +2,71 @@ use serde_json::Value;
 
 const MARK: &str = "[REDACTED]";
 
+/// Text that marks a value as a probe payload or an expression. Those are evidence.
+const PAYLOADS: &[&str] = &[
+    "' or ",
+    "\" or ",
+    "' and ",
+    "'--",
+    "' --",
+    "'+or+",
+    "%27",
+    "union select",
+    "1=1",
+    "sleep(",
+    "<script",
+    "{{",
+    "${",
+    "$(",
+    "../",
+];
+
+/// Key prefixes that providers publish so that leaked keys can be found.
+const KEY_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "npm_",
+    "AIza",
+];
+
 /// True when a header, JSON key, form field, or environment name conventionally
-/// holds a credential.
+/// holds a credential. `tokenType` or `password_policy` only describe one.
 pub fn is_secret_name(name: &str) -> bool {
-    let n: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let mut words = vec![String::new()];
+    let mut after_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() || (after_lower && c.is_ascii_uppercase()) {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric() {
+            words.last_mut().unwrap().push(c.to_ascii_lowercase());
+        }
+        after_lower = c.is_ascii_lowercase();
+    }
+    words.retain(|w| !w.is_empty());
+    let is =
+        |word: Option<&String>, set: &str| word.is_some_and(|w| set.split(' ').any(|s| s == w));
+    let describes = "type policy count field question name length expiry expires ttl url uri \
+                     endpoint limit required strength error label placeholder scope format status";
+    let is_usage_count = is(words.last(), "tokens")
+        && is(
+            words.first(),
+            "max min num total prompt completion input output cached",
+        );
+    if is(words.last(), describes) || is_usage_count {
+        return false;
+    }
+    let n = words.concat();
     [
         "password",
         "passwd",
@@ -21,51 +78,41 @@ pub fn is_secret_name(name: &str) -> bool {
         "apikey",
         "accesskey",
         "privatekey",
+        "authkey",
+        "sessionkey",
         "authorization",
         "sessionid",
+        "sessid",
         "jwt",
+        "pgpass",
     ]
     .iter()
     .any(|s| n.contains(s))
-        || matches!(n.as_str(), "pass" | "sid" | "session" | "otp")
+        || is(words.last(), "pass")
+        || matches!(
+            n.strip_prefix('x').unwrap_or(&n),
+            "sid" | "session" | "otp" | "auth" | "creds" | "credential" | "credentials"
+        )
 }
 
-/// Masks credential values in text before it is stored or exported: JSON keys
-/// and form or environment assignments with a secret name, bearer tokens, JWTs,
-/// and PEM private keys. Names and structure stay, so evidence remains readable.
+/// Masks credential values in text before it is stored or exported: values under
+/// a secret name (JSON, header lines, form fields, assignments), URL passwords and
+/// one-time codes, bearer tokens, JWTs, PEM private keys, and published key shapes.
+/// Names, structure, and probe payloads stay, so evidence remains readable.
 pub fn redact_secrets(text: &str) -> String {
     let b = text.as_bytes();
-    let is_name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
     let mut out = String::with_capacity(text.len());
     let (mut copied, mut i) = (0usize, 0usize);
     while i < b.len() {
-        if !is_name(b[i]) {
-            i += 1;
-            continue;
-        }
         let start = i;
-        while i < b.len() && is_name(b[i]) {
-            i += 1;
-        }
-        let word = &text[start..i];
-        let span = if word.starts_with("eyJ") {
-            let len = b[start..]
-                .iter()
-                .take_while(|c| is_name(**c) || **c == b'.')
-                .count();
-            let dots = text[start..start + len].matches('.').count();
-            (dots >= 2 && len > 20).then_some((start, start + len))
-        } else if word.eq_ignore_ascii_case("bearer") && b.get(i) == Some(&b' ') {
-            let end = unquoted_end(b, i + 1);
-            (end > i + 8).then_some((i + 1, end))
-        } else if word.ends_with("-BEGIN") {
-            let end = text[i..].find("-----END").map_or(b.len(), |n| i + n);
-            let header = "PRIVATE KEY-----";
-            text[i..end]
-                .find(header)
-                .map(|n| (i + n + header.len(), end))
-        } else if is_secret_name(word) {
-            value_span(b, i)
+        i += 1;
+        let span = if is_name_byte(b[start]) {
+            while i < b.len() && is_name_byte(b[i]) {
+                i += 1;
+            }
+            word_span(text, start, i)
+        } else if b[start..].starts_with(b"://") {
+            url_password_span(b, start + 3)
         } else {
             None
         };
@@ -92,26 +139,158 @@ pub fn redact_body(bytes: &[u8]) -> Vec<u8> {
 
 /// Structured variant for tool arguments: the result keeps the same JSON shape.
 pub fn redact_json(value: &Value) -> Value {
-    fn walk(v: &Value, secret: bool) -> Value {
-        match v {
-            Value::String(_) if secret => Value::from(MARK),
-            Value::String(s) => Value::from(redact_secrets(s)),
-            Value::Array(a) => a.iter().map(|x| walk(x, secret)).collect(),
-            Value::Object(o) => o
+    // `name` is the key the value sits under, when that key is a secret name.
+    fn walk(v: &Value, name: Option<&str>) -> Value {
+        match (v, name) {
+            (Value::String(s), Some(n)) if !is_evidence(n, s) => Value::from(MARK),
+            (Value::Number(_), Some(_)) => Value::from(MARK),
+            (Value::String(s), _) => Value::from(redact_secrets(s)),
+            (Value::Array(a), _) => a.iter().map(|x| walk(x, name)).collect(),
+            (Value::Object(o), _) => o
                 .iter()
-                .map(|(k, x)| (k.clone(), walk(x, is_secret_name(k))))
+                .map(|(k, x)| (k.clone(), walk(x, is_secret_name(k).then_some(k))))
                 .collect(),
-            other => other.clone(),
+            (other, _) => other.clone(),
         }
     }
-    walk(value, false)
+    walk(value, None)
+}
+
+fn is_name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
+}
+
+/// True when a value under a secret name is not a secret: a probe payload, a
+/// fetch or CORS mode, or the working directory that a shell calls `pwd`.
+fn is_evidence(name: &str, value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    PAYLOADS.iter().any(|p| v.contains(p))
+        || matches!(
+            v.as_str(),
+            "true" | "false" | "null" | "none" | "undefined" | "include" | "omit" | "same-origin"
+        )
+        || (name.eq_ignore_ascii_case("pwd") && v.starts_with(['/', '~']))
+}
+
+/// Byte range to mask for the word at `start..end`, if any.
+fn word_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let word = &text[start..end];
+    if let Some(from) = word.find("eyJ").map(|n| start + n) {
+        let is_jwt = |c: &&u8| is_name_byte(**c) || **c == b'.';
+        let len = b[from..].iter().take_while(is_jwt).count();
+        if len > 20 && text[from..from + len].matches('.').count() >= 2 {
+            return Some((from, from + len));
+        }
+    }
+    let has_digit = word.bytes().any(|c| c.is_ascii_digit());
+    let is_key = word.len() >= 20 && KEY_PREFIXES.iter().any(|p| word.starts_with(p));
+    let is_aws_id = word.len() == 20 && (word.starts_with("AKIA") || word.starts_with("ASIA"));
+    if has_digit && (is_key || is_aws_id) {
+        return Some((start, end));
+    }
+    if word.eq_ignore_ascii_case("bearer") && b.get(end) == Some(&b' ') {
+        let to = unquoted_end(b, end + 1);
+        return (to > end + 8).then_some((end + 1, to));
+    }
+    if word.ends_with("-BEGIN") {
+        let to = text[end..].find("-----END").map_or(b.len(), |n| end + n);
+        let kind = end + text[end..to].find("PRIVATE KEY")?;
+        let from = kind + text[kind..to].find("-----")? + 5;
+        return Some((from, to));
+    }
+    let span = if is_secret_name(word) {
+        form_field_span(text, start, end)
+            .or_else(|| value_span(b, end))
+            .or_else(|| header_span(text, start, end))
+    } else {
+        // Sign-in codes and link signatures are secrets only as URL parameters.
+        let in_url = start > 0 && matches!(b[start - 1], b'?' | b'&' | b'#');
+        let name = word.to_ascii_lowercase();
+        let one_time = matches!(name.as_str(), "code" | "ticket" | "sig" | "signature")
+            || name.ends_with("-signature");
+        let to = unquoted_end(b, end + 1);
+        (in_url && one_time && b.get(end) == Some(&b'=') && to > end + 6).then_some((end + 1, to))
+    };
+    span.filter(|&(from, to)| !is_evidence(word, &text[from..to]))
+}
+
+/// Password part of `scheme://user:password@host`, with the authority at `from`.
+fn url_password_span(b: &[u8], from: usize) -> Option<(usize, usize)> {
+    let ends = |c: &u8| c.is_ascii_whitespace() || b"/?#\"'<>\\`".contains(c);
+    let authority = &b[from..];
+    let authority = &authority[..authority.iter().position(ends).unwrap_or(authority.len())];
+    let at = authority.iter().rposition(|c| *c == b'@')?;
+    let colon = authority[..at].iter().position(|c| *c == b':')?;
+    let password = &authority[colon + 1..at];
+    // `http://a.example:80@b` is a host confusion payload with a port.
+    let is_port = password.iter().all(u8::is_ascii_digit);
+    (!is_port).then_some((from + colon + 1, from + at))
+}
+
+/// Content of a multipart form field whose secret name is at `start..end`.
+fn form_field_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let line = text[..start].rsplit('\n').next()?;
+    if !line.contains("form-data") || !line.ends_with("name=\"") {
+        return None;
+    }
+    let (at, gap) = ["\r\n\r\n", "\n\n"]
+        .iter()
+        .filter_map(|gap| Some((text[end..].find(gap)?, gap.len())))
+        .min()?;
+    let from = end + at + gap;
+    let body = &text[from..];
+    let body = body.split("\n--").next()?.trim_end_matches('\r');
+    (!body.is_empty()).then_some((from, from + body.len()))
+}
+
+/// Value of an unquoted `Name: value` header or YAML line. Prose such as "Missing
+/// authorization: any user can read it" stays, because a value needs the shape of one.
+fn header_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let rest = text[end..].strip_prefix(':')?;
+    let line = rest.split(['\r', '\n']).next()?;
+    let before = text[..start].trim_end_matches([' ', '\t', '-', '*', '>', '<']);
+    let at_line_start = before.is_empty() || before.ends_with('\n');
+    let line = if at_line_start {
+        line
+    } else {
+        line.split(['"', '\'', '`', '\\']).next()?
+    };
+    let from = text.len() - rest.len() + (line.len() - line.trim_start().len());
+    let value = line.trim();
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    let first = tokens.first()?;
+    let schemes = "basic bearer token digest negotiate ntlm apikey aws4-hmac-sha256";
+    let has_scheme = tokens.len() > 1 && schemes.split(' ').any(|s| first.eq_ignore_ascii_case(s));
+    let name = text[start..end].to_ascii_lowercase();
+    let is_cookie = name.contains("cookie") && value.contains('=');
+    let whole = at_line_start || text[..start].ends_with(['"', '\'', '`']);
+    let last = if whole && (is_cookie || has_scheme) {
+        tokens.len() - 1
+    } else if is_cookie {
+        tokens
+            .iter()
+            .position(|t| !t.ends_with(';'))
+            .unwrap_or(tokens.len() - 1)
+    } else if has_scheme {
+        1
+    } else if (whole && tokens.len() == 1 && !first.ends_with([',', ';', '{', '(']))
+        || name.starts_with("x-")
+    {
+        0
+    } else {
+        return None;
+    };
+    let to = tokens[last].as_ptr() as usize - text.as_ptr() as usize + tokens[last].len();
+    Some((from, to))
 }
 
 fn unquoted_end(b: &[u8], from: usize) -> usize {
     let stop = |c: u8| {
         c.is_ascii_whitespace() || matches!(c, b'&' | b';' | b'"' | b'\'' | b'<' | b'\\' | b'\0')
     };
-    from + b[from..].iter().take_while(|c| !stop(**c)).count()
+    let rest = b.get(from..).unwrap_or_default();
+    from + rest.iter().take_while(|c| !stop(**c)).count()
 }
 
 /// Byte range of the value that follows a secret name ending at `name_end`.
@@ -149,6 +328,19 @@ fn value_span(b: &[u8], name_end: usize) -> Option<(usize, usize)> {
         // A body cut off inside a JSON string still holds most of the secret.
         return (quoted_key && quote == b'"' && p > from).then_some((from, p));
     }
+    if quoted_key && b.get(val) == Some(&b'[') {
+        let mut depth = 0;
+        let close = b[val..].iter().position(|c| {
+            depth += i32::from(*c == b'[') - i32::from(*c == b']');
+            depth == 0
+        });
+        let to = close.map_or(b.len(), |n| val + n + 1);
+        return (to > val + 2).then_some((val, to));
+    }
+    if quoted_key && b.get(val).is_some_and(u8::is_ascii_digit) {
+        let is_number = |c: &&u8| c.is_ascii_digit() || b".eE+-".contains(c);
+        return Some((val, val + b[val..].iter().take_while(is_number).count()));
+    }
     let end = unquoted_end(b, val);
     (b[sep] == b'=' && sep == name_end && val == sep + 1 && b.get(val) != Some(&b'=') && end > val)
         .then_some((val, end))
@@ -182,11 +374,48 @@ mod tests {
                 "DB_PASSWORD='[REDACTED]'\nPORT=1",
             ),
             (r#"{"token":"cut-of"#, r#"{"token":"[REDACTED]"#),
+            (
+                r#"{"otp":445566,"tokens":["a","b"],"n":1}"#,
+                r#"{"otp":[REDACTED],"tokens":[REDACTED],"n":1}"#,
+            ),
+            (
+                "Authorization: Basic YTpi\r\nX-Auth: abc\r\nX-Session: d\r\nHost: h",
+                "Authorization: [REDACTED]\r\nX-Auth: [REDACTED]\r\nX-Session: [REDACTED]\r\nHost: h",
+            ),
+            (
+                "Set-Cookie: remember=abc; Path=/\nVary: Cookie",
+                "Set-Cookie: [REDACTED]\nVary: Cookie",
+            ),
+            (
+                "curl -H 'Cookie: a=b; c=d' -H 'Authorization: Token abc' /x",
+                "curl -H 'Cookie: [REDACTED]' -H 'Authorization: [REDACTED]' /x",
+            ),
+            (
+                "sent Authorization: Basic YTpi and read it",
+                "sent Authorization: [REDACTED] and read it",
+            ),
+            (
+                "form-data; name=\"password\"\r\n\r\nabc\r\n--b--",
+                "form-data; name=\"password\"\r\n\r\n[REDACTED]\r\n--b--",
+            ),
+            (
+                "postgres://app:pw@db/x /cb?code=abcdef1&ticket=abcdef2&page=2",
+                "postgres://app:[REDACTED]@db/x /cb?code=[REDACTED]&ticket=[REDACTED]&page=2",
+            ),
+            ("key sk-abcdefghij0123456789.", "key [REDACTED]."),
+            (
+                "DB_PASS=abc PGPASSWORD=abc",
+                "DB_PASS=[REDACTED] PGPASSWORD=[REDACTED]",
+            ),
             ("Bearer abcdefgh123, ok", "Bearer [REDACTED] ok"),
             ("x eyJhbGciOi.eyJzdWIiOjF9.c2ln y", "x [REDACTED] y"),
             (
                 "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",
                 "-----BEGIN RSA PRIVATE KEY-----[REDACTED]-----END RSA PRIVATE KEY-----",
+            ),
+            (
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nx\n-----END PGP PRIVATE KEY BLOCK-----",
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----[REDACTED]-----END PGP PRIVATE KEY BLOCK-----",
             ),
         ] {
             assert_eq!(redact_secrets(raw), want);
@@ -199,6 +428,14 @@ mod tests {
             "if (token === expected) { return tokenCount; }",
             "auth_bypass field='\"token\":': probe_hit=true (status 200)",
             "Set-Cookie: [REDACTED]",
+            r#"{"tokenType":"access","passwordPolicy":"min 8","token_count":"12"}"#,
+            r#"{"email":"a","password":"' OR '1'='1"}"#,
+            "pwd=/home/app/src",
+            "Missing authorization: any user can read it. Cookie: flags are absent.",
+            "class A {\n  password: string;\n}",
+            "Access-Control-Allow-Credentials: true",
+            "fetch(u, {credentials: 'include'})",
+            "http://a.example:80@internal/ sk-fading-circle-wrapper code=200 /s?code=ab",
         ] {
             assert_eq!(redact_secrets(same), same);
         }

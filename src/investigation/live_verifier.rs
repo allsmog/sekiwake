@@ -14,7 +14,7 @@ use crate::investigation::budget::MeteredModel;
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, frame_finding, read_repo_slice, run_text_search,
 };
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -538,19 +538,11 @@ pub(crate) async fn run_live_url_verification(
         attach_fail_loop_guard(&mut agent);
 
         let prompt = format!(
-            "Target origin: {}\nFinding #{} [{} {}]: {}\nLocation: {}:{}-{}\nSummary: {}\nCounterevidence: {}\n\n\
+            "Target origin: {}\n{}\n\n\
              Inspect the route mount if needed, probe the running target concisely, and call `submit_proof_spec` \
              with a clean differential probe + benign control. If blocked or not provable over HTTP/1.1, call `stop`.",
             target.origin(),
-            f.id,
-            f.severity,
-            f.vuln_class,
-            f.name,
-            f.file_path,
-            f.line_start,
-            f.line_end,
-            frame_untrusted(nonce, "finding_summary", &f.summary),
-            frame_untrusted(nonce, "finding_counterevidence", &f.counterevidence)
+            frame_finding(nonce, f)
         );
         let opts = InvokeOptions {
             limits: Some(InvokeLimits {

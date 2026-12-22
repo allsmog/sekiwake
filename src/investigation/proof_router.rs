@@ -1,4 +1,4 @@
-use crate::finding::FindingRecord;
+use crate::finding::{FindingRecord, GENERAL_CLASS, classify};
 
 /// Pre-flight verification lane assigned deterministically before spending any
 /// live verifier or Digital Twin tokens.
@@ -21,85 +21,69 @@ impl ProofLane {
     }
 }
 
-// Phrases match at a word start in a normalized class or title; a trailing space
-// also requires the word to end. No phrase may name one application's features.
-
-/// Weaknesses an HTTP differential cannot show: at-rest crypto and secrets, code that
-/// only runs in a browser, load or timing, and binary archive uploads.
-const STATIC_CLASSES: &[&str] = &[
-    " hardcoded",
-    " hard coded",
-    " weak password hash",
-    " weak hash",
-    " weak crypto",
-    " weak cipher",
-    " weak encryption",
-    " weak random",
-    " insecure hash",
-    " insecure random",
-    " cryptographic",
-    " unsalted",
-    " md5",
-    " sha1",
-    " plaintext storage",
-    " cleartext storage",
-    " dom xss",
-    " dom based",
-    " rate limit",
-    " brute force",
-    " dos ",
-    " denial of service",
-    " resource exhaustion",
-    " uncontrolled resource",
-    " redos ",
-    " zip slip",
-    " race condition",
-];
-
-/// Weaknesses that execute on the server wherever the flawed line lives.
-const SERVER_CLASSES: &[&str] = &[
-    " sql",
-    " nosql",
-    " injection",
-    " ssti ",
-    " eval ",
-    " code execution",
-    " rce ",
-    " command",
-    " traversal",
-    " file read",
-    " file inclusion",
-    " xxe",
-    " ssrf",
-    " server side request",
-];
-
-/// Weaknesses provable over HTTP when the flawed file runs on the server.
-const HTTP_CLASSES: &[&str] = &[
-    " xss",
-    " cross site",
-    " redirect",
-    " idor",
-    " bola ",
-    " object reference",
-    " auth ",
-    " authentication",
-    " authorization",
-    " authz",
-    " access control",
-    " ownership",
-    " jwt",
-    " algorithm confusion",
-    " bypass",
-    " forgery",
-    " csrf",
-    " privilege",
-    " business logic",
-];
+/// What a normalized class says about proof over HTTP. `None` leaves the choice to
+/// the title or the file. Wording is only consulted where one class id covers both.
+fn class_lane(raw: &str, browser_only: bool) -> Option<ProofLane> {
+    let raw = raw.to_ascii_lowercase();
+    let words: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let says = |word: &str| words.contains(&word);
+    let live = match classify(&raw).0 {
+        "input_validation" => return None,
+        GENERAL_CLASS if says("hardcoded") || says("timing") => false,
+        GENERAL_CLASS if words.last() == Some(&"injection") => true,
+        GENERAL_CLASS => return None,
+        // Runs in the browser, needs a binary upload, or needs load.
+        "xss" if says("dom") => false,
+        "path_traversal" if says("zip") => false,
+        "rate_limiting" => says("bypass"),
+        // At-rest crypto and secrets, load or timing, server logs, and memory or
+        // state bugs outside a request.
+        "hardcoded_credentials"
+        | "weak_password_hash"
+        | "weak_cryptography"
+        | "weak_randomness"
+        | "certificate_validation"
+        | "log_injection"
+        | "race_condition"
+        | "redos"
+        | "denial_of_service"
+        | "resource_exhaustion"
+        | "infinite_loop"
+        | "uncontrolled_recursion"
+        | "reentrancy"
+        | "integer_overflow"
+        | "buffer_overflow"
+        | "out_of_bounds_read"
+        | "out_of_bounds_write"
+        | "use_after_free"
+        | "double_free"
+        | "null_dereference"
+        | "type_confusion"
+        | "format_string"
+        | "unchecked_return" => false,
+        // These execute on the server wherever the flawed line lives.
+        "ssrf"
+        | "xxe"
+        | "path_traversal"
+        | "remote_code_execution"
+        | "insecure_deserialization"
+        | "unrestricted_file_upload"
+        | "arbitrary_file_access" => true,
+        id => id.ends_with("_injection") || !browser_only || says("stored"),
+    };
+    Some(if live {
+        ProofLane::LiveHttp
+    } else {
+        ProofLane::StaticOnly
+    })
+}
 
 /// Classifies a `source_trace` finding into the cheapest, highest-signal
 /// verification lane so static-only classes cost $0 in dynamic verifier tokens.
-/// The vulnerability class decides, then the title, then the file's role. The
+/// The normalized class decides, then the title, then the file's role. The
 /// summary is prose that names many unrelated things, so it never decides.
 pub fn classify_finding_lane(f: &FindingRecord) -> ProofLane {
     let fp = f.file_path.to_ascii_lowercase();
@@ -110,27 +94,34 @@ pub fn classify_finding_lane(f: &FindingRecord) -> ProofLane {
     if has_ext(&[".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"]) {
         return ProofLane::TwinNative;
     }
-
-    let browser_only = has_ext(&[".component.ts", ".component.html", ".vue", ".svelte"]);
-    for raw in [&f.vuln_class, &f.name] {
-        let words = raw.to_ascii_lowercase();
-        let words: Vec<&str> = words
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        let text = format!(" {} ", words.join(" "));
-        let is = |classes: &[&str]| classes.iter().any(|c| text.contains(c));
-        if is(STATIC_CLASSES) {
-            return ProofLane::StaticOnly;
-        }
-        if is(SERVER_CLASSES) || (!browser_only && is(HTTP_CLASSES)) {
-            return ProofLane::LiveHttp;
-        }
+    let file = fp.rsplit('/').next().unwrap_or(&fp);
+    // Build and pipeline files never answer a request.
+    if fp.starts_with(".github/")
+        || ["dockerfile", "jenkinsfile", "makefile", ".gitlab-ci"]
+            .iter()
+            .any(|n| file.starts_with(n))
+    {
+        return ProofLane::StaticOnly;
     }
 
-    let handles_requests = ["route", "controller", "handler", "server"]
-        .iter()
-        .any(|role| fp.contains(role));
+    let browser_only = has_ext(&[".component.ts", ".component.html", ".vue", ".svelte"]);
+    if let Some(lane) =
+        class_lane(&f.vuln_class, browser_only).or_else(|| class_lane(&f.name, browser_only))
+    {
+        return lane;
+    }
+
+    // `routes/a.js`, `order_controller.rb`, and `src/server.js`, but not `router_util.rs`.
+    let handles_requests = fp
+        .split('/')
+        .map(|part| part.split('.').next().unwrap_or(part).trim_end_matches('s'))
+        .any(|part| {
+            ["route", "router", "controller", "handler", "server"]
+                .iter()
+                .any(|role| part.ends_with(role))
+        })
+        || fp.contains(".controller.")
+        || fp.contains(".routes.");
     if handles_requests && !browser_only {
         ProofLane::LiveHttp
     } else {

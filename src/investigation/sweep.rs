@@ -7,7 +7,7 @@ use serde::Deserialize;
 use strands::{Agent, InvokeLimits, InvokeOptions};
 use tokio::sync::Semaphore;
 
-use crate::governance::{confine_path, frame_untrusted};
+use crate::governance::{confine_indexed, frame_untrusted};
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{
     build_graph_overview, log_activity_with_usage, log_skipped, log_step_error,
@@ -293,7 +293,7 @@ fn pack_file_batches(
     while slices < SWEEP_MAX_SLICES
         && let Some((rel, ranges)) = queue.pop_front()
     {
-        let Ok(abs) = confine_path(repo_root, &rel) else {
+        let Ok(abs) = confine_indexed(repo_root, &rel) else {
             continue;
         };
         let Ok(raw) = fs::read_to_string(&abs) else {

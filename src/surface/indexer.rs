@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
@@ -34,11 +35,15 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
     let submodules = discover_submodule_prefixes(&canonical);
     let mut entries: Vec<(String, i64, bool)> = Vec::new();
     let mut oversized = 0usize;
+    let mut tracked: Option<HashMap<String, u64>> = None;
+    let mut kept_out: Vec<String> = Vec::new();
     let walker = WalkBuilder::new(&canonical)
         .hidden(false)
         .git_ignore(true)
-        .git_global(false)
-        .git_exclude(false)
+        .git_global(true)
+        .git_exclude(true)
+        // A committed `.ignore` file could re-include what the operator keeps out of git.
+        .ignore(false)
         .require_git(false)
         .filter_entry(|e| {
             if e.depth() == 0 {
@@ -55,6 +60,14 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
         if is_file && let Ok(rel) = entry.path().strip_prefix(&canonical) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_local_secret_file(&rel_str) {
+                let tracked = tracked.get_or_insert_with(|| tracked_files(&canonical));
+                let len = entry.metadata().map_or(0, |m| m.len());
+                if tracked.get(&rel_str) != Some(&len) {
+                    kept_out.push(rel_str.escape_debug().to_string());
+                    continue;
+                }
+            }
             let line_count = count_text_lines(entry.path());
             if is_code_file(&rel_str)
                 && entry
@@ -80,6 +93,15 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
             .then_with(|| a.0.cmp(&b.0))
     });
     let mut skipped = Vec::new();
+    if !kept_out.is_empty() {
+        kept_out.sort();
+        let more = if kept_out.len() > 3 { ", ..." } else { "" };
+        skipped.push(format!(
+            "{} likely secret file(s) not committed to git, so never sent to the model ({}{more})",
+            kept_out.len(),
+            kept_out[..kept_out.len().min(3)].join(", ")
+        ));
+    }
     if oversized > 0 {
         skipped.push(format!(
             "{oversized} code file(s) over {} KB",
@@ -107,6 +129,79 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         submodules,
         skipped,
     })
+}
+
+/// File names that conventionally hold an operator's own secrets.
+fn is_local_secret_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let is = |word: &str, set: &str| set.split(' ').any(|s| s == word);
+    !is(ext, "example sample template dist defaults")
+        && (name.starts_with(".env.")
+            || is(
+                ext,
+                "env pem key p12 pfx jks keystore kdbx ppk tfstate tfvars",
+            )
+            || is(
+                &name,
+                ".envrc .npmrc .pypirc .netrc .pgpass .htpasswd .git-credentials id_rsa id_dsa \
+                 id_ecdsa id_ed25519 credentials.json secrets.json secrets.yml secrets.yaml",
+            ))
+}
+
+/// The folder that holds `.git` for `path`, and the git directory itself. Linked
+/// worktrees and submodules have a pointer file in place of the directory.
+pub(crate) fn find_git_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let top = path.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dot_git = top.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        if fs::metadata(&dot_git).ok()?.len() > 4096 {
+            return None;
+        }
+        let pointer = fs::read_to_string(dot_git).ok()?;
+        top.join(pointer.strip_prefix("gitdir:")?.trim())
+    };
+    Some((top.to_owned(), git_dir))
+}
+
+/// Paths under `repo_root` that git tracks, with the size git recorded, so a file
+/// edited since does not count. Read from the index file, because the target is
+/// untrusted and running git would honor its config. Index versions other than 2
+/// and 3 give nothing, which keeps secret files out.
+fn tracked_files(repo_root: &Path) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let Some((top, git_dir)) = find_git_dir(repo_root) else {
+        return out;
+    };
+    let prefix = repo_root.strip_prefix(&top).unwrap_or(Path::new(""));
+    let b = fs::read(git_dir.join("index")).unwrap_or_default();
+    let number = |at: usize, len: usize| {
+        let bytes = b.get(at..at + len)?;
+        Some(bytes.iter().fold(0u64, |n, c| n << 8 | u64::from(*c)))
+    };
+    if !b.starts_with(b"DIRC") || !matches!(number(4, 4), Some(2 | 3)) {
+        return out;
+    }
+    let mut at = 12;
+    for _ in 0..number(8, 4).unwrap_or(0) {
+        let (Some(size), Some(flags)) = (number(at + 36, 4), number(at + 60, 2)) else {
+            break;
+        };
+        let from = at + if flags & 0x4000 == 0 { 62 } else { 64 };
+        let rest = b.get(from..).unwrap_or_default();
+        let Some(len) = rest.iter().position(|c| *c == 0) else {
+            break;
+        };
+        let path = String::from_utf8_lossy(&rest[..len]);
+        if let Ok(rel) = Path::new(path.as_ref()).strip_prefix(prefix) {
+            out.insert(rel.to_string_lossy().into_owned(), size);
+        }
+        // Entries are padded with one to eight zero bytes to a multiple of eight.
+        at += (from + len - at + 8) & !7;
+    }
+    out
 }
 
 /// Discovers vendored git submodule path prefixes directly from `.gitmodules`

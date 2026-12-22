@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-pub(crate) use identity::class_key;
+pub(crate) use identity::{GENERAL_CLASS, class_key, classify};
 pub(crate) use proof::base_handle;
 pub use proof::{
     DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec,

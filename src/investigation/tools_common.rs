@@ -7,7 +7,10 @@ use strands::hooks::{AfterToolCallEvent, BeforeToolCallEvent};
 use strands::types::ToolResultContent;
 use strands::{Agent, AgentResult};
 
-use crate::governance::{confine_path, frame_untrusted, redact_json, redact_secrets};
+use crate::finding::FindingRecord;
+use crate::governance::{
+    confine_indexed, confine_path, frame_untrusted, redact_json, redact_secrets,
+};
 use crate::investigation::budget::split_usage;
 use crate::investigation::repo::log_activity;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
@@ -181,6 +184,17 @@ pub(crate) fn indexed_path(
     ))
 }
 
+/// A finding as prompt text. Its words and its path come from the repository or from
+/// a model that read it, so all of them stay inside one frame.
+pub(crate) fn frame_finding(nonce: &str, f: &FindingRecord) -> String {
+    let body = format!(
+        "Class: {}\nTitle: {}\nLocation: {}:{}-{}\nSummary: {}\nCounterevidence: {}",
+        f.vuln_class, f.name, f.file_path, f.line_start, f.line_end, f.summary, f.counterevidence
+    );
+    let framed = frame_untrusted(nonce, "finding", &body);
+    format!("Finding #{} [{}]\n{framed}", f.id, f.severity)
+}
+
 pub(crate) fn read_repo_slice(
     repo_root: &Path,
     files: &[String],
@@ -351,7 +365,7 @@ pub(crate) fn run_text_search(
             continue;
         }
         files_scanned += 1;
-        let Ok(abs) = confine_path(repo_root, rel) else {
+        let Ok(abs) = confine_indexed(repo_root, rel) else {
             continue;
         };
         let Ok(meta) = fs::metadata(&abs) else {

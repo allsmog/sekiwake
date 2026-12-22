@@ -5,7 +5,7 @@ use std::path::Path;
 use ast_grep_core::{Language, Node, tree_sitter::StrDoc};
 use ast_grep_language::{LanguageExt, SupportLang};
 
-use crate::governance::confine_path;
+use crate::governance::confine_indexed;
 use crate::surface::{DiffScope, is_in_submodule, is_low_priority_path};
 
 const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
@@ -90,7 +90,7 @@ impl SymbolIndex {
             let Some(lang) = resolve_lang(rel, repo_has_cpp) else {
                 continue;
             };
-            let Ok(abs) = confine_path(repo_root, rel) else {
+            let Ok(abs) = confine_indexed(repo_root, rel) else {
                 continue;
             };
             let Ok(meta) = fs::metadata(&abs) else {
@@ -462,7 +462,7 @@ impl SymbolIndex {
                 break;
             }
             out.push_str(&header);
-            if let Ok(abs) = confine_path(repo_root, &d.file_path)
+            if let Ok(abs) = confine_indexed(repo_root, &d.file_path)
                 && let Ok(text) = fs::read_to_string(&abs)
             {
                 let lines: Vec<&str> = text.lines().collect();

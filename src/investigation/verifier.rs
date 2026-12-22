@@ -136,7 +136,7 @@ pub(crate) async fn verify_candidates(
 
         let intent = IntentTask {
             node_id,
-            summary: format!("Verify {} candidate(s) in {scope_paths}", group.len()),
+            summary: format!("Verify {} candidate(s)", group.len()),
             scope_paths,
             rationale: brief(&frame_untrusted(nonce, "candidates", &listing)),
         };

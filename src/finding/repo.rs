@@ -10,7 +10,8 @@ use crate::governance::redact_secrets;
 use crate::platform::Store;
 
 pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFinding, String> {
-    let counterevidence = input.counterevidence.trim();
+    let counterevidence = redact_secrets(input.counterevidence.trim());
+    let (name, summary) = (redact_secrets(input.name), redact_secrets(input.summary));
     if counterevidence.is_empty() {
         return Err(
             "counterevidence is required: state which guard, sanitizer, or caller check you inspected and why it does not prevent this issue"
@@ -33,7 +34,7 @@ pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFindi
         ev.scope
     );
     let payload = serde_json::json!({
-        "name": input.name,
+        "name": name,
         "vuln_class": input.vuln_class,
         "severity": sev,
         "file_path": ev.norm_path,
@@ -97,11 +98,11 @@ pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFindi
                 node_id,
                 dedup_key,
                 input.vuln_class,
-                input.name,
+                name,
                 sev,
-                input.summary,
+                summary,
                 counterevidence,
-                input.report_md,
+                redact_secrets(input.report_md),
             ],
         )
         .map_err(|e| format!("insert finding failed: {e}"))?;

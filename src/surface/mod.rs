@@ -14,6 +14,7 @@ pub use codeql::{
     CodeqlFlowHit, CodeqlSinkSpec, parse_codeql_csv, render_taint_query, run_codeql_taint_sinks,
     select_sinks_by_specificity,
 };
+pub(crate) use indexer::find_git_dir;
 pub use indexer::{discover_submodule_prefixes, index_repo, is_in_submodule, is_low_priority_path};
 pub use repo::{
     UnreadFile, coverage_counts, dir_coverage_summary_ranked, hub_files_summary,

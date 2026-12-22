@@ -37,7 +37,7 @@ use crate::investigation::threat_model::run_threat_model;
 use crate::investigation::twin_verifier::run_digital_twin_verification;
 use crate::investigation::variant::run_variant_analysis;
 use crate::investigation::verifier::verify_candidates;
-use crate::investigation::worker::run_worker_with_rules;
+use crate::investigation::worker::run_worker;
 use crate::platform::{Store, hex_sha256};
 use crate::surface::{CoverageCounts, SymbolIndex, coverage_counts, index_repo};
 
@@ -235,7 +235,7 @@ async fn review(
     update_live(&cfg.live, |s| s.status = "indexing repository".to_owned());
     let indexed = index_repo(store, &cfg.repo_root)?;
     let normalized_diff_scope = normalize_diff_scope(diff_scope.as_deref().unwrap_or_default());
-    let repo_rules: Option<Arc<String>> = load_repo_rules(&cfg.repo_root).map(Arc::new);
+    let repo_rules = load_repo_rules(&cfg.repo_root);
     let (run_id, goal_node_id) = init_run_graph(
         store,
         indexed.target_id,
@@ -381,7 +381,7 @@ async fn review(
             &symbols,
             &submodules,
             &normalized_diff_scope,
-            repo_rules.as_deref().map(String::as_str),
+            repo_rules.as_deref(),
             &nonce,
             &cfg.live,
             run_id,
@@ -450,7 +450,6 @@ async fn review(
             let w_model = worker_model.clone();
             let w_files = files.clone();
             let w_symbols = symbols.clone();
-            let w_rules = repo_rules.clone();
             let w_nonce = nonce.clone();
             let w_live = cfg.live.clone();
             let w_name = format!("worker-r{round}-{}", idx + 1);
@@ -460,13 +459,12 @@ async fn review(
                 if w_model.budget().can_dispatch_work().is_err() {
                     return Ok(TokenUsage::default());
                 }
-                run_worker_with_rules(
+                run_worker(
                     &w_store,
                     &w_repo,
                     w_model,
                     &w_files,
                     w_symbols,
-                    w_rules.as_deref().map(String::as_str),
                     &w_nonce,
                     &w_live,
                     run_id,

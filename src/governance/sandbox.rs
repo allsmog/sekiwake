@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::governance::confine_path;
+use crate::governance::{confine_indexed, confine_path};
 
 const MAX_TAR_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAR_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -122,7 +122,7 @@ pub fn build_tar_archive(
         if !meta.file_type().is_file() {
             continue;
         }
-        let Ok(abs) = confine_path(repo_root, &norm) else {
+        let Ok(abs) = confine_indexed(repo_root, &norm) else {
             continue;
         };
         let len = meta.len() as usize;

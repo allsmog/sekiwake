@@ -178,6 +178,16 @@ struct ReportData {
     possible_duplicate_count: usize,
 }
 
+/// Says that the target repository's own review rules shaped the plan, when they did.
+pub(crate) fn repo_rules_notice(store: &Store, run_id: i64) -> Option<String> {
+    let sql = "SELECT detail FROM activity WHERE run_id = ?1 AND kind = 'repo_rules' LIMIT 1";
+    let read = |c: &rusqlite::Connection| {
+        c.query_row(sql, [run_id], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    };
+    store.with_conn(read).ok()
+}
+
 fn load_report_data(store: &Store, run_id: i64) -> Result<ReportData, String> {
     let meta = store.with_conn(|conn| {
         conn.query_row(
@@ -425,6 +435,9 @@ pub fn to_markdown_report(store: &Store, run_id: i64) -> Result<String, String> 
         data.coverage.modules_audited,
         data.coverage.modules_total
     );
+    if let Some(notice) = repo_rules_notice(store, run_id) {
+        let _ = writeln!(md, "| Repository Rules | {notice} |");
+    }
     let _ = writeln!(md, "| Created | `{}` |", data.meta.created_at);
     if !data.meta.finished_at.is_empty() {
         let _ = writeln!(md, "| Finished | `{}` |", data.meta.finished_at);
@@ -682,6 +695,10 @@ pre{white-space:pre-wrap;word-break:break-word;}\
             "<div class=\"meta-line\"><strong>Goal:</strong> {}</div>",
             escape_html(&data.meta.goal)
         );
+    }
+    if let Some(notice) = repo_rules_notice(store, run_id) {
+        let notice = escape_html(&notice);
+        let _ = writeln!(html, "<div class=\"meta-line\">{notice}</div>");
     }
 
     let _ = writeln!(html, "<div class=\"kpis\">");

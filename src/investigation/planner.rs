@@ -545,7 +545,7 @@ pub(crate) async fn run_planner_round(
             {
                 intents.push(IntentTask {
                     node_id,
-                    summary: summary_clean,
+                    summary: format!("Audit top-ranked code slice #{}", idx + 1),
                     scope_paths: scope_clean,
                     rationale: rationale.to_owned(),
                 });

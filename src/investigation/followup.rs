@@ -308,7 +308,8 @@ pub async fn start_file_audit(
     let cfg = RunConfig {
         repo_root,
         goal: format!(
-            "Perform a deep security audit specifically on {file} and its direct callers/callees."
+            "Perform a deep security audit specifically on {} and its direct callers/callees.",
+            file.escape_debug()
         ),
         model_id,
         provider_name,

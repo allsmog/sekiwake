@@ -9,7 +9,7 @@ use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
 use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::playbooks::{format_repo_rules_block, get_playbook};
+use crate::investigation::playbooks::get_playbook;
 use crate::investigation::prompts::{SETTLEMENT_WRAPUP_PROMPT, WORKER_SYSTEM_PROMPT};
 use crate::investigation::repo::{
     build_worker_projection, insert_fact, log_activity_with_usage, set_intent_state,
@@ -387,42 +387,6 @@ pub(crate) async fn run_worker(
     worker_name: &str,
     max_turns: u64,
 ) -> Result<TokenUsage, String> {
-    // This path confirms or rejects candidates. Repository rules stay out of it, so a
-    // hostile repository cannot talk the deciding step out of a finding.
-    run_worker_with_rules(
-        store,
-        repo_root,
-        model,
-        files,
-        symbols,
-        None,
-        nonce,
-        live,
-        run_id,
-        target_id,
-        intent,
-        worker_name,
-        max_turns,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_worker_with_rules(
-    store: &Store,
-    repo_root: &Path,
-    model: MeteredModel,
-    files: &[String],
-    symbols: Arc<SymbolIndex>,
-    repo_rules: Option<&str>,
-    nonce: &str,
-    live: &Option<LiveHandle>,
-    run_id: i64,
-    target_id: i64,
-    intent: IntentTask,
-    worker_name: &str,
-    max_turns: u64,
-) -> Result<TokenUsage, String> {
     set_intent_state(store, intent.node_id, "running", worker_name)?;
 
     let worker_tools = Arc::new(WorkerTools {
@@ -475,10 +439,10 @@ pub(crate) async fn run_worker_with_rules(
             frame_untrusted(nonce, "prior_context", &projection)
         )
     };
-    let rules_block = format_repo_rules_block(nonce, repo_rules);
+    let scope = frame_untrusted(nonce, "scope_paths", &intent.scope_paths);
     let prompt = format!(
-        "Intent #{}: {}\nScope paths: {}\nRationale: {}{rules_block}{proj_block}\n\nInvestigate this intent thoroughly (you have {max_read_calls} read/search calls before write-back), falsify before reporting, record each verified finding (with counterevidence) immediately as you confirm it, and record guard_verified facts (naming any untested_dimensions) for defenses that hold.",
-        intent.node_id, intent.summary, intent.scope_paths, intent.rationale
+        "Intent #{}: {}\nScope paths:\n{scope}\nRationale: {}{proj_block}\n\nInvestigate this intent thoroughly (you have {max_read_calls} read/search calls before write-back), falsify before reporting, record each verified finding (with counterevidence) immediately as you confirm it, and record guard_verified facts (naming any untested_dimensions) for defenses that hold.",
+        intent.node_id, intent.summary, intent.rationale
     );
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {

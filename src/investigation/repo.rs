@@ -10,7 +10,9 @@ use rusqlite::params;
 use crate::governance::redact_secrets;
 use crate::investigation::TokenUsage;
 use crate::platform::{INTERRUPTED_REASON, Store, settle_interrupted_run};
-use crate::surface::{SymbolIndex, dir_coverage_summary_ranked, hub_files_summary_ranked};
+use crate::surface::{
+    SymbolIndex, dir_coverage_summary_ranked, find_git_dir, hub_files_summary_ranked,
+};
 
 /// Normalizes an intent direction summary by lowercasing, collapsing digits,
 /// and stripping punctuation so semantically identical rewordings match.
@@ -213,19 +215,7 @@ fn head_commit(repo_path: &Path) -> Option<String> {
             .then(|| fs::read_to_string(p).ok())
             .flatten()
     };
-    let dot_git = repo_path
-        .ancestors()
-        .map(|dir| dir.join(".git"))
-        .find(|p| p.exists())?;
-    let git_dir = if dot_git.is_dir() {
-        dot_git
-    } else {
-        // Linked worktrees and submodules hold a pointer file instead of a directory.
-        let pointer = read(dot_git.clone())?;
-        dot_git
-            .parent()?
-            .join(pointer.strip_prefix("gitdir:")?.trim())
-    };
+    let (_, git_dir) = find_git_dir(repo_path)?;
     let head = read(git_dir.join("HEAD"))?;
     let commit = match head.trim().strip_prefix("ref:").map(str::trim) {
         None => head.trim().to_owned(),

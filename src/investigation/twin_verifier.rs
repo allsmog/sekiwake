@@ -23,7 +23,8 @@ use crate::investigation::budget::{BudgetTracker, MeteredModel, RunBudget};
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::{
-    attach_activity_hooks, attach_fail_loop_guard, indexed_path, read_repo_slice, run_text_search,
+    attach_activity_hooks, attach_fail_loop_guard, frame_finding, indexed_path, read_repo_slice,
+    run_text_search,
 };
 use crate::investigation::{LiveHandle, TokenUsage, tell_user, update_live};
 use crate::platform::{Store, hex_sha256};
@@ -305,9 +306,10 @@ fn validate_safe_cli_args(raw: &str) -> Result<String, String> {
 }
 
 /// Files a C project build may need even when the repository ignores them,
-/// because a generator writes them. None of them conventionally holds secrets.
+/// because a generator writes them. None of them conventionally holds secrets, which
+/// is why `config.h` is not here: firmware projects keep Wi-Fi passwords in it.
 const C_BUILD_FILES: &str = "Makefile GNUmakefile Makefile.in CMakeLists.txt Rakefile configure \
-     config.h config.h.in config.guess config.sub aclocal.m4 ltmain.sh install-sh depcomp compile \
+     config.h.in config.guess config.sub aclocal.m4 ltmain.sh install-sh depcomp compile \
      missing ar-lib test-driver";
 
 /// Selects the project files to stage for an offline C build: every indexed file
@@ -1194,10 +1196,9 @@ pub(crate) async fn run_digital_twin_verification(
             Some(snippet_end),
             nonce,
         ) {
-            Ok(s) => format!(
-                "\n\nPre-loaded target snippet ({}:{snippet_start}-{snippet_end}):\n{s}",
-                f.file_path
-            ),
+            Ok(s) => {
+                format!("\n\nPre-loaded target snippet (lines {snippet_start}-{snippet_end}):\n{s}")
+            }
             Err(_) => String::new(),
         };
 
@@ -1215,22 +1216,11 @@ pub(crate) async fn run_digital_twin_verification(
 
         let prompt = format!(
             "Assigned offline Digital Twin recipe: {assigned_recipe_label} (use `{submit_tool_name}`){build_hint}\n\
-             Finding #{} [{} {}]: {}\n\
-             Location: {}:{}-{}\n\
-             Summary: {}\n\
-             Counterevidence: {}{snippet_block}\n\n\
+             {}{snippet_block}\n\n\
              You have at most {MAX_TWIN_READS_BEFORE_FIRST_SUBMIT} read/search calls before your first submission. \
              Inspect only immediate imports/constructor signatures you still need, then call `{submit_tool_name}` with a minimal \
              differential probe + benign control. If blocked or not provable offline, call `stop`.",
-            f.id,
-            f.severity,
-            f.vuln_class,
-            f.name,
-            f.file_path,
-            f.line_start,
-            f.line_end,
-            frame_untrusted(nonce, "finding_summary", &f.summary),
-            frame_untrusted(nonce, "finding_counterevidence", &f.counterevidence),
+            frame_finding(nonce, f),
         );
         let opts = InvokeOptions {
             limits: Some(InvokeLimits {

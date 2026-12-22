@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::finding::DetailedFinding;
 use crate::finding::identity::{classify, fingerprint};
+use crate::finding::report::repo_rules_notice;
 use crate::platform::Store;
 
 const SARIF_SCHEMA_URL: &str = "https://json.schemastore.org/sarif-2.1.0.json";
@@ -62,6 +63,10 @@ pub fn to_sarif_json(store: &Store, run_id: i64, findings: &[DetailedFinding]) -
         run_props.insert("target".to_owned(), json!(target_name));
         run_props.insert("model".to_owned(), json!(model));
         run_props.insert("status".to_owned(), json!(status));
+    }
+
+    if let Some(notice) = repo_rules_notice(store, run_id) {
+        run_props.insert("repository_rules".to_owned(), json!(notice));
     }
 
     json!({
