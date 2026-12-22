@@ -20,7 +20,7 @@ pub use repo::{
     hub_files_summary_ranked, lines_read_total, mark_lines_read, record_asset, unread_code_files,
     untested_assets,
 };
-pub use symbols::{FileFeatureStats, SymbolCall, SymbolDef, SymbolIndex};
+pub use symbols::{FileFeatureStats, SymbolCall, SymbolDef, SymbolIndex, enclosing_scope};
 
 #[derive(Debug, Clone)]
 pub struct IndexedRepo {

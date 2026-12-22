@@ -1,15 +1,12 @@
-use std::collections::HashSet;
+use rusqlite::{Connection, OptionalExtension, params};
 
-use rusqlite::{Connection, params};
-
-use crate::finding::evidence::snapshot_code_slice;
+use crate::finding::evidence::{CodeEvidence, snapshot_code_slice};
+use crate::finding::identity::{class_key, link_possible_duplicates};
 use crate::finding::report::normalize_severity;
 use crate::finding::{
     DetailedFinding, FindingRecord, NewFinding, SavedFinding, VerificationRecord,
 };
 use crate::platform::Store;
-
-const DEDUP_LINE_PROXIMITY: i64 = 5;
 
 pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFinding, String> {
     let counterevidence = input.counterevidence.trim();
@@ -30,9 +27,9 @@ pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFindi
 
     let dedup_key = format!(
         "{}:{}:{}",
-        normalize_class_key(input.vuln_class),
+        class_key(input.vuln_class),
         ev.norm_path,
-        ev.line_start
+        ev.scope
     );
     let payload = serde_json::json!({
         "name": input.name,
@@ -41,6 +38,7 @@ pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFindi
         "file_path": ev.norm_path,
         "line_start": ev.line_start,
         "line_end": ev.line_end,
+        "scope": ev.scope,
     })
     .to_string();
 
@@ -50,15 +48,7 @@ pub fn record_finding(store: &Store, input: NewFinding<'_>) -> Result<SavedFindi
             .map_err(|e| format!("begin finding transaction failed: {e}"))?;
 
         if !input.force_register
-            && let Some(existing_id) = find_duplicate_in_conn(
-                &tx,
-                input.run_id,
-                &dedup_key,
-                input.vuln_class,
-                &ev.norm_path,
-                ev.line_start as i64,
-                ev.line_end as i64,
-            )?
+            && let Some(existing_id) = find_duplicate_in_conn(&tx, input.run_id, &dedup_key, &ev)?
         {
             return Ok(SavedFinding {
                 id: existing_id,
@@ -244,7 +234,9 @@ pub fn list_findings_detailed(store: &Store, run_id: i64) -> Result<Vec<Detailed
                         f.verification_status, f.proof_level, COALESCE(n.owner, ''),
                         f.summary, f.counterevidence,
                         COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0),
-                        COALESCE(e.blob_sha256, ''), f.report_md, f.created_at
+                        COALESCE(e.blob_sha256, ''), f.report_md, f.created_at,
+                        CASE WHEN json_valid(n.payload)
+                             THEN COALESCE(json_extract(n.payload, '$.scope'), '') ELSE '' END
                  FROM findings f
                  LEFT JOIN exploration_nodes n ON n.id = f.node_id
                  LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
@@ -279,6 +271,7 @@ pub fn list_findings_detailed(store: &Store, run_id: i64) -> Result<Vec<Detailed
                     r.get::<_, String>(14)?,
                     r.get::<_, String>(15)?,
                     r.get::<_, String>(16)?,
+                    r.get::<_, String>(17)?,
                 ))
             })
             .map_err(|e| format!("map detailed findings failed: {e}"))?;
@@ -312,6 +305,7 @@ pub fn list_findings_detailed(store: &Store, run_id: i64) -> Result<Vec<Detailed
                 blob_sha256,
                 report_md,
                 created_at,
+                scope,
             ) = row.map_err(|e| format!("decode detailed finding failed: {e}"))?;
             let code_slice = if !blob_sha256.is_empty() {
                 std::fs::read_to_string(store.blob_path(&blob_sha256)).unwrap_or_default()
@@ -357,6 +351,8 @@ pub fn list_findings_detailed(store: &Store, run_id: i64) -> Result<Vec<Detailed
                 line_start,
                 line_end,
                 blob_sha256,
+                scope,
+                possible_duplicate_of: None,
                 code_slice,
                 report_md,
                 created_at,
@@ -364,6 +360,7 @@ pub fn list_findings_detailed(store: &Store, run_id: i64) -> Result<Vec<Detailed
                 verifications,
             });
         }
+        link_possible_duplicates(&mut out);
         Ok(out)
     })
 }
@@ -524,86 +521,34 @@ pub fn record_verification(
     Ok(())
 }
 
+/// Finds a recorded finding that is certainly the same one: same class, file, and
+/// enclosing function or route, on overlapping lines. Anything less certain is
+/// recorded and linked as a possible duplicate instead, so no finding is lost.
 fn find_duplicate_in_conn(
     conn: &Connection,
     run_id: i64,
     dedup_key: &str,
-    vuln_class: &str,
-    norm_path: &str,
-    line_start: i64,
-    line_end: i64,
+    ev: &CodeEvidence,
 ) -> Result<Option<i64>, String> {
-    let cand_tokens = class_tokens(vuln_class);
-    match conn.query_row::<i64, _, _>(
-        "SELECT id FROM findings WHERE run_id = ?1 AND dedup_key = ?2 LIMIT 1",
-        params![run_id, dedup_key],
+    let (start, end) = (ev.line_start as i64, ev.line_end as i64);
+    // Without one enclosing function a wide range can cover several bugs, so only
+    // the identical range counts. A triaged false positive only absorbs a repeat
+    // that starts on the same line.
+    conn.query_row(
+        "SELECT f.id
+         FROM findings f
+         JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
+         JOIN evidence_snapshots e ON e.id = b.snapshot_id
+         WHERE f.run_id = ?1 AND f.dedup_key = ?2
+           AND CASE
+                 WHEN ?3 THEN e.line_start = ?4 AND e.line_end = ?5
+                 WHEN f.status = 'false_positive' THEN e.line_start = ?4
+                 ELSE e.line_start <= ?5 AND e.line_end >= ?4
+               END
+         ORDER BY f.id ASC LIMIT 1",
+        params![run_id, dedup_key, ev.scope.is_empty(), start, end],
         |r| r.get(0),
-    ) {
-        Ok(id) => return Ok(Some(id)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => {}
-        Err(e) => return Err(format!("dedup check failed: {e}")),
-    }
-    if cand_tokens.is_empty() {
-        return Ok(None);
-    }
-    let mut stmt = conn
-        .prepare(
-            "SELECT f.id, f.vuln_class, COALESCE(e.line_start, 0), COALESCE(e.line_end, 0)
-             FROM findings f
-             JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
-             JOIN evidence_snapshots e ON e.id = b.snapshot_id
-             WHERE f.run_id = ?1 AND e.file_path = ?2 AND f.status != 'false_positive'
-             ORDER BY f.id ASC",
-        )
-        .map_err(|e| format!("proximity dedup query failed: {e}"))?;
-    let rows = stmt
-        .query_map(params![run_id, norm_path], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| format!("proximity dedup map failed: {e}"))?;
-    for row in rows.flatten() {
-        let (id, existing_class, ex_start, ex_end) = row;
-        let near = line_start <= ex_end + DEDUP_LINE_PROXIMITY
-            && ex_start <= line_end + DEDUP_LINE_PROXIMITY;
-        if near {
-            let ex_tokens = class_tokens(&existing_class);
-            let overlap = ex_tokens.intersection(&cand_tokens).count();
-            if !ex_tokens.is_empty()
-                && (overlap >= 2
-                    || cand_tokens.is_subset(&ex_tokens)
-                    || ex_tokens.is_subset(&cand_tokens))
-            {
-                return Ok(Some(id));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn normalize_class_key(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_sep = true;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if !prev_sep {
-            out.push('_');
-            prev_sep = true;
-        }
-    }
-    out.trim_matches('_').to_owned()
-}
-
-fn class_tokens(raw: &str) -> HashSet<String> {
-    normalize_class_key(raw)
-        .split('_')
-        .filter(|tok| tok.len() >= 3)
-        .map(str::to_owned)
-        .collect()
+    )
+    .optional()
+    .map_err(|e| format!("dedup check failed: {e}"))
 }

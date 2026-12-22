@@ -16,6 +16,8 @@ pub struct FindingQuality {
     pub evidence_bound: bool,
     pub stale_on_disk: bool,
     pub staleness_reason: String,
+    /// Set when a later model verdict contradicts an executed proof.
+    pub disagreement: String,
 }
 
 /// Computes the honest verification state and live on-disk evidence staleness
@@ -43,14 +45,26 @@ pub fn evaluate_finding_quality(
         (false, String::new())
     };
 
+    // A model's opinion never outranks a proof that ran, but the reader sees both.
+    let executed = proof_level == "executed";
+    let disagreement = verifications
+        .iter()
+        .take_while(|v| v.verdict != "reproduced")
+        .find(|v| executed && v.verdict == "disproved")
+        .map(|v| format!("{} later said disproved, against an executed proof", v.mode))
+        .unwrap_or_default();
+
     let latest_verdict = verifications.first().map(|v| v.verdict.as_str());
     let verification_state = if !evidence_bound {
         "missing_evidence"
-    } else if latest_verdict == Some("disproved") || verification_status == "disproved" {
+    } else if !executed
+        && (latest_verdict == Some("disproved") || verification_status == "disproved")
+    {
         "disproved"
     } else if stale_on_disk {
         "stale"
-    } else if latest_verdict == Some("reproduced") || verification_status == "verified" {
+    } else if executed || latest_verdict == Some("reproduced") || verification_status == "verified"
+    {
         "verified"
     } else if latest_verdict == Some("blocked") || verification_status == "blocked" {
         "blocked"
@@ -64,6 +78,7 @@ pub fn evaluate_finding_quality(
         evidence_bound,
         stale_on_disk,
         staleness_reason,
+        disagreement,
     }
 }
 

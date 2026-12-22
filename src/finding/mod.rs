@@ -1,4 +1,5 @@
 mod evidence;
+mod identity;
 mod proof;
 mod quality;
 mod repo;
@@ -9,6 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+pub(crate) use identity::class_key;
 pub use proof::{
     DEFAULT_PROOF_REPLAYS, JwtTokenStep, ProofOracle, ProofRunResult, ProofSpec, SessionStep,
     commit_http_proof, execute_and_judge_proof, extract_session_credentials, populate_jwt_session,
@@ -51,6 +53,10 @@ pub struct DetailedFinding {
     pub line_start: i64,
     pub line_end: i64,
     pub blob_sha256: String,
+    /// Enclosing function or route of the evidence, empty when unknown.
+    pub scope: String,
+    /// Earlier finding in this run that looks like the same root cause.
+    pub possible_duplicate_of: Option<i64>,
     pub code_slice: String,
     pub report_md: String,
     pub created_at: String,

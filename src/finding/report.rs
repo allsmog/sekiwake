@@ -10,14 +10,14 @@ use crate::surface::{CoverageCounts, coverage_counts};
 
 /// Single-source proof/staleness line shared across CLI and report renderers.
 pub fn format_quality_badge(q: &FindingQuality) -> String {
+    let mut badge = format!("proof: {} | state: {}", q.proof_level, q.verification_state);
     if q.stale_on_disk {
-        format!(
-            "proof: {} | state: {} (STALE: {})",
-            q.proof_level, q.verification_state, q.staleness_reason
-        )
-    } else {
-        format!("proof: {} | state: {}", q.proof_level, q.verification_state)
+        let _ = write!(badge, " (STALE: {})", q.staleness_reason);
     }
+    if !q.disagreement.is_empty() {
+        let _ = write!(badge, " | disagreement: {}", q.disagreement);
+    }
+    badge
 }
 
 pub fn to_judge_findings(records: &[FindingRecord]) -> Vec<JudgeFinding> {
@@ -170,6 +170,7 @@ struct ReportData {
     fixed_count: usize,
     stale_count: usize,
     executed_count: usize,
+    possible_duplicate_count: usize,
 }
 
 fn load_report_data(store: &Store, run_id: i64) -> Result<ReportData, String> {
@@ -241,6 +242,11 @@ fn load_report_data(store: &Store, run_id: i64) -> Result<ReportData, String> {
         .filter(|f| f.proof_level == "executed")
         .count();
 
+    let possible_duplicate_count = findings
+        .iter()
+        .filter(|f| f.possible_duplicate_of.is_some())
+        .count();
+
     let mut artifacts = Vec::with_capacity(findings.len());
     for f in &findings {
         artifacts.push(load_bound_artifacts(store, f.id));
@@ -256,6 +262,7 @@ fn load_report_data(store: &Store, run_id: i64) -> Result<ReportData, String> {
         fixed_count,
         stale_count,
         executed_count,
+        possible_duplicate_count,
     })
 }
 
@@ -397,6 +404,11 @@ pub fn to_markdown_report(store: &Store, run_id: i64) -> Result<String, String> 
     );
     let _ = writeln!(
         md,
+        "| Possible Duplicates (Included) | {} |",
+        data.possible_duplicate_count
+    );
+    let _ = writeln!(
+        md,
         "| Excluded False Positives | {} |",
         data.excluded_false_positives
     );
@@ -459,6 +471,9 @@ pub fn to_markdown_report(store: &Store, run_id: i64) -> Result<String, String> 
         let _ = writeln!(md, "- **Status:** `{}`", f.status);
         let _ = writeln!(md, "- **Quality:** {}", format_quality_badge(&f.quality));
         let _ = writeln!(md, "- **Location:** `{loc}`");
+        if let Some(earlier) = f.possible_duplicate_of {
+            let _ = writeln!(md, "- **Possible duplicate of:** #{earlier}");
+        }
         if !f.blob_sha256.is_empty() {
             let _ = writeln!(md, "- **Code Slice SHA-256:** `{}`", f.blob_sha256);
         }
@@ -683,6 +698,11 @@ pre{white-space:pre-wrap;word-break:break-word;}\
     );
     let _ = writeln!(
         html,
+        "<div class=\"kpi\"><div class=\"label\">Possible Duplicates</div><div class=\"val\">{}</div></div>",
+        data.possible_duplicate_count
+    );
+    let _ = writeln!(
+        html,
         "<div class=\"kpi\"><div class=\"label\">Excluded False Positives</div><div class=\"val\">{}</div></div>",
         data.excluded_false_positives
     );
@@ -775,6 +795,12 @@ pre{white-space:pre-wrap;word-break:break-word;}\
                 escape_html(&loc),
                 escape_html(&format_quality_badge(&f.quality))
             );
+            if let Some(earlier) = f.possible_duplicate_of {
+                let _ = writeln!(
+                    html,
+                    "<div class=\"kv\"><strong>Possible duplicate of:</strong> #{earlier}</div>"
+                );
+            }
             if !f.blob_sha256.is_empty() {
                 let _ = writeln!(
                     html,

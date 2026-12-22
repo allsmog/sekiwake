@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+use crate::finding::class_key;
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{insert_intent, log_skipped, log_step_error};
@@ -39,16 +40,13 @@ pub(crate) async fn verify_candidates(
         return Ok(TokenUsage::default());
     }
 
-    // Deduplicate candidate list by (file_path, line_start / 5, vuln_class), then sort by
+    // Drop repeats of the same class on the same line (neighboring lines can hold separate
+    // bugs, so they all reach a verifier), then sort by
     // severity descending (critical > high > medium > low) so low-severity CI/config
     // notes never crowd out critical/high code candidates.
     let mut deduped: BTreeMap<(String, u32, String), CandidateBug> = BTreeMap::new();
     for c in candidates {
-        let key = (
-            c.file_path.clone(),
-            c.line_start / 5,
-            c.vuln_class.trim().to_ascii_lowercase(),
-        );
+        let key = (c.file_path.clone(), c.line_start, class_key(&c.vuln_class));
         deduped.entry(key).or_insert(c);
     }
     let mut ordered: Vec<CandidateBug> = deduped.into_values().collect();

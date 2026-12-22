@@ -760,7 +760,7 @@ pub async fn run_cli() -> Result<(), String> {
     let detailed = list_findings_detailed(&store, summary.run_id)?;
     for f in &detailed {
         println!(
-            "- [#{} {}] {} ({}:{}-{}) [{}]\n  {}",
+            "- [#{} {}] {} ({}:{}-{}) [{}]{}\n  {}",
             f.id,
             f.severity,
             f.name,
@@ -768,6 +768,9 @@ pub async fn run_cli() -> Result<(), String> {
             f.line_start,
             f.line_end,
             format_quality_badge(&f.quality),
+            f.possible_duplicate_of
+                .map(|id| format!(" [possible duplicate of #{id}]"))
+                .unwrap_or_default(),
             f.summary
         );
     }

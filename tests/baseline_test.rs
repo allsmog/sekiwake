@@ -3637,10 +3637,11 @@ async fn sarif_210_export_and_ui_endpoint_preserve_triage_and_proof_metadata() {
             .unwrap_or("")
             .contains("SELECT * FROM users")
     );
-    assert_eq!(
-        r0["partialFingerprints"]["primaryLocationLineHash"].as_str(),
-        Some(detailed[0].blob_sha256.as_str())
-    );
+    let fingerprints: std::collections::HashSet<&str> = results
+        .iter()
+        .filter_map(|r| r["partialFingerprints"]["primaryLocationLineHash"].as_str())
+        .collect();
+    assert_eq!(fingerprints.len(), 3);
     assert!(r0.get("suppressions").is_none());
     assert_eq!(r0["properties"]["proof_level"].as_str(), Some("executed"));
     assert_eq!(
@@ -3665,7 +3666,7 @@ async fn sarif_210_export_and_ui_endpoint_preserve_triage_and_proof_metadata() {
     assert_eq!(r1["properties"]["status"].as_str(), Some("false_positive"));
     let sup = r1["suppressions"].as_array().unwrap();
     assert_eq!(sup.len(), 1);
-    assert_eq!(sup[0]["kind"].as_str(), Some("inSource"));
+    assert_eq!(sup[0]["kind"].as_str(), Some("external"));
     assert_eq!(sup[0]["status"].as_str(), Some("accepted"));
     assert_eq!(
         sup[0]["justification"].as_str(),
@@ -6279,5 +6280,341 @@ async fn repo_text_is_framed_and_repo_rules_cannot_hide_findings_quietly() {
         })
         .unwrap();
     assert!(notice.contains("in use"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Starts a run on an indexed target and returns `(run_id, target_id, goal_node_id)`.
+fn start_run(store: &Store, repo: &std::path::Path) -> (i64, i64, i64) {
+    let target_id = index_repo(store, repo).unwrap().target_id;
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id, goal, model, provider) VALUES (?1, 'g', 'm', 'p')",
+                [target_id],
+            )
+            .unwrap();
+            let run_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state) VALUES (?1, 'goal', 'open')",
+                [run_id],
+            )
+            .unwrap();
+            Ok((run_id, target_id, conn.last_insert_rowid()))
+        })
+        .unwrap()
+}
+
+fn report_finding(
+    store: &Store,
+    repo: &std::path::Path,
+    run: (i64, i64, i64),
+    class_and_name: (&str, &str),
+    file_path: &str,
+    lines: (i64, i64),
+) -> sekiwake::finding::SavedFinding {
+    sekiwake::finding::record_finding(
+        store,
+        sekiwake::finding::NewFinding {
+            run_id: run.0,
+            target_id: run.1,
+            parent_node_id: run.2,
+            worker: "w1",
+            repo_root: repo,
+            vuln_class: class_and_name.0,
+            name: class_and_name.1,
+            severity: "high",
+            summary: "summary",
+            counterevidence: "read the callers; no guard applies",
+            file_path,
+            line_start: lines.0,
+            line_end: lines.1,
+            report_md: "details",
+            force_register: false,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn adjacent_bugs_of_one_class_are_not_merged() {
+    let root = temp_dir("dedup-adjacent");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("admin.js"),
+        "app.get('/admin/users', (req, res) => {\n  res.json(db.users());\n});\napp.get('/admin/keys', (req, res) => {\n  res.json(db.keys());\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("views.py"),
+        "@app.route('/a')\ndef a():\n    return secrets_a()\n\n@app.route('/b')\ndef b():\n    return secrets_b()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("deploy.yml"),
+        "a:\n  user: root\nb:\n  user: root\n",
+    )
+    .unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo);
+    let class = "missing_authorization";
+    let add = |class: &str, file: &str, lines| {
+        report_finding(&store, &repo, run, (class, "No auth check"), file, lines)
+    };
+
+    // Two routes, two decorated handlers, and two entries in a file with no functions.
+    for (file, first, second) in [
+        ("admin.js", (1, 3), (4, 6)),
+        ("views.py", (1, 3), (5, 7)),
+        ("deploy.yml", (1, 2), (3, 4)),
+    ] {
+        assert!(!add(class, file, first).duplicate);
+        assert!(
+            !add(class, file, second).duplicate,
+            "{file}: second bug lost"
+        );
+    }
+    // A slice over both routes belongs to neither, so it is kept too.
+    assert!(!add(class, "admin.js", (2, 5)).duplicate);
+
+    // The same bug again, reworded and with a different slice, is still one finding.
+    assert!(add("Missing Authorization (admin route)", "admin.js", (2, 2)).duplicate);
+    assert!(add("missing authorization", "views.py", (6, 7)).duplicate);
+    // A different class on the same lines is a different bug.
+    assert!(!add("sql_injection", "admin.js", (2, 2)).duplicate);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn same_root_cause_is_linked_not_dropped_and_counts_stay_per_run() {
+    use sekiwake::finding::{list_findings_detailed, to_html_report, to_markdown_report};
+
+    let root = temp_dir("dedup-linked");
+    let repo = root.join("repo");
+    let contract = "contract Delegation {\n  mapping(address => uint256) expiry;\n  function isDelegated(address a) public view returns (bool) {\n    return delegated[a] == msg.sender;\n  }\n  function other(address a) public view returns (bool) {\n    return owners[a] == msg.sender;\n  }\n}\n";
+    for dir in ["smart-contracts", "hardhat/smart-contracts"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+        fs::write(repo.join(dir).join("Delegation.sol"), contract).unwrap();
+    }
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo);
+    let first = report_finding(
+        &store,
+        &repo,
+        run,
+        (
+            "improper expiry enforcement / authorization bypass",
+            "Delegation expiryDate is stored but never enforced",
+        ),
+        "smart-contracts/Delegation.sol",
+        (3, 5),
+    );
+    let copy = report_finding(
+        &store,
+        &repo,
+        run,
+        (
+            "broken_access_control / expired authorization",
+            "Delegation expiry never enforced on allowlist mint path",
+        ),
+        "hardhat/smart-contracts/Delegation.sol",
+        (4, 5),
+    );
+    let unrelated = report_finding(
+        &store,
+        &repo,
+        run,
+        ("broken_access_control", "Owner check is wrong"),
+        "smart-contracts/Delegation.sol",
+        (6, 8),
+    );
+    assert!(!first.duplicate && !copy.duplicate && !unrelated.duplicate);
+
+    // A second run in the same database must not leak into the first run's numbers.
+    let later = start_run(&store, &repo);
+    report_finding(
+        &store,
+        &repo,
+        later,
+        ("reentrancy", "Later run"),
+        "smart-contracts/Delegation.sol",
+        (6, 8),
+    );
+
+    let rows = serde_json::to_value(list_findings_detailed(&store, run.0).unwrap()).unwrap();
+    let link = |id: i64| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()["possible_duplicate_of"]
+            .as_i64()
+    };
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(link(copy.id), Some(first.id));
+    assert_eq!((link(first.id), link(unrelated.id)), (None, None));
+
+    let md = to_markdown_report(&store, run.0).unwrap();
+    assert!(md.contains("| Findings (Included) | 3 ("));
+    assert!(md.contains("| Possible Duplicates (Included) | 1 |"));
+    assert!(md.contains(&format!("- **Possible duplicate of:** #{}", first.id)));
+    let html = to_html_report(&store, run.0).unwrap();
+    assert!(html.contains(&format!("Possible duplicate of:</strong> #{}", first.id)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sarif_identity_is_stable_between_runs_and_distinct_between_files() {
+    use sekiwake::finding::{list_findings_detailed, to_sarif_json};
+
+    let root = temp_dir("sarif-identity");
+    let repo = root.join("repo");
+    let source = "export function lookup(req, db) {\n  const id = req.query.id;\n  return db.query('SELECT * FROM t WHERE id=' + id);\n}\n";
+    let page = "app/[id] page.tsx";
+    for file in [page, "app/copy.ts"] {
+        fs::create_dir_all(repo.join("app")).unwrap();
+        fs::write(repo.join(file), source).unwrap();
+    }
+    let store = Store::open(&root.join("data")).unwrap();
+    let export = |findings: &[(&str, &str, &str, (i64, i64))]| {
+        let run = start_run(&store, &repo);
+        for (class, name, file, lines) in findings {
+            let saved = report_finding(&store, &repo, run, (class, name), file, *lines);
+            assert!(!saved.duplicate);
+        }
+        let sarif = to_sarif_json(
+            &store,
+            run.0,
+            &list_findings_detailed(&store, run.0).unwrap(),
+        );
+        sarif["runs"][0].clone()
+    };
+    let hash = |run: &serde_json::Value, i: usize| {
+        run["results"][i]["partialFingerprints"]["primaryLocationLineHash"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let one = export(&[
+        ("sql_injection", "SQLi in lookup", page, (3, 3)),
+        ("sql_injection", "SQLi in lookup", "app/copy.ts", (3, 3)),
+        ("quantum flux", "Unmapped class", page, (2, 2)),
+    ]);
+    // Same bug next run: new title, new class wording, shifted and re-indented code,
+    // and a slice that also takes the closing brace.
+    fs::write(
+        repo.join(page),
+        format!(
+            "// header\n\n{}",
+            source.replace("  return", "      return")
+        ),
+    )
+    .unwrap();
+    let two = export(&[(
+        "SQL Injection (UNION data exfiltration)",
+        "Unsafe query",
+        page,
+        (5, 6),
+    )]);
+    assert_eq!(hash(&one, 0), hash(&two, 0), "one bug churned between runs");
+    assert_eq!(one["results"][0]["ruleId"], two["results"][0]["ruleId"]);
+    assert_ne!(hash(&one, 0), hash(&one, 1), "two files collided");
+
+    let rules = &one["tool"]["driver"]["rules"];
+    assert_eq!(rules[0]["id"], "sql_injection");
+    assert_eq!(rules[0]["properties"]["tags"][1], "external/cwe/cwe-089");
+    assert_eq!(rules[1]["id"], "security_finding");
+    assert_eq!(rules[1]["properties"]["tags"], json!(["security"]));
+    assert_eq!(
+        one["results"][2]["properties"]["vuln_class"],
+        "quantum flux"
+    );
+    assert_eq!(
+        one["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "app/%5Bid%5D%20page.tsx"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn executed_proof_outranks_a_later_model_disproof() {
+    use sekiwake::finding::{
+        VerificationInput, apply_verification, format_quality_badge, list_findings_detailed,
+        record_verification,
+    };
+
+    let root = temp_dir("proof-wins");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("a.js"),
+        "function f(q) {\n  eval(q);\n}\nfunction g(q) {\n  eval(q);\n}\n",
+    )
+    .unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo);
+    let class = ("code_injection", "eval");
+    let proved = report_finding(&store, &repo, run, class, "a.js", (2, 2)).id;
+    let unproved = report_finding(&store, &repo, run, class, "a.js", (5, 5)).id;
+    apply_verification(
+        &store,
+        VerificationInput {
+            finding_id: proved,
+            mode: "digital_twin",
+            verdict: "reproduced",
+            notes: "3/3",
+            twin_spec_json: "{}",
+            promote_executed: true,
+        },
+    )
+    .unwrap();
+    for id in [proved, unproved] {
+        record_verification(&store, id, "static_falsifier", "disproved", "looks safe").unwrap();
+    }
+
+    let rows = list_findings_detailed(&store, run.0).unwrap();
+    let quality = |id: i64| &rows.iter().find(|f| f.id == id).unwrap().quality;
+    assert_eq!(quality(proved).verification_state, "verified");
+    assert!(
+        format_quality_badge(quality(proved)).contains("static_falsifier later said disproved")
+    );
+    // Without a proof that ran, the model's disproof still decides.
+    assert_eq!(quality(unproved).verification_state, "disproved");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn candidates_on_neighboring_lines_all_reach_a_verifier() {
+    let root = temp_dir("near-candidates");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/a.js"),
+        "function a(q) {\n  eval(q.one);\n  eval(q.two);\n}\n",
+    )
+    .unwrap();
+    let mut turns = finish_turns();
+    turns.extend([
+        MockTurn::text(
+            json!({"handlers": [], "candidates": [
+                eval_candidate("src/a.js", 2),
+                eval_candidate("src/a.js", 3),
+                eval_candidate("src/a.js", 3),
+            ]})
+            .to_string(),
+        ),
+        MockTurn::text("Checked."),
+    ]);
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let store = Store::open(&root.join("data")).unwrap();
+    run_review(&store, cfg).await.unwrap();
+    let requests = model.requests();
+    let brief = requests.last().unwrap().messages[0].text();
+    assert!(brief.contains("src/a.js:2-2"), "{brief}");
+    assert_eq!(brief.matches("src/a.js:3-3").count(), 1, "{brief}");
     let _ = fs::remove_dir_all(&root);
 }
