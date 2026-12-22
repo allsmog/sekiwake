@@ -20,7 +20,7 @@ use crate::surface::{
 };
 
 /// Slices sent per run. A file larger than one slice can use several of them.
-const SWEEP_MAX_SLICES: usize = 48;
+const SWEEP_MAX_SLICES: usize = 400;
 const MAX_BATCH_FILES: usize = 5;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
 const MAX_FILE_SLICE_BYTES: usize = 8 * 1024;

@@ -45,7 +45,7 @@ Starting a review sends code to the selected provider and incurs model charges.
 
 The first run reviews source only. In a terminal, Sekiwake opens an interactive
 view. Add `--plain` for a summary with the run ID, file paths, line numbers,
-and proof status. The default limit is 300 model turns for the whole run.
+and proof status. The default limit is 600 model turns for the whole run.
 
 ## Commands
 
@@ -229,7 +229,7 @@ These belong to a review, `sekiwake <repo>`:
 | `--planner-model <MODEL>` | Choose a model for threat modeling and planning. Defaults to `--model`. |
 | `--goal <TEXT>` | Focus the review on a specific question. |
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
-| `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. |
+| `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `600`). 5% is held back to save results. |
 | `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
 | `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` needs a model with a known price, so use `--max-tokens` with OpenAI models. |
 | `--threat-model <MODE>` | Use `pasta` (default) or `none`. |

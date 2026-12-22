@@ -5782,11 +5782,51 @@ async fn refused_reads_and_gaps_are_not_reported_as_read() {
 }
 
 #[tokio::test]
+async fn sweep_sends_every_code_file_of_a_mid_sized_repo() {
+    let root = temp_dir("sweep-all");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 0..120 {
+        fs::write(
+            repo.join(format!("src/f{i}.js")),
+            format!("function f{i}(q) {{\n  return q + {i};\n}}\n"),
+        )
+        .unwrap();
+    }
+    let mut turns = finish_turns();
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 40));
+    let store = Store::open(&root.join("data")).unwrap();
+    let mut cfg = coverage_config(&repo, fake_model(turns));
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 600;
+    let summary = run_review(&store, cfg).await.unwrap();
+
+    let (files, lines): (i64, i64) = store
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT asset_id), SUM(line_end - line_start + 1) FROM lines_read",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!((files, lines), (120, 360));
+    assert_eq!(
+        serde_json::to_value(&summary).unwrap()["skipped"],
+        json!([])
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn work_dropped_by_a_cap_is_stored_and_reported() {
     let root = temp_dir("skipped-work");
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
-    for i in 0..50 {
+    for i in 0..402 {
         fs::write(
             repo.join(format!("src/f{i}.js")),
             format!("function f{i}(q) {{\n  return eval(q);\n}}\n"),
@@ -5794,18 +5834,18 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
         .unwrap();
     }
     fs::write(repo.join("src/huge.js"), "let a = 1;\n".repeat(50_000)).unwrap();
-    let candidates: Vec<_> = (0..44)
+    let candidates: Vec<_> = (0..164)
         .map(|i| eval_candidate(&format!("src/f{i}.js"), 2))
         .collect();
     let mut turns = finish_turns();
     turns.push(MockTurn::text(
         json!({"handlers": [], "candidates": candidates}).to_string(),
     ));
-    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 25));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 140));
     let store = Store::open(&root.join("data")).unwrap();
     let mut cfg = coverage_config(&repo, fake_model(turns));
     cfg.enable_sweep = true;
-    cfg.limit_turns = 300;
+    cfg.limit_turns = 600;
     let summary = run_review(&store, cfg).await.unwrap();
 
     let stored: Vec<String> = store

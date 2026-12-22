@@ -2,6 +2,20 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
+## Unreleased
+
+### A review now reads far more of your code
+- **The sweep sends up to 400 pieces of code, up from 48.** Before, a review of an
+  app with 283 code files left about 200 of them unread. Now it reads all but 11,
+  which are settings and data files. HTML templates are still not swept.
+- **Up to 160 suspected bugs from the sweep are checked, up from 40.**
+- **The default `--limit` is 600 turns, up from 300.** Extra planning rounds now
+  start above 600.
+- **Expect larger projects to cost and take more.** In our test on that app a
+  review used almost three times the tokens, took twice as long, and reported more
+  than twice as many findings. Small projects change less. Set `--max-cost` to cap
+  spending, or a lower `--limit`.
+
 ## v0.3.0
 
 Released on 2026-12-21.

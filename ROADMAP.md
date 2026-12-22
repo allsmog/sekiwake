@@ -62,6 +62,32 @@ matched two more files on average, but the ranges overlap, so four runs cannot s
 do not show that it finds less. It read 51 to 69 of 283 code files in full, which
 is the first thing to improve.
 
+#### Reading every code file, 2026-12-22
+
+Six Juice Shop runs and three NextGen runs of each build, source only, run side by
+side. The model was `gemini-helium-low` through a local bridge, not the default
+model, so do not compare these rows with the ones above. No API cost was charged,
+and the cost on the default model has not been measured.
+
+| Benchmark | Build | Found, mean (each run) | Code lines read | Findings | Time | Tokens |
+|---|---|---|---|---|---|---|
+| Juice Shop, exact GT lines of 17 | `153c259` | 7.7 (`7`, `8`, `6`, `9`, `8`, `8`) | 36% | 54 | 10.6 min | 1.6M |
+| Juice Shop, exact GT lines of 17 | `153c259` with the higher sweep limits | **10.7** (`10`, `11`, `11`, `10`, `12`, `10`) | 91% | 132 | 20.2 min | 4.5M |
+| NextGen, confirmed audit issues of 14 | `153c259` | 4.3 (`5`, `4`, `4`) | 75% | 39 | 10.9 min | 1.6M |
+| NextGen, confirmed audit issues of 14 | `153c259` with the higher sweep limits | 4.0 (`5`, `3`, `4`) | 100% | 62 | 13.6 min | 2.0M |
+
+- On Juice Shop every new run beat every old run (permutation test, p = 0.002).
+  With one finding allowed per bug, exact lines only, and one broad entry left out,
+  the gain is 2.3 instead of 3.0 (p = 0.02).
+- On NextGen there was no gain. The old build already read the contracts that hold
+  the known issues.
+- The NextGen issues are the four high and ten medium ones from the public audit
+  report that were found by people. Findings were matched to them by hand with the
+  build hidden.
+- 14 extra findings from one new Juice Shop run were read by hand: 9 real, 3 weak,
+  2 wrong. 14 from an old run: 10 real, 3 weak, 1 wrong.
+- In most Juice Shop runs one to four checks failed in the bridge, in both builds.
+
 ### Multi-Domain Offline Digital Twin (`--twin-run`)
 
 Sandboxed `--network none --read-only --cap-drop ALL --user 65534:65534`,

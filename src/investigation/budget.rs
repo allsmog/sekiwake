@@ -13,9 +13,9 @@ use crate::investigation::repo::save_run_spend;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
 
-/// Default `--limit`. Before the limit was a real counter, saved benchmark runs at the old
-/// default of 60 took 56 to 205 model turns, and up to 261 with live or twin verification.
-pub const DEFAULT_LIMIT_TURNS: u64 = 300;
+/// Default `--limit`. Six saved benchmark runs that swept every code file of an app with 283
+/// of them took 251 to 266 model turns, so this leaves room for larger repositories.
+pub const DEFAULT_LIMIT_TURNS: u64 = 600;
 
 const WRAPUP_RESERVE_PERCENT: f64 = 0.05;
 const WRAPUP_RESERVE_MIN_TOKENS: u64 = 20_000;

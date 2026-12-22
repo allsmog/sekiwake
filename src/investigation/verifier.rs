@@ -15,7 +15,7 @@ use crate::platform::Store;
 use crate::surface::SymbolIndex;
 
 const MAX_CANDIDATES_PER_VERIFIER: usize = 4;
-const MAX_VERIFIER_BATCHES: usize = 10;
+const MAX_VERIFIER_BATCHES: usize = 40;
 
 /// Fresh-context adversarial Verifier/Falsifier: takes candidate bugs from sweep,
 /// outlier matrix, or variant analysis and dispatches independent verifier workers
