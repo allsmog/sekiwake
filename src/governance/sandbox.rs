@@ -267,6 +267,19 @@ pub fn has_local_image(image: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Content ID of a local image, saved with a proof so a replay can say the toolchain changed.
+pub fn local_image_id(image: &str) -> Option<String> {
+    if !has_local_image(image) {
+        return None;
+    }
+    let out = docker_cmd()
+        .args(["image", "inspect", "--format", "{{.Id}}", image.trim()])
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
 /// Validates that a local Docker/OrbStack/Colima engine enforces every kernel
 /// isolation guarantee via a real canary container. Returns an unforgeable
 /// `AdmittedSandbox` token only on 100% pass; never falls back to host execution.

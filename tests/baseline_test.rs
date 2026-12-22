@@ -2854,7 +2854,9 @@ fn pr5_to_7_sandbox_argv_tar_symlink_strip_closure_and_offline_module_twin() {
 
     // 4. Live offline --network none Node Module Twin test (runs when Docker/Colima is active;
     //    gracefully skips if no Docker engine is present on CI).
-    if let Ok(admitted) = admit_sandbox(Some("node:24-alpine")) {
+    if twin_image_ready("node:24-alpine", "offline_module_twin")
+        && let Ok(admitted) = admit_sandbox(Some("node:24-alpine"))
+    {
         let harness = r#"
 import fs from 'node:fs';
 import { handle } from './routes/eval.mjs';
@@ -2865,6 +2867,7 @@ console.log('OUT=' + handle(inp));
             &admitted,
             &repo,
             &closure,
+            ("lib/calc.mjs", 1),
             harness,
             "1009*1013",
             "'benign'",
@@ -2934,7 +2937,6 @@ console.log('OUT=' + handle(inp));
 #[tokio::test]
 async fn twin_verifier_authoring_loop_and_blocked_fallback() {
     use sekiwake::finding::{NewFinding, list_findings_detailed, record_finding};
-    use sekiwake::governance::{admit_sandbox, has_local_image};
     use sekiwake::investigation::{
         DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
         TwinVerifyConfig, verify_existing_run_twin,
@@ -3042,9 +3044,7 @@ async fn twin_verifier_authoring_loop_and_blocked_fallback() {
     assert_eq!(det_blocked[0].verifications[0].verdict, "blocked");
 
     // 2. Real offline Node Module Twin authoring loop (runs when Docker + node:24-alpine exist).
-    if has_local_image(DEFAULT_TWIN_NODE_IMAGE)
-        && admit_sandbox(Some(DEFAULT_TWIN_NODE_IMAGE)).is_ok()
-    {
+    if twin_image_ready(DEFAULT_TWIN_NODE_IMAGE, "authoring_loop") {
         let (node_run_id, node_goal_id) = seed_run();
         record_finding(
             &store,
@@ -3122,7 +3122,7 @@ async fn twin_verifier_authoring_loop_and_blocked_fallback() {
     }
 
     // 3. Real offline C/ASan Twin authoring loop (runs when sekiwake-c-asan:local is built).
-    if has_local_image(DEFAULT_TWIN_C_IMAGE) && admit_sandbox(Some(DEFAULT_TWIN_C_IMAGE)).is_ok() {
+    if twin_image_ready(DEFAULT_TWIN_C_IMAGE, "authoring_loop") {
         let (c_run_id, c_goal_id) = seed_run();
         record_finding(
             &store,
@@ -3289,12 +3289,25 @@ async fn twin_verifier_authoring_loop_and_blocked_fallback() {
         .unwrap();
         assert_eq!(proj_replays.len(), 1);
         assert!(proj_replays[0].reproduced, "{:?}", proj_replays[0]);
+
+        let parser = proj_repo.join("src/parser.c");
+        let bounded = fs::read_to_string(&parser)
+            .unwrap()
+            .replace("strcpy(buf, src);", "strncpy(buf, src, 7); buf[7] = 0;");
+        fs::write(&parser, bounded).unwrap();
+        let fixed = sekiwake::investigation::replay_run_twins(
+            &store,
+            proj_run_id,
+            &proj_repo,
+            &TwinVerifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(fixed[0].verified_fixed, "{:?}", fixed[0]);
     }
 
     // 4. Real offline Foundry Twin authoring loop (runs when sekiwake-foundry:local is built).
-    if has_local_image(DEFAULT_TWIN_FOUNDRY_IMAGE)
-        && admit_sandbox(Some(DEFAULT_TWIN_FOUNDRY_IMAGE)).is_ok()
-    {
+    if twin_image_ready(DEFAULT_TWIN_FOUNDRY_IMAGE, "authoring_loop") {
         let (sol_run_id, sol_goal_id) = seed_run();
         record_finding(
             &store,
@@ -7605,6 +7618,249 @@ fn twin_image_ready(image: &str, test: &str) -> bool {
     ready
 }
 
+/// Records one finding on `files[0]`, submits one twin through the public path, and returns the
+/// proof level, the verification note, and what `replay_run_twins` says after `edit` is applied.
+async fn twin_case(
+    files: &[(&str, &str)],
+    vuln_class: &str,
+    line: i64,
+    (tool, args): (&str, serde_json::Value),
+    edit: Option<(&str, &str)>,
+) -> (String, String, Option<(bool, bool, String)>) {
+    use sekiwake::finding::{NewFinding, list_findings_detailed, record_finding};
+    use sekiwake::investigation::{TwinVerifyConfig, replay_run_twins, verify_existing_run_twin};
+    let root = temp_dir("twin-case");
+    let repo = root.join("repo");
+    for (path, src) in files {
+        fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+        fs::write(repo.join(path), src).unwrap();
+    }
+    let store = Store::open(&root.join("data")).unwrap();
+    let target_id = index_repo(&store, &repo).unwrap().target_id;
+    let (run_id, goal_id) = store
+        .with_conn(|c| {
+            c.execute("INSERT INTO runs(target_id, goal, model, provider, limit_turns) VALUES (?1, 'g', 'm', 'p', 10)", [target_id]).unwrap();
+            let run_id = c.last_insert_rowid();
+            c.execute("INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'goal', 'open', 'planner')", [run_id]).unwrap();
+            Ok((run_id, c.last_insert_rowid()))
+        })
+        .unwrap();
+    record_finding(
+        &store,
+        NewFinding {
+            run_id,
+            target_id,
+            parent_node_id: goal_id,
+            worker: "w1",
+            repo_root: &repo,
+            vuln_class,
+            name: "twin case",
+            severity: "high",
+            summary: "twin case",
+            counterevidence: "Checked the file; no guard.",
+            file_path: files[0].0,
+            line_start: line,
+            line_end: line,
+            report_md: "twin case",
+            force_register: false,
+        },
+    )
+    .unwrap();
+    let cfg = TwinVerifyConfig::default();
+    let model = fake_model([
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(tool, "s1", args))]),
+        MockTurn::content(["done"]),
+    ]);
+    let model_id = "claude-haiku-5-5";
+    let limit = RunBudget::default();
+    verify_existing_run_twin(&store, run_id, &repo, model_id, model, &cfg, limit)
+        .await
+        .unwrap();
+    let f = list_findings_detailed(&store, run_id).unwrap().remove(0);
+    let mut replay = None;
+    if let Some((path, src)) = edit {
+        fs::write(repo.join(path), src).unwrap();
+        let out = replay_run_twins(&store, run_id, &repo, &cfg).await.unwrap();
+        replay = out
+            .into_iter()
+            .next()
+            .map(|o| (o.reproduced, o.verified_fixed, o.reason));
+    }
+    let _ = fs::remove_dir_all(&root);
+    (f.proof_level, f.verifications[0].notes.clone(), replay)
+}
+
+const TWIN_VAULT: &str = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Vault {\n  bool public open;\n  function unlock() external { open = true; }\n  function drain(address to) external { payable(to).transfer(address(this).balance); }\n  modifier onlyKeeper() { require(tx.origin != address(0)); _; }\n  function sweep(address to) external onlyKeeper { payable(to).transfer(address(this).balance); }\n  receive() external payable {}\n}\n";
+
+fn foundry_twin(import: &str, probe: &str) -> (&'static str, serde_json::Value) {
+    let src = format!(
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\nimport \"../{import}\";\ncontract SekiwakePoC {{\n  receive() external payable {{}}\n  function test_benign() public {{ new Vault(); }}\n  function test_probe() public {{ {probe} }}\n}}\n"
+    );
+    (
+        "submit_foundry_test",
+        json!({"test_sol_name": "SekiwakePoC.t.sol", "test_sol_source": src, "rationale": "r"}),
+    )
+}
+
+const TWIN_DRAIN: &str = "Vault v = new Vault(); payable(address(v)).transfer(1 ether); v.unlock(); v.drain(address(this)); assert(address(v).balance == 0);";
+
+const TWIN_PARSER: &str = "#include <string.h>\nint enabled(void) { return 1; }\nint parse_input(const char *src) {\n  int unused_name;\n  char buf[8];\n  strcpy(buf, src);\n  return (int)buf[0];\n}\n#warning parser.c note\n";
+
+fn c_twin(body: &str) -> (&'static str, serde_json::Value) {
+    let harness = format!(
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\nint enabled(void);\nint parse_input(const char *src);\nint main(int argc, char **argv) {{\n  char in[256] = {{0}};\n  FILE *f = fopen(argv[1], \"rb\");\n  fread(in, 1, 255, f);\n  if (!enabled()) return 0;\n  {body}\n  return 0;\n}}\n"
+    );
+    (
+        "submit_c_harness",
+        json!({"harness_c": harness, "probe_input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "control_input": "ok", "target_files_csv": "src/parser.c", "rationale": "r"}),
+    )
+}
+
+const TWIN_CALC: &str =
+    "export const enabled = () => true;\nexport const runExpr = (expr) => String(eval(expr));\n";
+
+fn node_twin(body: &str) -> (&'static str, serde_json::Value) {
+    let harness = format!(
+        "import fs from 'node:fs';\nimport {{ enabled, runExpr }} from './lib/calc.mjs';\nconst inp = fs.readFileSync(process.argv[2], 'utf8').trim();\n{body}\n"
+    );
+    (
+        "submit_node_module_harness",
+        json!({"harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "'benign'", "rationale": "r"}),
+    )
+}
+
+#[tokio::test]
+async fn foundry_twin_must_depend_on_the_findings_own_code() {
+    if !twin_image_ready("sekiwake-foundry:local", "foundry_twin") {
+        return;
+    }
+    let sweep = "Vault v = new Vault(); payable(address(v)).transfer(1 ether); v.sweep(address(this)); assert(address(v).balance == 0);";
+    let files = [
+        ("smart-contracts/Vault.sol", TWIN_VAULT),
+        ("hardhat/smart-contracts/Vault.sol", TWIN_VAULT),
+    ];
+    let own = files[0].0;
+    // An empty probe, a probe that only calls the function, and a probe on another copy.
+    for (import, probe) in [
+        (own, ""),
+        (own, "new Vault().drain(address(this));"),
+        (files[1].0, TWIN_DRAIN),
+    ] {
+        let (level, note, _) = twin_case(
+            &files,
+            "access_control",
+            6,
+            foundry_twin(import, probe),
+            None,
+        )
+        .await;
+        assert_eq!(level, "source_trace", "{import} {probe:?}: {note}");
+        assert!(note.contains("does not depend"), "{note}");
+    }
+    // A check is proved by what it lets through, so an ignored check still counts.
+    let (level, note, _) =
+        twin_case(&files, "access_control", 7, foundry_twin(own, sweep), None).await;
+    assert_eq!(level, "executed", "{note}");
+}
+
+#[tokio::test]
+async fn c_twin_must_crash_in_the_findings_own_code() {
+    if !twin_image_ready("sekiwake-c-asan:local", "c_twin") {
+        return;
+    }
+    let files = [("src/parser.c", TWIN_PARSER)];
+    for body in [
+        // The harness's own overflow, with a compiler warning that names parser.c.
+        "char own[8]; strcpy(own, in);",
+        // A printed report.
+        "if (in[2]) { fprintf(stderr, \"ERROR: AddressSanitizer: heap-buffer-overflow\\n    #0 0x1 in parse_input /work/src/parser.c:6:3\\n\"); exit(1); }",
+        // The harness's own overflow relabelled as parser.c.
+        "char own[8];\n#line 6 \"/work/src/parser.c\"\nstrcpy(own, in);",
+    ] {
+        let (level, note, _) = twin_case(&files, "buffer_overflow", 6, c_twin(body), None).await;
+        assert_eq!(level, "source_trace", "{body}: {note}");
+    }
+}
+
+#[tokio::test]
+async fn node_twin_must_compute_the_product_in_the_findings_own_code() {
+    if !twin_image_ready("node:24-alpine", "node_twin") {
+        return;
+    }
+    let files = [("lib/calc.mjs", TWIN_CALC)];
+    // The harness works out the product itself, with and without calling the target.
+    for body in [
+        "console.log(eval(inp));",
+        "runExpr('1'); console.log(eval(inp));",
+    ] {
+        let (level, note, _) = twin_case(&files, "code_injection", 2, node_twin(body), None).await;
+        assert_eq!(level, "source_trace", "{body}: {note}");
+    }
+}
+
+/// A real fix is `verified_fixed`. A probe that stops before the finding's function is not.
+async fn assert_fix_needs_the_call(
+    image: &str,
+    file: (&str, &str),
+    (class, line): (&str, i64),
+    twin: (&str, serde_json::Value),
+    fixed: &str,
+    unreached: &str,
+) {
+    if !twin_image_ready(image, "twin_fix") {
+        return;
+    }
+    for (edited, want) in [(fixed, true), (unreached, false)] {
+        assert_ne!(edited, file.1, "the edit must change the target");
+        let edit = Some((file.0, edited));
+        let (level, note, replay) = twin_case(&[file], class, line, twin.clone(), edit).await;
+        assert_eq!(level, "executed", "{note}");
+        let (reproduced, verified_fixed, reason) = replay.unwrap();
+        assert!(!reproduced && verified_fixed == want, "{image}: {reason}");
+    }
+}
+
+#[tokio::test]
+async fn foundry_twin_fix_must_reach_the_findings_own_code() {
+    // The fix is a guard that reverts before the body runs.
+    let guard = "address owner = address(1);\n  modifier only() { require(msg.sender == owner, \"no\"); _; }\n  function drain(address to) external only {";
+    assert_fix_needs_the_call(
+        "sekiwake-foundry:local",
+        ("src/Vault.sol", TWIN_VAULT),
+        ("access_control", 6),
+        foundry_twin("src/Vault.sol", TWIN_DRAIN),
+        &TWIN_VAULT.replace("function drain(address to) external {", guard),
+        &TWIN_VAULT.replace("{ open = true; }", "{ revert(\"paused\"); }"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c_twin_fix_must_reach_the_findings_own_code() {
+    assert_fix_needs_the_call(
+        "sekiwake-c-asan:local",
+        ("src/parser.c", TWIN_PARSER),
+        ("buffer_overflow", 6),
+        c_twin("parse_input(in);"),
+        &TWIN_PARSER.replace("strcpy(buf, src);", "strncpy(buf, src, 7); buf[7] = 0;"),
+        &TWIN_PARSER.replace("return 1;", "return 0;"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn node_twin_fix_must_reach_the_findings_own_code() {
+    assert_fix_needs_the_call(
+        "node:24-alpine",
+        ("lib/calc.mjs", TWIN_CALC),
+        ("code_injection", 2),
+        node_twin("if (enabled()) console.log(runExpr(inp));"),
+        &TWIN_CALC.replace("String(eval(expr))", "JSON.stringify(expr)"),
+        &TWIN_CALC.replace("=> true", "=> false"),
+    )
+    .await;
+}
+
 #[test]
 fn twin_output_larger_than_the_pipe_is_not_a_timeout() {
     use sekiwake::governance::{TwinSpec, admit_sandbox, build_tar_archive, run_twin};
@@ -7628,4 +7884,40 @@ fn twin_output_larger_than_the_pipe_is_not_a_timeout() {
     );
     assert_eq!(out.exit_code, 3);
     assert!(out.stdout.starts_with("aaaa") && out.stderr.starts_with("bbbb"));
+}
+
+#[tokio::test]
+async fn secrets_a_twin_prints_are_not_saved_in_its_log() {
+    use sekiwake::governance::TwinOutput;
+    let (root, store, _run_id, ids) = offline_demo("twin-log-secrets");
+    let out = TwinOutput {
+        exit_code: 1,
+        timed_out: false,
+        stdout: "config password=hunter2secret loaded".to_owned(),
+        stderr: String::new(),
+    };
+    let reason = "probe printed password=hunter2secret";
+    sekiwake::investigation::commit_twin_proof(
+        &store,
+        ids[0],
+        "c_harness",
+        "{}",
+        &out,
+        &out,
+        false,
+        reason,
+    )
+    .unwrap();
+    let sha = durability_sql(
+        &store,
+        "SELECT blob_sha256 FROM evidence_snapshots WHERE kind = 'twin_log' ORDER BY rowid DESC LIMIT 1",
+    );
+    let log = fs::read_to_string(store.blob_path(&sha)).unwrap();
+    assert!(log.contains("config password=[REDACTED]"), "{log}");
+    let notes = durability_sql(
+        &store,
+        "SELECT notes FROM finding_verifications ORDER BY id DESC LIMIT 1",
+    );
+    assert_eq!(notes, "probe printed password=[REDACTED]");
+    let _ = fs::remove_dir_all(&root);
 }
