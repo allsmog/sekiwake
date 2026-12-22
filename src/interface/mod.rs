@@ -685,7 +685,7 @@ pub async fn run_cli() -> Result<(), String> {
         return tui_res?;
     }
 
-    let summary = run_review_with_diff(
+    let summary = run_until_ctrl_c(
         &store,
         RunConfig {
             repo_root: repo,
@@ -786,6 +786,21 @@ pub async fn run_cli() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Runs a review without a live view. Ctrl-C ends the run now: dropping the review settles
+/// its record, so the next command does not find a run that looks alive.
+pub async fn run_until_ctrl_c(
+    store: &Store,
+    cfg: RunConfig,
+    diff_scope: Option<Vec<String>>,
+) -> Result<RunSummary, String> {
+    tokio::select! {
+        res = run_review_with_diff(store, cfg, diff_scope) => res,
+        Ok(()) = tokio::signal::ctrl_c() => Err(
+            "stopped by Ctrl-C. Findings recorded so far are kept; open them with --ui".to_owned(),
+        ),
+    }
 }
 
 fn print_warning(summary: &RunSummary) {

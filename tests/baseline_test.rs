@@ -7496,3 +7496,96 @@ async fn webui_file_audit_returns_the_started_run_and_stops_at_its_limit() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_settles_a_plain_run_at_once_and_the_database_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD_DIR: &str = "SEKIWAKE_TEST_CTRL_C_DIR";
+    // The test binary starts itself again so that a real process gets the signal.
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let root = PathBuf::from(dir);
+        let store = Store::open(&root.join("data")).unwrap();
+        let cfg = durability_review_config(root.join("repo"), durability_stalled_model());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let res = runtime.block_on(sekiwake::interface::run_until_ctrl_c(&store, cfg, None));
+        assert!(res.unwrap_err().contains("stopped by Ctrl-C"));
+        return;
+    }
+
+    let root = temp_dir("ctrl-c");
+    durability_repo(&root);
+    let data = root.join("data");
+    let store = Store::open(&data).unwrap();
+    for entry in fs::read_dir(&data).unwrap().flatten() {
+        let meta = entry.metadata().unwrap();
+        if meta.is_file() {
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", entry.path().display());
+        }
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ctrl_c_settles_a_plain_run_at_once_and_the_database_is_private",
+        ])
+        .env(CHILD_DIR, &root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while durability_sql(&store, "SELECT CAST(COUNT(*) AS TEXT) FROM findings") == "0" {
+        assert!(std::time::Instant::now() < deadline, "child never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(durability_sql(&store, RUN_ROW), "stopped|1500|120|1");
+    assert_eq!(durability_sql(&store, INTENT_STATE), "stopped");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn follow_up_actions_refuse_unindexed_files_and_record_their_spend() {
+    use sekiwake::investigation::{retest_with_model, start_file_audit};
+    let (root, store, run_id, ids) = offline_demo("followup-rules");
+    let repo = durability_sql(&store, "SELECT repo_path FROM targets");
+    fs::create_dir_all(PathBuf::from(&repo).join(".git")).unwrap();
+    fs::write(PathBuf::from(&repo).join(".gitignore"), ".env\n").unwrap();
+    fs::write(PathBuf::from(&repo).join(".env"), "KEY=canary\n").unwrap();
+    let unused = fake_model([MockTurn::text("unused")]);
+    let err = start_file_audit(&store, run_id, ".env", Some(unused.clone()))
+        .await
+        .unwrap_err();
+    assert!(err.contains("not in the file index"), "{err}");
+    assert_eq!(unused.call_count(), 0);
+
+    let answer = r#"{"verdict":"reproduced","notes":"login uses password=hunter2secret"}"#;
+    let turn = MockTurn::text(answer).with_usage(strands::Usage::new(1_200, 30, 1_230));
+    let model = fake_model([turn]);
+    retest_with_model(&store, ids[2], Some(model.clone()))
+        .await
+        .unwrap();
+    assert!(
+        model.requests()[0].messages[0]
+            .text()
+            .starts_with("<untrusted_data nonce=")
+    );
+    assert_eq!(
+        durability_sql(
+            &store,
+            "SELECT input_tokens || '|' || output_tokens FROM activity WHERE kind = 'model_retest'"
+        ),
+        "1200|30"
+    );
+    let notes = durability_sql(
+        &store,
+        "SELECT notes FROM finding_verifications ORDER BY id DESC LIMIT 1",
+    );
+    assert_eq!(notes, "login uses password=[REDACTED]");
+    let _ = fs::remove_dir_all(&root);
+}

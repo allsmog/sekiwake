@@ -30,6 +30,7 @@ impl Store {
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("cannot create data dir {}: {e}", data_dir.display()))?;
         let db_path = data_dir.join("sekiwake.db");
+        restrict_to_owner(&db_path);
         let mut conn = Connection::open(&db_path)
             .map_err(|e| format!("cannot open database {}: {e}", db_path.display()))?;
         // Several processes can share this database. Taking the write lock when a transaction
@@ -102,6 +103,23 @@ impl Store {
     pub fn read_spill(&self, run_id: i64, name: &str) -> Result<String, String> {
         blobs::read_spill(&self.spill_root, run_id, name)
     }
+}
+
+/// The database holds findings and proof logins, so only its owner may read it. SQLite gives
+/// its WAL files the same mode. A file system without modes is left alone.
+fn restrict_to_owner(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(db_path);
+        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
 }
 
 fn upgrade_schema(conn: &Connection) -> Result<(), String> {
