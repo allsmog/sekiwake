@@ -12,7 +12,10 @@ use strands::hooks::BeforeToolCallEvent;
 use strands::models::Model;
 use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
 
-use crate::finding::{FindingRecord, VerificationInput, apply_verification, list_findings};
+use crate::finding::{
+    FindingRecord, VerificationInput, apply_verification, list_findings, load_saved_twin_proofs,
+    worst_replay,
+};
 use crate::governance::{
     AdmittedSandbox, TwinOutput, TwinSpec, admit_sandbox, build_tar_archive, confine_path,
     frame_untrusted, has_local_image, local_image_id, redact_secrets, run_twin,
@@ -2691,8 +2694,8 @@ fn bind_twin_log(
     })
 }
 
-/// Deterministically replays the latest saved offline `digital_twin` proof for
-/// `finding_id` inside a hardened zero-network container at $0 LLM cost.
+/// Replays every saved offline `digital_twin` proof of a finding inside a hardened
+/// zero-network container at $0 LLM cost and returns the worst outcome.
 pub async fn replay_saved_twin_proof(
     store: &Store,
     finding_id: i64,
@@ -2700,35 +2703,35 @@ pub async fn replay_saved_twin_proof(
     twin_cfg: &TwinVerifyConfig,
     admitted: Option<&AdmittedSandbox>,
 ) -> Result<TwinReplayOutcome, String> {
-    let (file, lines, raw_spec) = store.with_conn(|conn| {
-        let (fp, lines): (String, (i64, i64)) = conn
-            .query_row(
-                "SELECT COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0)
+    let mut results = Vec::new();
+    for spec in load_saved_twin_proofs(store, finding_id)? {
+        results.push(replay_twin(store, finding_id, repo_root, twin_cfg, admitted, spec).await);
+    }
+    worst_replay(results, |r| (r.reproduced, r.verified_fixed)).ok_or_else(|| {
+        format!("no saved reproducible digital_twin spec for finding #{finding_id}")
+    })?
+}
+
+async fn replay_twin(
+    store: &Store,
+    finding_id: i64,
+    repo_root: &Path,
+    twin_cfg: &TwinVerifyConfig,
+    admitted: Option<&AdmittedSandbox>,
+    spec_val: serde_json::Value,
+) -> Result<TwinReplayOutcome, String> {
+    let (file, lines) = store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0)
                  FROM findings f
                  LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
                  LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
                  WHERE f.id = ?1",
-                params![finding_id],
-                |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
-            )
-            .map_err(|_| format!("finding #{finding_id} not found"))?;
-        let spec: String = conn
-            .query_row(
-                "SELECT twin_spec FROM finding_verifications
-                 WHERE finding_id = ?1 AND mode = 'digital_twin' AND verdict = 'reproduced'
-                   AND twin_spec LIKE '%\"recipe\"%'
-                 ORDER BY id DESC LIMIT 1",
-                params![finding_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| {
-                format!("no saved reproducible digital_twin spec for finding #{finding_id}")
-            })?;
-        Ok((fp, lines, spec))
+            params![finding_id],
+            |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))),
+        )
+        .map_err(|_| format!("finding #{finding_id} not found"))
     })?;
-
-    let spec_val: serde_json::Value =
-        serde_json::from_str(&raw_spec).map_err(|e| format!("invalid twin_spec JSON: {e}"))?;
     let recipe = spec_val
         .get("recipe")
         .and_then(|v| v.as_str())
@@ -2847,44 +2850,29 @@ pub async fn replay_saved_twin_proof(
     })
 }
 
-/// Replays all saved offline `digital_twin` proofs in `run_id` using a single
-/// canary admission check and zero LLM API calls ($0).
-pub async fn replay_run_twins(
+/// Replays every saved offline `digital_twin` proof in `run_id` using a single canary admission
+/// check and zero LLM API calls ($0). Returns the results of each finding that has any.
+async fn replay_twins(
     store: &Store,
     run_id: i64,
     repo_root: &Path,
     twin_cfg: &TwinVerifyConfig,
-) -> Result<Vec<TwinReplayOutcome>, String> {
-    let findings = list_findings(store, run_id)?;
-    let mut candidate_ids: Vec<(i64, String)> = Vec::new();
-    for f in &findings {
-        let maybe_recipe: Option<String> = store
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT twin_spec FROM finding_verifications
-                         WHERE finding_id = ?1 AND mode = 'digital_twin' AND verdict = 'reproduced'
-                           AND twin_spec LIKE '%\"recipe\"%'
-                         ORDER BY id DESC LIMIT 1",
-                        params![f.id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| v.get("recipe").and_then(|r| r.as_str()).map(str::to_owned)))
-            })
-            .unwrap_or(None);
-        if let Some(recipe) = maybe_recipe {
-            candidate_ids.push((f.id, recipe));
+) -> Result<Vec<(i64, Vec<Result<TwinReplayOutcome, String>>)>, String> {
+    let mut saved = Vec::new();
+    for f in list_findings(store, run_id)? {
+        let proofs = load_saved_twin_proofs(store, f.id);
+        if !proofs.as_ref().is_ok_and(Vec::is_empty) {
+            saved.push((f.id, proofs));
         }
     }
-    if candidate_ids.is_empty() {
+    if saved.is_empty() {
         return Ok(Vec::new());
     }
 
-    let preferred_img = candidate_ids
+    let preferred_img = saved
         .iter()
-        .map(|(_, r)| match r.as_str() {
+        .flat_map(|(_, proofs)| proofs.iter().flatten())
+        .map(|spec| match spec["recipe"].as_str().unwrap_or_default() {
             "foundry" => twin_cfg.foundry_image.as_str(),
             "c_harness" | "c_project" => twin_cfg.c_image.as_str(),
             _ => twin_cfg.node_image.as_str(),
@@ -2896,20 +2884,62 @@ pub async fn replay_run_twins(
         .await
         .map_err(|e| format!("sandbox admission task failed: {e}"))??;
 
-    let mut outcomes = Vec::with_capacity(candidate_ids.len());
-    for (fid, _) in candidate_ids {
-        match replay_saved_twin_proof(store, fid, repo_root, twin_cfg, Some(&admitted)).await {
-            Ok(out) => outcomes.push(out),
-            Err(err) => outcomes.push(TwinReplayOutcome {
-                finding_id: fid,
-                recipe: "unknown".to_owned(),
-                reproduced: false,
-                verified_fixed: false,
-                reason: err,
-            }),
+    let mut all = Vec::with_capacity(saved.len());
+    for (id, proofs) in saved {
+        let mut results = Vec::new();
+        match proofs {
+            Ok(specs) => {
+                for spec in specs {
+                    let one = replay_twin(store, id, repo_root, twin_cfg, Some(&admitted), spec);
+                    results.push(one.await);
+                }
+            }
+            Err(e) => results.push(Err(e)),
         }
+        all.push((id, results));
     }
-    Ok(outcomes)
+    Ok(all)
+}
+
+/// A twin that could not be replayed is inconclusive, and the reason says why.
+fn twin_outcome(finding_id: i64, result: Result<TwinReplayOutcome, String>) -> TwinReplayOutcome {
+    result.unwrap_or_else(|reason| TwinReplayOutcome {
+        finding_id,
+        recipe: "unknown".to_owned(),
+        reproduced: false,
+        verified_fixed: false,
+        reason,
+    })
+}
+
+/// The worst twin replay of each finding in a run.
+pub async fn replay_run_twins(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    twin_cfg: &TwinVerifyConfig,
+) -> Result<Vec<TwinReplayOutcome>, String> {
+    let all = replay_twins(store, run_id, repo_root, twin_cfg).await?;
+    let worst = all.into_iter().filter_map(|(id, results)| {
+        let one = worst_replay(results, |r| (r.reproduced, r.verified_fixed))?;
+        Some(twin_outcome(id, one))
+    });
+    Ok(worst.collect())
+}
+
+/// Every twin replay in a run, for the fix check, which passes only when all are fixed.
+pub async fn assert_fixed_twins(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    twin_cfg: &TwinVerifyConfig,
+) -> Result<Vec<TwinReplayOutcome>, String> {
+    let all = replay_twins(store, run_id, repo_root, twin_cfg).await?;
+    let each = all.into_iter().flat_map(|(id, results)| {
+        let outcomes = results.into_iter().map(move |r| twin_outcome(id, r));
+        outcomes.collect::<Vec<_>>()
+    });
+    Ok(each.collect())
 }
 
 #[cfg(test)]

@@ -156,10 +156,11 @@ upload or `$0` fix-assertion gates:
 
 ### Triage in the local web workbench
 
-Run `sekiwake --ui` and open [the workbench](http://127.0.0.1:7777) to inspect
-side-by-side HTTP request/response cards (with Copy as `curl`), colorized
-Digital Twin proof logs, an interactive SVG proof-chain graph, preflight
-readiness pills, `Cmd+K` quick jump, and in-app Markdown/HTML/SARIF exports.
+Run `sekiwake --ui` and open [the workbench](http://127.0.0.1:7777) to read one
+finding at a time: the code, what the proof sent, what came back, and how a
+normal request differed. Replay a saved proof for free, record your decision,
+and export Markdown, HTML, or SARIF. Files, activity, and the graph of a run are
+under Run details.
 Use `sekiwake ../my-app --ui` to start a review in the background, or
 `sekiwake --demo --ui` to explore with zero API keys. Set a different port with
 `--port`.

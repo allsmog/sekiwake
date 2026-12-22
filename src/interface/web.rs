@@ -560,6 +560,12 @@ fn parse_twin_log_header(preview: &str) -> (Option<i32>, bool) {
     (exit_code, timed_out)
 }
 
+/// A sandbox proof input as text for the page: redacted, and cut to a readable length.
+fn saved_input(spec: &Value, key: &str) -> Option<String> {
+    let text: String = spec.get(key)?.as_str()?.chars().take(2000).collect();
+    Some(redact_secrets(&text))
+}
+
 fn parse_twin_spec_meta(mode: &str, verdict: &str, raw_spec: &str, created_at: &str) -> Value {
     let Ok(val) = serde_json::from_str::<Value>(raw_spec) else {
         return Value::Null;
@@ -587,6 +593,8 @@ fn parse_twin_spec_meta(mode: &str, verdict: &str, raw_spec: &str, created_at: &
             "build_preset": val.get("build_preset").and_then(Value::as_str),
             "binary_path": val.get("binary_path").and_then(Value::as_str),
             "rationale": val.get("rationale").and_then(Value::as_str),
+            "probe_input": saved_input(&val, "probe_input"),
+            "control_input": saved_input(&val, "control_input"),
             "created_at": created_at,
         });
     }
@@ -617,6 +625,7 @@ fn parse_twin_spec_meta(mode: &str, verdict: &str, raw_spec: &str, created_at: &
             "probe_path": probe_path,
             "passed_replays": val.get("passed_replays").and_then(Value::as_u64),
             "total_replays": val.get("total_replays").and_then(Value::as_u64),
+            "rationale": spec.get("rationale").and_then(Value::as_str),
             "created_at": created_at,
         });
     }
@@ -1464,13 +1473,13 @@ async fn answer_side_question(
     }
     let answer = if matches.is_empty() {
         format!(
-            "(Offline /btw mode, {offline_reason}.) Run #{run_id} has {} findings and {} recorded facts. Mention a finding like @#1 or a file path like @routes/login.ts to inspect its snapshot details.",
+            "(Free answer from the saved run, {offline_reason}.) Run #{run_id} has {} findings and {} recorded facts. Mention a finding like @#1 or a file path like @routes/login.ts to inspect its snapshot details.",
             overview["findings"].as_array().map(Vec::len).unwrap_or(0),
             graph["facts"].as_array().map(Vec::len).unwrap_or(0),
         )
     } else {
         format!(
-            "(Offline /btw snapshot match, {offline_reason}:)\n{}",
+            "(Free answer from the saved run, {offline_reason}:)\n{}",
             matches.into_iter().take(12).collect::<Vec<_>>().join("\n")
         )
     };
@@ -1581,7 +1590,7 @@ fn render_run_report_markdown(store: &Store, run_id: i64) -> Result<String, Stri
     );
     let _ = writeln!(
         &mut md,
-        "| Coverage | Modules {}/{} | Entry Points {}/{} |",
+        "| Coverage | Modules {}/{}, Entry Points {}/{} |",
         cov["modules_audited"].as_u64().unwrap_or(0),
         cov["modules_total"].as_u64().unwrap_or(0),
         cov["entry_points_audited"].as_u64().unwrap_or(0),

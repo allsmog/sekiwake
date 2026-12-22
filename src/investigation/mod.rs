@@ -55,9 +55,10 @@ pub use repo::find_semantic_duplicate_intent;
 pub use threat_model::ThreatModelMode;
 pub use twin_verifier::{
     DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, TwinReplayOutcome,
-    TwinVerifyConfig, TwinVerifySummary, collect_c_project_files, commit_twin_proof,
-    compute_local_closure, judge_c_sanitizer_twin, judge_foundry_twin, replay_run_twins,
-    replay_saved_twin_proof, run_offline_node_module_twin, verify_existing_run_twin,
+    TwinVerifyConfig, TwinVerifySummary, assert_fixed_twins, collect_c_project_files,
+    commit_twin_proof, compute_local_closure, judge_c_sanitizer_twin, judge_foundry_twin,
+    replay_run_twins, replay_saved_twin_proof, run_offline_node_module_twin,
+    verify_existing_run_twin,
 };
 
 pub const DEFAULT_PARALLEL_WORKERS: usize = 2;

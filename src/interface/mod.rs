@@ -25,8 +25,8 @@ use crate::governance::{
 use crate::investigation::{
     DEFAULT_LIMIT_TURNS, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
     LiveHandle, LiveState, RunBudget, RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig,
-    commit_twin_proof, default_goal, replay_run_twins, run_review_with_diff, stop_run,
-    verify_existing_run_live, verify_existing_run_twin,
+    assert_fixed_twins, commit_twin_proof, default_goal, replay_run_twins, run_review_with_diff,
+    stop_run, verify_existing_run_live, verify_existing_run_twin,
 };
 use crate::platform::{Store, default_data_dir};
 use crate::runtime::{DEFAULT_MODEL, build_live_model};
@@ -347,7 +347,7 @@ pub async fn run_cli() -> Result<(), String> {
             }
         }
         if run_twins {
-            let outcomes = replay_run_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
+            let outcomes = assert_fixed_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
             for res in outcomes {
                 replayed += 1;
                 let label = if res.verified_fixed {

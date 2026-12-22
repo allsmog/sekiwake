@@ -971,18 +971,76 @@ pub async fn execute_and_judge_proof(
     execute_and_judge_proof_inner(target, repo_root, spec, vault, replays, None).await
 }
 
-/// Whether an offline twin proof of a finding was saved.
-fn has_saved_twin_proof(store: &Store, finding_id: i64) -> Result<bool, String> {
+/// Every saved verification of a finding that matches `kind`, newest first.
+fn saved_specs(store: &Store, finding_id: i64, kind: &str) -> Result<Vec<String>, String> {
     store.with_conn(|conn| {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM finding_verifications
-             WHERE finding_id = ?1 AND mode = 'digital_twin' AND verdict = 'reproduced'
-               AND twin_spec LIKE '%\"recipe\"%')",
-            params![finding_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("cannot load twin proofs of finding #{finding_id}: {e}"))
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT twin_spec FROM finding_verifications
+                 WHERE finding_id = ?1 AND {kind} ORDER BY id DESC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![finding_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| format!("cannot load saved proofs of finding #{finding_id}: {e}"))
     })
+}
+
+/// Loads every distinct offline twin that reproduced for a finding, newest first. Two are the
+/// same when recipe, probe, and target function match. A replay may find the function under a
+/// new name, so each carries its first key along as `replay_key`.
+pub(crate) fn load_saved_twin_proofs(
+    store: &Store,
+    finding_id: i64,
+) -> Result<Vec<serde_json::Value>, String> {
+    let kind = "mode = 'digital_twin' AND verdict = 'reproduced' AND twin_spec LIKE '%\"recipe\"%'";
+    let mut proofs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in saved_specs(store, finding_id, kind)? {
+        let mut spec: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid twin_spec JSON: {e}"))?;
+        if spec["replay_key"].is_null() {
+            let probe = [
+                "recipe",
+                "harness_c",
+                "harness_mjs",
+                "test_sol_source",
+                "build_preset",
+                "binary_path",
+                "args_before_input",
+                "input_encoding",
+                "probe_input",
+                "probe_expr",
+            ]
+            .map(|field| &spec[field]);
+            let functions = spec["code"]["functions"].as_object();
+            let functions: Vec<&String> = functions.into_iter().flat_map(|f| f.keys()).collect();
+            let key = hex_sha256(serde_json::json!([probe, functions]).to_string().as_bytes());
+            spec["replay_key"] = key.into();
+        }
+        if seen.insert(spec["replay_key"].to_string()) {
+            proofs.push(spec);
+        }
+    }
+    Ok(proofs)
+}
+
+/// The worst outcome of several replays: still reproduced, then an error, then inconclusive.
+/// `verdict` returns `(reproduced, verified_fixed)`.
+pub(crate) fn worst_replay<T>(
+    results: Vec<Result<T, String>>,
+    verdict: impl Fn(&T) -> (bool, bool),
+) -> Option<Result<T, String>> {
+    results
+        .into_iter()
+        .min_by_key(|r| match r.as_ref().map(&verdict) {
+            Ok((true, _)) => 0,
+            Err(_) => 1,
+            Ok((_, false)) => 2,
+            Ok(_) => 3,
+        })
 }
 
 /// First and last lines of a repository file, which must differ to say anything.
@@ -1495,21 +1553,8 @@ fn load_saved_proofs(
     store: &Store,
     finding_id: i64,
 ) -> Result<Vec<(ProofSpec, Option<ProofBaseline>)>, String> {
-    let rows: Vec<String> = store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT twin_spec FROM finding_verifications
-                 WHERE finding_id = ?1 AND mode = 'live_url' AND twin_spec LIKE '%\"spec\"%'
-                   AND twin_spec LIKE '%\"reproduced\":true%'
-                 ORDER BY id DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![finding_id], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>()
-            .map_err(|e| format!("cannot load saved proofs of finding #{finding_id}: {e}"))
-    })?;
+    let kind = "mode = 'live_url' AND twin_spec LIKE '%\"spec\"%' AND twin_spec LIKE '%\"reproduced\":true%'";
+    let rows = saved_specs(store, finding_id, kind)?;
     let mut proofs: Vec<(ProofSpec, Option<ProofBaseline>)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in rows {
@@ -1557,11 +1602,12 @@ pub async fn assert_fixed_proofs(
             Err(e) => vec![Err(e)],
         },
     };
-    let has_twin = has_saved_twin_proof(store, finding.id)?;
-    if has_twin && !run_twins {
-        results.push(Err("this offline twin proof needs --twin".to_owned()));
+    let twins = load_saved_twin_proofs(store, finding.id)?.len();
+    if !run_twins {
+        let why = "this offline twin proof needs --twin";
+        results.extend((0..twins).map(|_| Err(why.to_owned())));
     }
-    if results.is_empty() && !has_twin && finding.proof_level == "executed" {
+    if results.is_empty() && twins == 0 && finding.proof_level == "executed" {
         let why = "this executed proof was saved without a recipe";
         results.push(Err(why.to_owned()));
     }
@@ -1584,22 +1630,15 @@ async fn replay_saved_proofs(
 }
 
 /// Replays all saved proofs of a finding against `target` with ZERO LLM calls ($0) and
-/// returns the worst outcome: still reproduced, then an error, then inconclusive.
+/// returns the worst outcome.
 pub async fn replay_saved_proof(
     store: &Store,
     finding_id: i64,
     target: &ScopedTarget,
     repo_root: &Path,
 ) -> Result<ProofRunResult, String> {
-    replay_saved_proofs(store, finding_id, target, repo_root)
-        .await?
-        .into_iter()
-        .min_by_key(|r| match r {
-            Ok(r) if r.reproduced => 0,
-            Err(_) => 1,
-            Ok(r) if !r.verified_fixed => 2,
-            Ok(_) => 3,
-        })
+    let results = replay_saved_proofs(store, finding_id, target, repo_root).await?;
+    worst_replay(results, |r| (r.reproduced, r.verified_fixed))
         .ok_or_else(|| format!("no saved HTTP proof found for finding #{finding_id}"))?
 }
 

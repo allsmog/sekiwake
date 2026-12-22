@@ -1727,7 +1727,7 @@ async fn workbench_web_ui_api_serves_evidence_triage_graph_and_offline_btw() {
     let home = handle_api_request(&store, "GET", "/", "").await;
     assert_eq!(home.status, 200);
     assert!(home.content_type.starts_with("text/html"));
-    assert!(home.body.contains("SEKIWAKE WORKBENCH"));
+    assert!(home.body.contains("<title>Sekiwake</title>"));
 
     // 2. GET /api/runs lists the run with telemetry.
     let runs_resp = handle_api_request(&store, "GET", "/api/runs", "").await;
@@ -3720,7 +3720,7 @@ async fn sarif_210_export_and_ui_endpoint_preserve_triage_and_proof_metadata() {
     // UI page includes the Export SARIF button.
     let ui_home = handle_api_request(&store, "GET", "/", "").await;
     assert_eq!(ui_home.status, 200);
-    assert!(ui_home.body.contains("id=\"sarifBtn\""));
+    assert!(ui_home.body.contains("data-action=\"downloadSarif\""));
     assert!(ui_home.body.contains("Export SARIF"));
 
     // Verify CLI --sarif-run exports valid SARIF 2.1.0 at $0 with no API key.
@@ -8871,4 +8871,103 @@ async fn assert_fixed_counts_every_saved_proof_of_a_finding() {
     let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
     assert!(!ok && out.contains("needs --twin"), "{out}");
     let _ = fs::remove_dir_all(&app.root);
+}
+
+fn save_twin(app: &ProofApp, finding_id: i64, spec: serde_json::Value) {
+    sekiwake::finding::apply_verification(
+        &app.store,
+        sekiwake::finding::VerificationInput {
+            finding_id,
+            mode: "digital_twin",
+            verdict: "reproduced",
+            notes: "n",
+            twin_spec_json: &spec.to_string(),
+            promote_executed: true,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assert_fixed_counts_every_saved_twin_proof_of_a_finding() {
+    let app = ProofApp::start("twin-count").await;
+    let id = app.finding("two twins");
+    let run = app.run_id.to_string();
+    let spec = |probe: &str, image: &str| json!({"recipe": "c_harness", "harness_c": "h", "probe_input": probe, "image": image, "rationale": image, "code": {"functions": {"f": ""}, "entry_points": []}});
+    // The second is the first again, with only the values that change per run.
+    save_twin(&app, id, spec("AAAA", "one"));
+    save_twin(&app, id, spec("AAAA", "two"));
+    save_twin(&app, id, spec("BBBB", "one"));
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(!ok && out.contains("0/2 VERIFIED_FIXED"), "{out}");
+    let mut other = spec("BBBB", "one");
+    other["code"]["functions"] = json!({"g": ""});
+    save_twin(&app, id, other);
+    let (ok, out) = app.cli(&["--assert-fixed", &run, "--url", &app.url]);
+    assert!(!ok && out.contains("0/3 VERIFIED_FIXED"), "{out}");
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_twin_proof_that_still_works_is_not_hidden_by_a_fixed_one() {
+    if !twin_image_ready("node:24-alpine", "older_twin") {
+        return;
+    }
+    let app = ProofApp::start("twin-older").await;
+    let id = app.finding("two ways in");
+    let run = app.run_id.to_string();
+    let source = |first: &str, second: &str| {
+        let src = format!(
+            "export const run = (how, e) => {{ if (how === 'new') return {first}; return {second}; }};\n"
+        );
+        fs::write(app.root.join("repo/app.js"), src).unwrap();
+    };
+    let (eval, call, safe) = ("eval(e)", "Function('return ' + e)()", "String(e.length)");
+    source(eval, call);
+    for how in ["old", "new"] {
+        let harness = format!(
+            "import fs from 'node:fs';\nimport {{ run }} from './app.js';\nconsole.log(run('{how}', fs.readFileSync(process.argv[2], 'utf8').trim()));\n"
+        );
+        save_twin(
+            &app,
+            id,
+            json!({"recipe": "module_http", "closure_files": ["app.js"], "harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "'ok'"}),
+        );
+    }
+    // The replays are saved too, and they must not count as more proofs.
+    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    assert!(!ok && out.contains("0/2 VERIFIED_FIXED"), "{out}");
+    source(safe, call);
+    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    assert!(!ok && out.contains("1/2 VERIFIED_FIXED"), "{out}");
+    assert!(out.contains("STILL_VULNERABLE"), "{out}");
+    let (_, out) = app.cli(&["--replay-run", &run]);
+    assert!(
+        out.contains("1 still vulnerable, 0 verified_fixed"),
+        "{out}"
+    );
+    source(safe, safe);
+    let (ok, out) = app.cli(&["--assert-fixed", &run]);
+    assert!(ok && out.contains("2/2 VERIFIED_FIXED"), "{out}");
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+/// The page tells each proof as a story, so the overview must carry its parts.
+#[tokio::test]
+async fn webui_overview_carries_what_the_proof_sent_and_why() {
+    let (root, store, run_id, _) = offline_demo("webui-proof-story");
+    let resp = sekiwake::interface::handle_api_request(
+        &store,
+        "GET",
+        &format!("/api/runs/{run_id}/overview"),
+        "",
+    )
+    .await;
+    let overview: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+    let spec = |i: usize| &overview["findings"][i]["twin_spec"];
+    let http_reason = spec(0)["rationale"].as_str().unwrap();
+    assert!(http_reason.contains("UNION probe"), "{http_reason}");
+    assert_eq!(spec(1)["probe_input"], "A".repeat(32));
+    assert_eq!(spec(1)["control_input"], "demo-tag");
+    let _ = fs::remove_dir_all(&root);
 }
