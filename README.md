@@ -196,13 +196,15 @@ A review running in another terminal shows up there as it goes. Run
 
 The [scoreboard](ROADMAP.md#scoreboard) records these December 21, 2026 runs
 with `claude-haiku-5-5`. Juice Shop includes source review and live verification.
-The offline benchmarks report verification costs only.
+The offline benchmarks report verification costs only. Each result is a single
+run, and results vary between runs. The offline proofs were recorded with the
+checks in v0.2.0 and earlier and need a rerun with the stricter ones.
 
 | Benchmark | Result | Time | Model cost |
 | --- | --- | ---: | ---: |
-| OWASP Juice Shop v17.1.1 (`v0.1.0+`) | **5/8** known flaws credited by the strict judge, **4/8** matched directly by executed proofs | ~13.8 min | ~$2.18 |
-| EVMbench `2023-10-nextgen` (Foundry) | **13/15** executed proofs (86.7%), 0 false proofs | 10.5 min | $1.15 |
-| SEC-bench `mruby` (project ASan/UBSan) | **2/15** executed proofs, 0 false proofs | 8.4 min | $0.43 |
+| OWASP Juice Shop v17.1.1 (`v0.1.0+`) | **5/8** known flaws credited by the strict judge, **4/8** matched directly by executed proofs | ~13.8 min | ~$0.22 |
+| EVMbench `2023-10-nextgen` (Foundry) | **11/12** distinct findings with executed proofs, checked by hand | 10.5 min | $0.12 |
+| SEC-bench `mruby` (project ASan/UBSan) | **2/15** executed proofs, checked by hand | 8.4 min | $0.04 |
 | Saved proof replay | **2/2** `mruby` proofs reproduced without an API key | Unreported | **$0** |
 
 ## Safety Boundaries

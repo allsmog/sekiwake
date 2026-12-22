@@ -85,7 +85,10 @@ Strict rules:
      random 4-digit primes AFTER submission and verifies `A*B` appears in probe stdout and NOT in control.
 4. After the probe works, Rust empties the finding's function and runs the probe again. The proof counts \
    only if the probe then stops working, so the result must come from the target's code, not the harness. \
-   This cannot prove a bug where the function fails to do something, or one outside any function: call `stop`.
+   This cannot prove a bug where the function fails to do something, or one outside any function: call `stop`. \
+   The control must use the same function in an ordinary, allowed way and depend on what it did: print its result \
+   (C, Node), or call it in `test_benign` as a caller that a fix would still allow (Solidity). Give it plain data, \
+   such as `7`, that a fixed function still accepts. Without that, a later fix cannot be told from a broken function.
 5. If compilation fails or a run returns NOT YET PROVED, inspect the returned diagnostics and adjust once or twice. \
    If the defect cannot be reproduced offline cleanly, call `stop` with the concrete blocker.";
 
@@ -684,9 +687,7 @@ impl TwinVerifierTools {
             return Err(ToolError::msg("harness_c must not be empty"));
         }
         if probe_input == control_input {
-            return Err(ToolError::msg(
-                "probe_input and control_input must differ; differential negative control required",
-            ));
+            return Err(ToolError::msg("probe_input and control_input must differ"));
         }
         if !has_local_image(&self.twin_cfg.c_image) {
             return Err(ToolError::msg(format!(
@@ -757,9 +758,7 @@ impl TwinVerifierTools {
         let probe_bytes = decode_twin_input(&probe_input, &enc).map_err(ToolError::msg)?;
         let ctrl_bytes = decode_twin_input(&control_input, &enc).map_err(ToolError::msg)?;
         if probe_bytes == ctrl_bytes {
-            return Err(ToolError::msg(
-                "probe_input and control_input must differ; differential negative control required",
-            ));
+            return Err(ToolError::msg("probe_input and control_input must differ"));
         }
         let safe_args = validate_safe_cli_args(args_before_input.as_deref().unwrap_or(""))
             .map_err(ToolError::msg)?;
@@ -872,9 +871,7 @@ impl TwinVerifierTools {
             return Err(ToolError::msg("probe_expr must not be empty"));
         }
         if probe_expr == control_expr {
-            return Err(ToolError::msg(
-                "probe_expr and control_expr must differ; differential negative control required",
-            ));
+            return Err(ToolError::msg("probe_expr and control_expr must differ"));
         }
         if !probe_expr.contains("{{A}}") || !probe_expr.contains("{{B}}") {
             return Err(ToolError::msg(
@@ -919,10 +916,7 @@ impl TwinVerifierTools {
                 },
             );
         }
-        Ok(format!(
-            "stopped digital twin verification: {}",
-            reason.trim()
-        ))
+        Ok(format!("stopped the offline proof: {}", reason.trim()))
     }
 }
 
@@ -1013,14 +1007,13 @@ pub(crate) async fn run_digital_twin_verification(
             eligible.push((f, recipe));
         } else {
             summary.skipped_static_only += 1;
-            let lane = classify_finding_lane(f);
             let _ = apply_verification(
                 store,
                 VerificationInput {
                     finding_id: f.id,
                     mode: "digital_twin",
                     verdict: "inconclusive",
-                    notes: &format!("routed to {} lane (skipped digital twin)", lane.as_str()),
+                    notes: "this finding needs another kind of proof, so the offline check skipped it",
                     twin_spec_json: "{}",
                     promote_executed: false,
                 },
@@ -1066,7 +1059,7 @@ pub(crate) async fn run_digital_twin_verification(
                         },
                     );
                 }
-                tell_user(live, &format!("digital twin verification blocked: {err}"));
+                tell_user(live, &format!("the offline proofs could not run: {err}"));
                 return Ok(summary);
             }
         };
@@ -1080,7 +1073,7 @@ pub(crate) async fn run_digital_twin_verification(
         let req_image = recipe.image(twin_cfg);
         if !has_local_image(req_image) {
             let reason = format!(
-                "digital twin blocked: required local image '{req_image}' not found (never falls back to host execution)"
+                "the offline proof could not run: the local image '{req_image}' is missing, and target code never runs outside the sandbox"
             );
             summary.blocked += 1;
             let _ = apply_verification(
@@ -1103,7 +1096,7 @@ pub(crate) async fn run_digital_twin_verification(
         summary.attempted += 1;
         update_live(live, |s| {
             s.status = format!(
-                "digital twin ({}) verifying finding #{} ({})",
+                "offline proof ({}) for finding #{} ({})",
                 recipe.as_str(),
                 f.id,
                 f.name
@@ -1487,7 +1480,7 @@ fn judge_foundry_replay(probe: &TwinOutput, control: &TwinOutput) -> (bool, bool
 }
 
 /// Replay judgment for offline Node.js module twins:
-/// `control` exited 0 clean and `probe` exited 0 clean without expected product -> `verified_fixed = true`.
+/// `control` exited 0 clean and `probe` ended without the expected product -> `verified_fixed = true`.
 fn judge_node_module_replay(
     probe: &TwinOutput,
     control: &TwinOutput,
@@ -1500,27 +1493,28 @@ fn judge_node_module_replay(
             true,
             false,
             format!(
-                "offline module twin reproduced computed oracle '{expected_token}' (control clean)"
+                "The proof worked: the target computed the product {expected_token} for the probe and not for the control"
             ),
         );
     }
     let ctrl_clean = !control.timed_out && control.exit_code == 0 && !c_hit;
-    let probe_clean = !probe.timed_out && probe.exit_code == 0 && !p_hit;
-    if ctrl_clean && probe_clean {
+    // Refusing the input with an exception is an ordinary fix.
+    if ctrl_clean && !probe.timed_out && !p_hit {
         (
             false,
             true,
-            "verified_fixed: Node control and probe both exited 0 cleanly without expected product"
+            "verified_fixed: the control works and the probe no longer returns the product"
                 .to_owned(),
         )
     } else {
         (
             false,
             false,
-            format!(
-                "inconclusive: probe_hit={p_hit} (exit {}), ctrl_hit={c_hit} (exit {})",
-                probe.exit_code, control.exit_code
-            ),
+            match (c_hit, probe.timed_out) {
+                (true, _) => "the control returned the product too".to_owned(),
+                (_, true) if ctrl_clean => "the probe ran out of time".to_owned(),
+                _ => format!("the control failed (exit code {})", control.exit_code),
+            },
         )
     }
 }
@@ -1541,32 +1535,38 @@ pub fn judge_c_sanitizer_twin(
     if control.timed_out || control.exit_code != 0 || has_sanitizer_diagnostic(control) {
         return (
             false,
-            format!(
-                "control failed (exit={}, timed_out={}); benign input must exit cleanly",
-                control.exit_code, control.timed_out
-            ),
+            if control.stdout.starts_with(BUILD_FAIL) {
+                "the code did not build in the sandbox".to_owned()
+            } else {
+                format!("the control failed (exit code {})", control.exit_code)
+            },
         );
     }
     if probe.timed_out {
-        return (
-            false,
-            "probe timed out before sanitizer diagnostic".to_owned(),
-        );
+        return (false, "the probe ran out of time".to_owned());
     }
     let probe_san = has_sanitizer_diagnostic(probe);
     let file_hit = crash_site(&probe.stderr).is_some_and(|c| c.file == repo_path(finding_file));
     if probe.exit_code != 0 && probe_san && file_hit {
         (
             true,
-            format!("ASan/UBSan reproduced defect in {basename} (control clean)"),
+            format!(
+                "The proof worked: the sanitizer stopped the probe in {basename}, and the control ran cleanly"
+            ),
         )
     } else {
         (
             false,
-            format!(
-                "inconclusive: probe exit={}, sanitizer={probe_san}, file_frame={file_hit}",
-                probe.exit_code
-            ),
+            if probe.stdout.starts_with(BUILD_FAIL) {
+                "the probe did not build in the sandbox".to_owned()
+            } else if probe_san {
+                format!("the sanitizer did not stop the probe in {basename}")
+            } else {
+                format!(
+                    "the sanitizer reported nothing for the probe (exit code {})",
+                    probe.exit_code
+                )
+            },
         )
     }
 }
@@ -1580,36 +1580,22 @@ pub fn judge_foundry_twin(
     control: &TwinOutput,
 ) -> (bool, String) {
     if forge_result(control, "test_benign") != Some(true) {
-        return (
-            false,
-            format!(
-                "control test_benign failed (exit={}, timed_out={})",
-                control.exit_code, control.timed_out
-            ),
-        );
+        return (false, "the control `test_benign` did not pass".to_owned());
     }
     if forge_result(probe_vuln, "test_probe") != Some(true) {
-        return (
-            false,
-            format!(
-                "probe test_probe did not pass on vulnerable code (exit={})",
-                probe_vuln.exit_code
-            ),
-        );
+        return (false, "`test_probe` did not pass".to_owned());
     }
     if let Some(patched) = probe_patched
         && forge_result(patched, "test_probe") != Some(false)
     {
         return (
             false,
-            "differential check failed: test_probe did not fail with the finding's function altered"
-                .to_owned(),
+            "`test_probe` did not fail with the finding's function altered".to_owned(),
         );
     }
     (
         true,
-        "offline Foundry test_probe passed on vulnerable contract (test_benign control passed)"
-            .to_owned(),
+        "The proof worked: `test_probe` passed, and so did the control `test_benign`".to_owned(),
     )
 }
 
@@ -1736,12 +1722,16 @@ fn forge_result(out: &TwinOutput, test: &str) -> Option<bool> {
     }
 }
 
-/// The code a proof depended on, saved with it so a replay can tell whether that code is still
-/// the same thing: each function with its parameters, and what callers of the file could reach.
+/// What a proof depended on, saved with it so a replay can tell a fix from other changes: each
+/// function with its parameters, what callers of the file could reach, and what the control gave.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ProvenCode {
     functions: BTreeMap<String, String>,
     entry_points: BTreeSet<String>,
+    /// Empty when the control gives the same result with the functions emptied, so that it says
+    /// nothing about them. `None` in proofs saved before this was recorded.
+    #[serde(default)]
+    control_result: Option<String>,
 }
 
 impl ProvenCode {
@@ -1903,7 +1893,7 @@ fn alter_finding_code(
         .collect();
     if all.is_empty() {
         return Err(format!(
-            "this check can only prove a bug inside a function, and {file} has none; call stop, and the finding stays source_trace"
+            "this check can only prove a bug inside a function, and {file} has none, so the finding stays source_trace"
         ));
     }
     let within = |a: &AstNode<'_>, b: &AstNode<'_>| {
@@ -1969,10 +1959,11 @@ fn alter_finding_code(
             })
             .map(|n| key(n).0)
             .collect(),
+        control_result: None,
     };
     if picked.is_empty() || code.functions.len() < saved.len() {
         return Err(format!(
-            "`{}` is no longer all in {file}: it was renamed, moved, or given other parameters; run `sekiwake verify` with --twin again",
+            "`{}` is no longer all in {file}: it was renamed, moved, or given other parameters. Check the change by hand, then set the finding's status yourself",
             target.code.names()
         ));
     }
@@ -2174,7 +2165,7 @@ impl TwinJob<'_> {
     fn text(&self, key: &str) -> Result<&str, String> {
         self.spec[key].as_str().ok_or_else(|| {
             format!(
-                "saved {} twin_spec is missing {key}; run `sekiwake verify` with --twin again",
+                "the saved {} proof is missing {key}, so it cannot be replayed",
                 self.recipe
             )
         })
@@ -2186,14 +2177,18 @@ impl TwinJob<'_> {
         files
     }
 
-    /// Returns `(control, probe)`. With altered code the control does not matter; the variant
-    /// runs in its place when there is one.
-    fn run(&self, altered: Option<&str>) -> Result<(TwinOutput, TwinOutput), String> {
+    /// Returns `(control, probe)`, or `(variant, probe)` when `variant` is set. Without a variant
+    /// to run, the probe's output stands in for it.
+    fn run(
+        &self,
+        altered: Option<&str>,
+        variant: bool,
+    ) -> Result<(TwinOutput, TwinOutput), String> {
         let altered_file = altered.map(|src| (self.file, src.as_bytes()));
         if self.recipe == "c_project" {
             let enc = self.spec["input_encoding"].as_str().unwrap_or("text");
             let control = decode_twin_input(self.text("control_input")?, enc)?;
-            let variant = self.variant.as_ref().filter(|_| altered.is_some());
+            let variant = self.variant.as_ref().filter(|_| variant);
             return run_c_project_twin_once(
                 self.admitted,
                 self.image,
@@ -2276,17 +2271,26 @@ impl TwinJob<'_> {
             };
             run_twin(self.admitted, &spec, &tar)
         };
-        if altered.is_some() {
-            let variant = match (self.variant.clone(), &control.0) {
-                (Some(bytes), Some((name, _))) => {
-                    Some(run_side((Some((*name, bytes)), control.1))?)
-                }
-                _ => None,
-            };
-            let out = run_side(probe)?;
-            return Ok((variant.unwrap_or_else(|| out.clone()), out));
+        let first = match (variant, &self.variant, &control.0) {
+            (false, ..) => Some(run_side(control)?),
+            (true, Some(bytes), Some((name, _))) => {
+                Some(run_side((Some((*name, bytes.clone())), control.1))?)
+            }
+            _ => None,
+        };
+        let probe = run_side(probe)?;
+        Ok((first.unwrap_or_else(|| probe.clone()), probe))
+    }
+
+    /// What the control gave, to compare with later. `None` when it did not get to run. Only a
+    /// hash is kept, because the output may hold anything.
+    fn control_result(&self, out: &TwinOutput) -> Option<String> {
+        if self.recipe == "foundry" {
+            return forge_result(out, "test_benign").map(|passed| format!("passed={passed}"));
         }
-        Ok((run_side(control)?, run_side(probe)?))
+        let result = format!("{} {}", out.exit_code, out.stdout.trim());
+        (!out.timed_out && !out.stdout.starts_with(BUILD_FAIL))
+            .then(|| hex_sha256(result.as_bytes()))
     }
 
     /// `Some(true)` when the probe still works on altered code, `Some(false)` when it stopped,
@@ -2306,8 +2310,9 @@ impl TwinJob<'_> {
 /// - reproduced: the probe shows the bug, and stops doing so once Rust empties the finding's
 ///   function. A repository build has no authored harness, and its report comes from the
 ///   sanitizer's own log, so there the crash location is enough.
-/// - fixed (replay only): the control works, the probe no longer shows the bug, and the probe
-///   still calls the finding's function. Anything else is inconclusive.
+/// - fixed (replay only): the control gives the result it gave when the proof was saved, that
+///   result depends on the finding's function, and the function or the code in front of it now
+///   stops the probe. Anything else is inconclusive.
 fn run_and_judge_twin(
     admitted: &AdmittedSandbox,
     image: &str,
@@ -2367,10 +2372,7 @@ fn judge_twin_job(
     if job.recipe == "module_http" {
         let token = &job.minted.2;
         if job.minted.0.contains(token) || job.text("harness_mjs")?.contains(token) {
-            return Err(
-                "computed oracle product must not appear literally in probe input or harness"
-                    .to_owned(),
-            );
+            return Err("the product must not appear in the probe input or the harness".to_owned());
         }
     }
     let mut v = TwinVerdict {
@@ -2401,14 +2403,14 @@ fn judge_twin_job(
         v.reason = format!("not run: {problem}");
         return Ok(v);
     }
-    (v.control, v.probe) = job.run(None)?;
+    (v.control, v.probe) = job.run(None, false)?;
     let (shown, looks_fixed, reason) = match job.recipe {
         "foundry" => judge_foundry_replay(&v.probe, &v.control),
         "module_http" => judge_node_module_replay(&v.probe, &v.control, &job.minted.2),
         _ => judge_c_sanitizer_replay(job.file, &v.probe, &v.control),
     };
     if shown {
-        v.reason = match depends_on_target(job, target, &v.probe)? {
+        v.reason = match depends_on_target(job, target, &v.probe, &v.control)? {
             Ok(code) => {
                 v.reproduced = true;
                 let names = code.names();
@@ -2429,23 +2431,44 @@ fn judge_twin_job(
                 }
                 format!("{reason}. {advice}")
             }
-            Err(why) => format!("inconclusive: {why}"),
+            Err(why) => format!("inconclusive: {why}."),
         };
-    } else if replay && looks_fixed {
-        v.reason = match still_reaches_target(job, target)? {
-            Ok(checked) => {
-                v.verified_fixed = true;
-                format!(
-                    "verified_fixed: the saved proof no longer works. Checked: the control still works, the probe still calls `{}`, and {checked}. The bug may still exist in another form, so review the change before you mark the finding fixed",
-                    target.code.names()
-                )
+    } else if replay {
+        let names = target.code.names();
+        let saved = target.code.control_result.as_deref();
+        let control_works = looks_fixed && job.control_result(&v.control).as_deref() == saved;
+        v.reason = if looks_fixed {
+            match fix_check(job, target, control_works)? {
+                Ok(checked) => {
+                    v.verified_fixed = true;
+                    format!(
+                        "verified_fixed: the saved proof no longer works. Checked: the control gives the same result as before, and {checked}. The bug may still exist in another form, so review the change before you mark the finding fixed."
+                    )
+                }
+                Err(why) => {
+                    format!("inconclusive: the saved proof no longer works, but {why}.")
+                }
             }
-            Err(why) => format!("inconclusive: the saved proof no longer works, but {why}"),
+        } else if saved.is_some_and(|r| !r.is_empty()) {
+            format!(
+                "inconclusive: {reason}. It worked when the proof was saved, so `{names}` may be broken, or it now refuses the control too. Check the change by hand, then set the finding's status yourself."
+            )
+        } else {
+            format!("inconclusive: {reason}.")
         };
+        let now = alter_finding_code(job.repo_root, target, Alter::Mark, &job.marker);
+        let now = now.map(|a| a.code.entry_points).unwrap_or_default();
+        let added: Vec<_> = now.difference(&target.code.entry_points).cloned().collect();
+        if !added.is_empty() && !target.code.functions.is_empty() {
+            let added = added.join("`, `");
+            v.reason.push_str(&format!(
+                " It also adds `{added}`: check that the bug did not move there."
+            ));
+        }
     } else if looks_fixed {
         v.reason = "inconclusive: the probe does not show the bug".to_owned();
     } else {
-        v.reason = reason;
+        v.reason = format!("inconclusive: {reason}");
     }
     Ok(v)
 }
@@ -2456,6 +2479,7 @@ fn depends_on_target(
     job: &TwinJob<'_>,
     target: &TwinTarget,
     probe: &TwinOutput,
+    control: &TwinOutput,
 ) -> Result<Result<ProvenCode, String>, String> {
     let by_lines = |code: ProvenCode| TwinTarget {
         file: target.file.clone(),
@@ -2483,24 +2507,38 @@ fn depends_on_target(
         };
         code.functions.retain(|key, _| *key == crashed);
     }
+    // The control has to notice when the function stops doing its job.
+    let telling = |emptied: &TwinOutput| {
+        let (with, without) = (job.control_result(control), job.control_result(emptied));
+        Some(
+            with.filter(|r| without.is_some_and(|w| w != *r))
+                .unwrap_or_default(),
+        )
+    };
     // A repository build has no authored harness, and emptying a function can break a build that
     // runs its own output, so there the crash site is the whole check.
     if job.recipe == "c_project" {
+        let emptied = job.run(Some(&altered.src), false);
+        code.control_result = emptied.map_or(Some(String::new()), |(c, _)| telling(&c));
         return Ok(Ok(code));
     }
-    let mut survives = job.survives(&job.run(Some(&altered.src))?.1, &code);
-    // Emptied Solidity that does not compile, or a check whose absence helps the probe, is judged
-    // by making the function revert instead.
-    if job.recipe == "foundry"
-        && (survives.is_none() || (survives == Some(true) && altered.check_only))
-    {
+    let (mut without, out) = job.run(Some(&altered.src), job.recipe == "foundry")?;
+    let mut survives = job.survives(&out, &code);
+    // Solidity is also tried with the function reverting: a control must then fail, and it
+    // decides when emptied code does not compile, or when a check's absence helps the probe.
+    if job.recipe == "foundry" && (survives != Some(true) || altered.check_only) {
         let reverting = alter(&by_lines(code.clone()), Alter::Mark)?;
-        survives = job.survives(&job.run(Some(&reverting.src))?.1, &code);
+        let (benign, out) = job.run(Some(&reverting.src), false)?;
+        without = benign;
+        if survives != Some(false) {
+            survives = job.survives(&out, &code);
+        }
     }
+    code.control_result = telling(&without);
     Ok(match survives {
         Some(false) => Ok(code),
         Some(true) => Err(format!(
-            "the probe does not depend on `{names}` in {}: it still works after Rust emptied it. Import that file and assert what the function did. If the bug is something `{names}` fails to do, this check cannot prove it: call stop, and the finding stays source_trace",
+            "the probe does not depend on `{names}` in {}: it still works when that function does nothing. Import that file and assert what the function did. If the bug is something `{names}` fails to do, this check cannot prove it, and the finding stays source_trace",
             job.file
         )),
         None => Err(format!(
@@ -2510,85 +2548,106 @@ fn depends_on_target(
     })
 }
 
-/// Whether a proof that stopped working stopped because the finding's function changed. Returns
-/// what was checked. The inner error says what makes it uncertain.
-fn still_reaches_target(
+/// Whether a proof that stopped working stopped because of a fix. Returns what was checked. The
+/// inner error says what makes it uncertain, and what a person can do. Known limits: a control
+/// shows only that its own input still works, and a call that succeeds with another result (a
+/// corrected amount, or a blocked second call that the probe catches) looks the same as the bug
+/// with a smaller effect, so that is left to a person.
+fn fix_check(
     job: &TwinJob<'_>,
     target: &TwinTarget,
-) -> Result<Result<&'static str, String>, String> {
+    control_works: bool,
+) -> Result<Result<String, String>, String> {
+    let names = target.code.names();
+    const BY_HAND: &str = "Check the change by hand, then set the finding's status yourself";
+    const OLDER: &str = "this older proof did not save what its control gave. Replay it once on the version that still has the bug, then replay it on the fix";
     if target.code.functions.is_empty() {
-        return Ok(Err(
-            "this older proof does not name the function it used; run `sekiwake verify` with --twin again".to_owned(),
-        ));
+        return Ok(Err(OLDER.to_owned()));
     }
     let marked = match alter_finding_code(job.repo_root, target, Alter::Mark, &job.marker) {
         Ok(marked) => marked,
         Err(why) => return Ok(Err(why)),
     };
-    let names = target.code.names();
-    if marked.code.functions != target.code.functions {
+    let silent = format!(
+        "its control does not show whether `{names}` still does its job, so a broken function would look the same. {BY_HAND}"
+    );
+    let works = control_works && target.code.control_result.as_deref() != Some("");
+    if marked.code.functions != target.code.functions && !works {
         return Ok(Err(format!(
-            "the parameters of `{names}` changed, so the old probe may not call it correctly; run `sekiwake verify` with --twin again"
+            "the parameters of `{names}` changed, so the old probe may not call it correctly. {BY_HAND}"
         )));
     }
-    let known = &target.code.entry_points;
-    let added: Vec<&str> = (marked.code.entry_points.difference(known))
-        .map(String::as_str)
-        .collect();
-    if !added.is_empty() {
-        return Ok(Err(format!(
-            "{} has functions it did not have before (`{}`), and the bug may have moved there",
-            job.file,
-            added.join("`, `")
-        )));
-    }
-    let (variant, out) = job.run(Some(&marked.src))?;
-    // Output is cut at a limit, and a missing marker must not be read as an answer.
-    let cut_off = |o: &TwinOutput| o.stdout.len() > 100_000;
-    let called = match job.recipe {
+    let called = |out: &TwinOutput| match job.recipe {
         // Forge must have run the test: a compile error also quotes the source.
-        "foundry" => job.survives(&out, &target.code).is_some() && out.stdout.contains(&job.marker),
-        _ => has_line(&out, &job.marker),
+        "foundry" => job.survives(out, &target.code).is_some() && out.stdout.contains(&job.marker),
+        _ => has_line(out, &job.marker),
     };
-    if !called {
-        return Ok(Err(format!("the probe stopped before calling `{names}`")));
+    let (variant, out) = job.run(Some(&marked.src), true)?;
+    let mut checked = format!("the probe still calls `{names}`");
+    if !called(&out) {
+        // The same harness still takes the control there, so the target turned the probe away. A
+        // Solidity control is a separate test and does not show that.
+        let refused =
+            job.recipe != "foundry" && works && called(&job.run(Some(&marked.src), false)?.0);
+        if !refused {
+            return Ok(Err(if target.code.control_result.as_deref() == Some("") {
+                silent
+            } else {
+                format!("the probe stopped before calling `{names}`. {BY_HAND}")
+            }));
+        }
+        checked = format!("the target refuses the saved input before it reaches `{names}`");
     }
-    Ok(match job.recipe {
+    match job.recipe {
         "foundry" => {
             let finish = alter_finding_code(job.repo_root, target, Alter::Finish, &job.marker)?;
-            let (_, out) = job.run(Some(&finish.src))?;
-            if job.survives(&out, &target.code).is_none() || cut_off(&out) {
-                Err(format!(
-                    "could not check whether `{names}` refuses the call"
-                ))
-            } else if out.stdout.contains(&job.marker) {
-                Err(format!(
-                    "`{names}` still runs to its end for the probe and only the final assertion changed"
-                ))
-            } else {
-                Ok("the call is now refused")
+            let (_, out) = job.run(Some(&finish.src), true)?;
+            // Output is cut at a limit, and a missing marker must not be read as an answer.
+            if job.survives(&out, &target.code).is_none() || out.stdout.len() > 100_000 {
+                return Ok(Err(format!(
+                    "could not check whether `{names}` refuses the call. {BY_HAND}"
+                )));
             }
+            if out.stdout.contains(&job.marker) {
+                return Ok(Err(format!(
+                    "`{names}` still runs to its end for at least one of the probe's calls, and only the outcome changed. That can be a real fix, such as a corrected amount or a blocked second call, or the same bug with a smaller effect. {BY_HAND}"
+                )));
+            }
+            checked = format!("`{names}` now refuses the probe's call");
         }
         "module_http" => {
-            let waits = ["await", ".then"].iter().any(|w| {
-                let harness = job.spec["harness_mjs"].as_str().unwrap_or_default();
-                harness.contains(w)
-            });
+            let harness = job.text("harness_mjs")?;
+            let waits = harness.contains("await") || harness.contains(".then");
             if job.variant.is_some() && variant.stdout.contains(&job.minted.2) {
-                Err("the same product written without `*` still comes back, so the bug is still there".to_owned())
-            } else if !waits && has_line(&out, &format!("{}async", job.marker)) {
-                Err(format!(
-                    "`{names}` now returns a promise that the saved harness does not wait for"
-                ))
-            } else {
-                Ok("neither the saved input nor a variant of it returns the product")
+                return Ok(Err("the same product written without `*` still comes back, so the bug is still there".to_owned()));
             }
+            if !waits && has_line(&out, &format!("{}async", job.marker)) {
+                return Ok(Err(format!(
+                    "`{names}` now returns a promise that the saved harness does not wait for. {BY_HAND}"
+                )));
+            }
+            checked
+                .push_str(", and neither the saved input nor a variant of it returns the product");
         }
-        _ if crashed_in(&variant.stderr, job.file, &target.code).is_some() => Err(
-            "a longer input still makes the sanitizer stop, so the bug may still be there"
-                .to_owned(),
-        ),
-        _ => Ok("the saved input and a longer one both run without a sanitizer report"),
+        _ => {
+            if crashed_in(&variant.stderr, job.file, &target.code).is_some() {
+                return Ok(Err(
+                    "a longer input still makes the sanitizer stop, so the bug may still be there"
+                        .to_owned(),
+                ));
+            }
+            checked.push_str(
+                ", and the saved input and a longer one both run without a sanitizer report",
+            );
+        }
+    }
+    Ok(match target.code.control_result.as_deref() {
+        None => Err(OLDER.to_owned()),
+        Some("") => Err(silent),
+        Some(_) if !control_works => Err(format!(
+            "the control gives another result than when the proof was saved, so `{names}` may be broken. {BY_HAND}"
+        )),
+        Some(_) => Ok(checked),
     })
 }
 
@@ -2707,9 +2766,8 @@ pub async fn replay_saved_twin_proof(
     for spec in load_saved_twin_proofs(store, finding_id)? {
         results.push(replay_twin(store, finding_id, repo_root, twin_cfg, admitted, spec).await);
     }
-    worst_replay(results, |r| (r.reproduced, r.verified_fixed)).ok_or_else(|| {
-        format!("no saved reproducible digital_twin spec for finding #{finding_id}")
-    })?
+    worst_replay(results, |r| (r.reproduced, r.verified_fixed))
+        .ok_or_else(|| format!("no saved offline proof for finding #{finding_id}"))?
 }
 
 async fn replay_twin(
@@ -2735,18 +2793,18 @@ async fn replay_twin(
     let recipe = spec_val
         .get("recipe")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "saved twin_spec missing 'recipe'".to_owned())?
+        .ok_or_else(|| "the saved proof does not say how to run it".to_owned())?
         .to_owned();
 
     let image = match recipe.as_str() {
         "foundry" => twin_cfg.foundry_image.clone(),
         "c_harness" | "c_project" => twin_cfg.c_image.clone(),
         "module_http" => twin_cfg.node_image.clone(),
-        other => return Err(format!("unsupported digital_twin recipe '{other}'")),
+        other => return Err(format!("the saved proof is of an unknown kind '{other}'")),
     };
     if !has_local_image(&image) {
         return Err(format!(
-            "required local image '{image}' is not available for offline twin replay"
+            "the local image '{image}' is missing, so this offline proof cannot be replayed"
         ));
     }
 
@@ -2793,7 +2851,7 @@ async fn replay_twin(
     if let Some(saved) = spec_val["image_id"].as_str()
         && image_id.as_deref() != Some(saved)
     {
-        reason.push_str("; the toolchain image changed since this proof was saved");
+        reason.push_str(" The sandbox image changed since this proof was saved.");
     }
 
     // Preserve the full saved twin_spec payload on replay and annotate replay verdict metadata.
@@ -3012,7 +3070,10 @@ mod replay_judge_tests {
         let (rep, fixed, reason) = judge_node_module_replay(&probe_clean, &ctrl_clean, "1022117");
         assert!(!rep && fixed && reason.contains("verified_fixed"));
 
+        // An exception is an ordinary way to refuse the input, but not when the control throws too.
         let (rep, fixed, _) = judge_node_module_replay(&probe_crash, &ctrl_clean, "1022117");
+        assert!(!rep && fixed);
+        let (rep, fixed, _) = judge_node_module_replay(&probe_crash, &probe_crash, "1022117");
         assert!(!rep && !fixed);
     }
 

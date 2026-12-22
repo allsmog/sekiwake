@@ -1478,7 +1478,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         "control_input": "demo-tag",
         "rationale": "32-byte input overflows 16-byte stack buffer in src/parser.c while 8-byte control exits 0 cleanly.",
         "reproduced": true,
-        "reason": "ASan/UBSan reproduced defect in parser.c (control clean)"
+        "reason": "The sanitizer reported the overflow in parser.c. The normal input ran without a report"
     })
     .to_string();
     let twin_probe_out = TwinOutput {
@@ -1501,7 +1501,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
         &twin_probe_out,
         &twin_ctrl_out,
         true,
-        "ASan/UBSan reproduced defect in parser.c (control clean)",
+        "The sanitizer reported the overflow in parser.c. The normal input ran without a report",
     )?;
 
     // Finding 3: Medium static source_trace finding in routes/eval.js.

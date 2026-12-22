@@ -3212,7 +3212,7 @@ async fn twin_verifier_authoring_loop_and_blocked_fallback() {
         .unwrap();
         fs::write(
             proj_repo.join("src/main.c"),
-            "#include <stdio.h>\nint parse_input(const char *src);\nint main(int argc, char **argv) {\n  FILE *f = fopen(argv[1], \"rb\");\n  if (!f) return 2;\n  char in[256] = {0};\n  size_t n = fread(in, 1, sizeof(in) - 1, f);\n  in[n] = '\\0';\n  fclose(f);\n  parse_input(in);\n  return 0;\n}\n",
+            "#include <stdio.h>\nint parse_input(const char *src);\nint main(int argc, char **argv) {\n  FILE *f = fopen(argv[1], \"rb\");\n  if (!f) return 2;\n  char in[256] = {0};\n  size_t n = fread(in, 1, sizeof(in) - 1, f);\n  in[n] = '\\0';\n  fclose(f);\n  printf(\"%d\\n\", parse_input(in));\n  return 0;\n}\n",
         )
         .unwrap();
         let proj_indexed = sekiwake::surface::index_repo(&store, &proj_repo).unwrap();
@@ -8033,8 +8033,14 @@ async fn twin_case(
 const TWIN_VAULT: &str = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Vault {\n  bool public open;\n  function unlock() external { open = true; }\n  function drain(address to) external { payable(to).transfer(address(this).balance); }\n  modifier onlyKeeper() { require(tx.origin != address(0)); _; }\n  function sweep(address to) external onlyKeeper { payable(to).transfer(address(this).balance); }\n  receive() external payable {}\n}\n";
 
 fn foundry_twin(import: &str, probe: &str) -> (&'static str, serde_json::Value) {
+    // The control uses `drain` as a caller that a fix would still allow.
+    let benign = if probe.contains(".drain(") {
+        "Vault v = new Vault(); payable(address(v)).transfer(1 ether); Cheats(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D).prank(address(1)); v.drain(address(this));"
+    } else {
+        "new Vault();"
+    };
     let src = format!(
-        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\nimport \"../{import}\";\ncontract SekiwakePoC {{\n  receive() external payable {{}}\n  function test_benign() public {{ new Vault(); }}\n  function test_probe() public {{ {probe} }}\n}}\n"
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\nimport \"../{import}\";\ninterface Cheats {{ function prank(address) external; function deal(address, uint256) external; }}\ncontract SekiwakePoC {{\n  receive() external payable {{}}\n  function test_benign() public {{ {benign} }}\n  function test_probe() public {{ {probe} }}\n}}\n"
     );
     (
         "submit_foundry_test",
@@ -8065,7 +8071,7 @@ fn node_twin(body: &str) -> (&'static str, serde_json::Value) {
     );
     (
         "submit_node_module_harness",
-        json!({"harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "'benign'", "rationale": "r"}),
+        json!({"harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "7", "rationale": "r"}),
     )
 }
 
@@ -8183,7 +8189,7 @@ async fn c_twin_fix_must_reach_the_findings_own_code() {
         "sekiwake-c-asan:local",
         ("src/parser.c", TWIN_PARSER),
         ("buffer_overflow", 6),
-        c_twin("parse_input(in);"),
+        c_twin("printf(\"%d\\n\", parse_input(in));"),
         &TWIN_PARSER.replace("strcpy(buf, src);", "strncpy(buf, src, 7); buf[7] = 0;"),
         &TWIN_PARSER.replace("return 1;", "return 0;"),
     )
@@ -8197,7 +8203,7 @@ async fn node_twin_fix_must_reach_the_findings_own_code() {
         ("lib/calc.mjs", TWIN_CALC),
         ("code_injection", 2),
         node_twin("if (enabled()) console.log(runExpr(inp));"),
-        &TWIN_CALC.replace("String(eval(expr))", "JSON.stringify(expr)"),
+        &TWIN_CALC.replace("String(eval(expr))", "String(Number(expr))"),
         &TWIN_CALC.replace("=> true", "=> false"),
     )
     .await;
@@ -8720,7 +8726,13 @@ async fn twin_proof_says_what_it_shows_and_what_it_cannot() {
             "  modifier onlyMe() { require(msg.sender == address(1)); _; }\n  modifier onlyKeeper",
         );
         let probe = "Vault v = new Vault(); (bool ok,) = address(v).call{value: 1}(\"\"); assert(ok && v.open());";
-        let twin = foundry_twin("src/Vault.sol", probe);
+        let (tool, mut args) = foundry_twin("src/Vault.sol", probe);
+        let benign = "Cheats c = Cheats(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D); Vault v = new Vault(); c.deal(address(1), 1); c.prank(address(1)); (bool ok,) = address(v).call{value: 1}(\"\"); require(ok);";
+        let src = args["test_sol_source"].as_str().unwrap();
+        args["test_sol_source"] = src
+            .replace("new Vault(); }", &format!("{benign} }}"))
+            .into();
+        let twin = (tool, args);
         let files = [("src/Vault.sol", open.as_str())];
         let edit = Some(("src/Vault.sol", fixed.as_str()));
         let (level, note, replay) = twin_case(&files, "access_control", 9, twin, edit).await;
@@ -9066,7 +9078,7 @@ async fn an_older_twin_proof_that_still_works_is_not_hidden_by_a_fixed_one() {
         );
         fs::write(app.root.join("repo/app.js"), src).unwrap();
     };
-    let (eval, call, safe) = ("eval(e)", "Function('return ' + e)()", "String(e.length)");
+    let (eval, call, safe) = ("eval(e)", "Function('return ' + e)()", "String(Number(e))");
     source(eval, call);
     for how in ["old", "new"] {
         let harness = format!(
@@ -9075,7 +9087,7 @@ async fn an_older_twin_proof_that_still_works_is_not_hidden_by_a_fixed_one() {
         save_twin(
             &app,
             id,
-            json!({"recipe": "module_http", "closure_files": ["app.js"], "harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "'ok'"}),
+            json!({"recipe": "module_http", "closure_files": ["app.js"], "harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "7"}),
         );
     }
     // The replays are saved too, and they must not count as more proofs.
@@ -10241,4 +10253,172 @@ fn a_closed_terminal_or_sigterm_ends_the_program_and_its_review() {
         assert_eq!((running, stopped), (0, i64::from(live)), "{case}");
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+/// Applies each edit to a proved bug and checks the replay's verdict and reason.
+async fn assert_replay(
+    file: (&str, &str),
+    (class, line): (&str, i64),
+    twin: (&str, serde_json::Value),
+    edits: &[(String, bool, &str)],
+) {
+    for (edited, want, why) in edits {
+        assert_ne!(edited, file.1, "the edit must change the target");
+        let edit = Some((file.0, edited.as_str()));
+        let (level, note, replay) = twin_case(&[file], class, line, twin.clone(), edit).await;
+        assert_eq!(level, "executed", "{note}");
+        let (reproduced, verified_fixed, reason) = replay.unwrap();
+        assert!(!reproduced && verified_fixed == *want, "{edited}\n{reason}");
+        assert!(reason.contains(why), "{reason}");
+        for word in ["nonce", "oracle", "ctrl_hit", "twin_spec", "differential"] {
+            let text = format!("{note} {reason}");
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+    }
+}
+
+const TWIN_HEAP: &str = "#include <stdlib.h>\n#include <string.h>\nstatic void copy_name(char *dst, const char *src) {\n  strcpy(dst, src);\n}\nint enabled(void) { return 1; }\nint parse_input(const char *src) {\n  char *p = malloc(16);\n  copy_name(p, src);\n  int r = p[0];\n  free(p);\n  return r;\n}\n";
+
+#[tokio::test]
+async fn c_twin_fix_needs_a_control_that_still_works() {
+    if !twin_image_ready("sekiwake-c-asan:local", "c_broken_feature") {
+        return;
+    }
+    let prints = || c_twin("printf(\"first=%d\\n\", parse_input(in));");
+    let body = "  int unused_name;\n  char buf[8];\n  strcpy(buf, src);\n  return (int)buf[0];";
+    let gutted = TWIN_PARSER.replace(body, "  return -1;");
+    let bug = ("buffer_overflow", 6);
+    let file = ("src/parser.c", TWIN_PARSER);
+    let broken = [(gutted.clone(), false, "`parse_input` may be broken")];
+    assert_replay(file, bug, prints(), &broken).await;
+    // A control that prints nothing cannot tell a fix from a broken function.
+    let silent = [(gutted, false, "does not show whether `parse_input` still")];
+    assert_replay(file, bug, c_twin("parse_input(in);"), &silent).await;
+    // The caller now refuses the input, so the copy is never reached.
+    let limit = |n: &str| {
+        let check = format!("  if (strlen(src) > {n}) return -1;\n  char *p = malloc(16);");
+        TWIN_HEAP.replace("  char *p = malloc(16);", &check)
+    };
+    let edits = [(limit("15"), true, "refuses the saved input")];
+    let file = ("src/parser.c", TWIN_HEAP);
+    assert_replay(file, ("buffer_overflow", 4), prints(), &edits).await;
+}
+
+#[tokio::test]
+async fn node_twin_fix_needs_a_control_that_still_works() {
+    if !twin_image_ready("node:24-alpine", "node_broken_feature") {
+        return;
+    }
+    let with = |new: &str| TWIN_CALC.replace("(expr) => String(eval(expr))", new);
+    assert_replay(
+        ("lib/calc.mjs", TWIN_CALC),
+        ("code_injection", 2),
+        node_twin("if (enabled()) console.log(runExpr(inp));"),
+        &[
+            (with("(expr) => undefined"), false, "`runExpr` may be broken"),
+            (with("(expr) => String(JSON.parse(expr))"), true, "Checked:"),
+            (
+                with("(expr, opts) => { if (!/^[0-9]+$/.test(expr)) throw new Error('no'); return expr; }"),
+                true,
+                "Checked:",
+            ),
+            // Refusing only `*` leaves the bug, even when it throws.
+            (
+                with("(expr) => { if (expr.includes('*')) throw new Error('no'); return String(eval(expr)); }"),
+                false,
+                "written without `*`",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn foundry_twin_fix_needs_a_control_that_still_works() {
+    if !twin_image_ready("sekiwake-foundry:local", "foundry_broken_feature") {
+        return;
+    }
+    let drain = "function drain(address to) external {";
+    let own = "address owner = address(1);\n  modifier only() { require(msg.sender == owner, \"no\"); _; }\n  function setOwner(address n) external only { owner = n; }\n  function drain(address to) external only {";
+    let (vault, bug) = (("src/Vault.sol", TWIN_VAULT), ("access_control", 6));
+    let gutted = TWIN_VAULT.replace(drain, &format!("{drain} require(false, \"todo\");"));
+    let twin = foundry_twin("src/Vault.sol", TWIN_DRAIN);
+    let edits = [
+        (
+            gutted.clone(),
+            false,
+            "`Vault.drain(address)` may be broken",
+        ),
+        (
+            TWIN_VAULT.replace(drain, own),
+            true,
+            "It also adds `Vault.setOwner(address)`",
+        ),
+    ];
+    assert_replay(vault, bug, twin, &edits).await;
+    // A control that never calls the function would pass whatever happens to it.
+    let (tool, mut args) = foundry_twin("src/Vault.sol", TWIN_DRAIN);
+    let src = args["test_sol_source"].as_str().unwrap();
+    args["test_sol_source"] = src
+        .replace(
+            "v.drain(address(this)); }\n  function test_probe",
+            "}\n  function test_probe",
+        )
+        .into();
+    let idle = [(
+        gutted,
+        false,
+        "does not show whether `Vault.drain(address)` still",
+    )];
+    assert_replay(vault, bug, (tool, args), &idle).await;
+    // The call still succeeds with another result, which a person has to judge.
+    let shares = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Vault {\n  mapping(address => uint256) public bal;\n  function credit(uint256 amount) external { bal[msg.sender] += amount * 2; }\n}\n";
+    let probe = "Vault v = new Vault(); v.credit(5); assert(v.bal(address(this)) == 10);";
+    let fixed = [(
+        shares.replace("amount * 2", "amount"),
+        false,
+        "set the finding's status yourself",
+    )];
+    assert_replay(
+        ("src/Vault.sol", shares),
+        ("business_logic", 5),
+        foundry_twin("src/Vault.sol", probe),
+        &fixed,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_saved_without_a_control_result_says_what_to_do() {
+    if !twin_image_ready("node:24-alpine", "older_control") {
+        return;
+    }
+    let app = ProofApp::start("twin-control").await;
+    let id = app.finding("older proof");
+    let write = |body: &str| {
+        let src = format!("export const run = (e) => {body};\n");
+        fs::write(app.root.join("repo/app.js"), src).unwrap();
+    };
+    let harness = "import fs from 'node:fs';\nimport { run } from './app.js';\nconsole.log(run(fs.readFileSync(process.argv[2], 'utf8').trim()));\n";
+    save_twin(
+        &app,
+        id,
+        json!({"recipe": "module_http", "closure_files": ["app.js"], "harness_mjs": harness, "probe_expr": "{{A}}*{{B}}", "control_expr": "7",
+            "code": {"functions": {"run": "(e)"}, "entry_points": ["run"]}}),
+    );
+    let run = app.run_id.to_string();
+    write("String(Number(e))");
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed"]);
+    assert!(!ok && out.contains("INCONCLUSIVE"), "{out}");
+    assert!(
+        out.contains("Replay it once on the version that still has the bug"),
+        "{out}"
+    );
+    // That advice works.
+    write("eval(e)");
+    app.cli(&["replay", &run]);
+    write("String(Number(e))");
+    let (ok, out) = app.cli(&["replay", &run, "--assert-fixed"]);
+    assert!(ok && out.contains("1/1 VERIFIED_FIXED"), "{out}");
+    let _ = fs::remove_dir_all(&app.root);
 }
