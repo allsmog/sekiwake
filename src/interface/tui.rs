@@ -1,7 +1,7 @@
 use std::io::{self, Stdout};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -172,6 +172,11 @@ impl TuiViewState {
     }
 }
 
+/// Raw mode turns Ctrl-C into a plain key, so it has to quit like `q` does.
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 fn compute_cache_hit_pct(usage: TokenUsage) -> f64 {
     let denom = usage
         .input_tokens
@@ -238,7 +243,7 @@ pub fn run_tui(target_name: &str, model_id: &str, live: LiveHandle) -> Result<()
 
         if event::poll(Duration::from_millis(120)).map_err(|e| format!("tui poll failed: {e}"))?
             && let Event::Key(key) = event::read().map_err(|e| format!("tui read failed: {e}"))?
-            && view.handle_key(key.code, &snap)
+            && (is_ctrl_c(&key) || view.handle_key(key.code, &snap))
         {
             break;
         }
@@ -261,7 +266,7 @@ fn draw(frame: &mut Frame, target: &str, model: &str, state: &LiveState, view: T
     let cache_pct = compute_cache_hit_pct(state.usage);
     let status_color = if state.error.is_some() || state.status == "failed" {
         Color::Red
-    } else if state.done {
+    } else if state.done && state.warning.is_none() {
         Color::Green
     } else {
         Color::Yellow
@@ -355,6 +360,10 @@ fn draw(frame: &mut Frame, target: &str, model: &str, state: &LiveState, view: T
                 Style::default().fg(Color::DarkGray)
             },
         ),
+        Span::styled(
+            format!("  {}", state.warning.as_deref().unwrap_or_default()),
+            Style::default().fg(Color::Yellow),
+        ),
     ]));
     frame.render_widget(tab_bar, chunks[1]);
 
@@ -365,10 +374,10 @@ fn draw(frame: &mut Frame, target: &str, model: &str, state: &LiveState, view: T
 
     let footer_text = match view.tab {
         ActiveTab::Findings => {
-            " 1:Findings  2:Activity  Tab:switch  h/l:pane  j/k:select/scroll  PgUp/PgDn:scroll detail  q/Esc:quit "
+            " 1:Findings  2:Activity  Tab:switch  h/l:pane  j/k:select/scroll  PgUp/PgDn:scroll detail  q/Esc/Ctrl-C:quit "
         }
         ActiveTab::Activity => {
-            " 1:Findings  2:Activity  Tab:switch  j/k/PgUp/PgDn:scroll  g:top  G:follow latest  q/Esc:quit "
+            " 1:Findings  2:Activity  Tab:switch  j/k/PgUp/PgDn:scroll  g:top  G:follow latest  q/Esc/Ctrl-C:quit "
         }
     };
     let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
@@ -724,7 +733,10 @@ mod tests {
         assert!(screen2.contains("Live Activity (3 events)"));
         assert!(screen2.contains("ASan stack-buffer-overflow reproduced"));
 
-        // Quit on 'q'.
+        // Quit on 'q' and on Ctrl-C, but not on a plain 'c'.
         assert!(view.handle_key(KeyCode::Char('q'), &snap));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(is_ctrl_c(&ctrl_c));
+        assert!(!is_ctrl_c(&KeyEvent::from(KeyCode::Char('c'))));
     }
 }

@@ -4598,11 +4598,12 @@ async fn cancelled_run_is_settled_at_once_and_a_crashed_worker_leaves_no_running
         MockTurn::content(["Dispatched."]),
         MockTurn::error(|| panic!("worker crash")),
     ]);
-    run_review(&store, durability_review_config(repo, model))
+    let err = run_review(&store, durability_review_config(repo, model))
         .await
-        .unwrap();
-    assert_ne!(durability_sql(&store, "SELECT status FROM runs"), "running");
-    assert_eq!(durability_sql(&store, INTENT_STATE), "stopped");
+        .unwrap_err();
+    assert!(err.contains("1 of 1 checks failed"), "{err}");
+    assert_eq!(durability_sql(&store, "SELECT status FROM runs"), "failed");
+    assert_eq!(durability_sql(&store, INTENT_STATE), "blocked");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -4743,5 +4744,288 @@ fn v0_2_0_database_upgrades_with_its_data_and_real_upgrade_errors_are_reported()
     raw("later", "PRAGMA user_version = 99;");
     let err = Store::open(&root.join("later")).err().unwrap();
     assert!(err.contains("update sekiwake"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn outcome_config(repo: PathBuf, model: std::sync::Arc<dyn strands::models::Model>) -> RunConfig {
+    RunConfig {
+        repo_root: repo,
+        goal: "Report honest outcomes".to_owned(),
+        model_id: "claude-haiku-5-5".to_owned(),
+        provider_name: "anthropic".to_owned(),
+        model,
+        planner_model: None,
+        threat_model: ThreatModelMode::None,
+        enable_sweep: false,
+        enable_variant_analysis: false,
+        max_parallel_workers: 1,
+        limit_turns: 16,
+        budget: RunBudget::default(),
+        live_url: None,
+        twin: None,
+        live: None,
+    }
+}
+
+/// Status, stop reason, goal state, and intent states of the newest run.
+fn newest_run_outcome(store: &Store) -> (String, String, String, String) {
+    store
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT r.status, r.stop_reason,
+                            (SELECT state FROM exploration_nodes WHERE run_id = r.id AND kind = 'goal'),
+                            COALESCE((SELECT group_concat(state) FROM
+                                (SELECT state FROM exploration_nodes
+                                 WHERE run_id = r.id AND kind = 'intent' ORDER BY id)), '')
+                     FROM runs r ORDER BY r.id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap())
+        })
+        .unwrap()
+}
+
+fn tool_turn(name: &str, id: &str, input: serde_json::Value) -> MockTurn {
+    MockTurn::content([ContentBlock::from(ToolUseBlock::new(name, id, input))])
+}
+
+fn intent_turn(id: &str, summary: &str, scope: &str) -> MockTurn {
+    tool_turn(
+        "add_intent",
+        id,
+        json!({"summary": summary, "scope_paths": scope, "rationale": "Untrusted input"}),
+    )
+}
+
+fn outage() -> MockTurn {
+    MockTurn::error(|| strands::Error::other("provider is down"))
+}
+
+fn outcome_repo(prefix: &str) -> (PathBuf, PathBuf, Store) {
+    let root = temp_dir(prefix);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            repo.join(format!("src/{name}.js")),
+            format!("function {name}(req) {{\n  return eval(req.query.x);\n}}\n"),
+        )
+        .unwrap();
+    }
+    let store = Store::open(&root.join("data")).unwrap();
+    (root, repo, store)
+}
+
+#[tokio::test]
+async fn run_status_is_partial_or_failed_when_work_is_lost() {
+    let (root, repo, store) = outcome_repo("outcomes-status");
+    let finding = json!({
+        "vuln_class": "code_injection", "name": "eval of req.query.x", "severity": "critical",
+        "file_path": "src/a.js", "line_start": 2, "line_end": 2,
+        "counterevidence": "Checked src/a.js; no validation before eval().",
+        "summary": "req.query.x passed straight to eval()",
+        "report_md": "Unvalidated req.query.x reaches eval()."
+    });
+
+    // One worker records a real finding, the other hits a provider error: partial, finding kept.
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        intent_turn("p2", "Trace b", "src/b.js"),
+        MockTurn::content(["Dispatched."]),
+        tool_turn("record_finding", "w1", finding),
+        MockTurn::content(["Done."]),
+        outage(),
+    ]);
+    let summary = run_review(&store, outcome_config(repo.clone(), model))
+        .await
+        .unwrap();
+    assert_eq!(summary.findings.len(), 1);
+    let (status, reason, goal, intents) = newest_run_outcome(&store);
+    assert_eq!(
+        (status.as_str(), goal.as_str(), intents.as_str()),
+        ("partial", "open", "done,blocked")
+    );
+    assert!(reason.contains("1 of 2 checks failed"), "{reason}");
+    assert!(reason.contains("provider is down"), "{reason}");
+    let warning = summary.warning.unwrap();
+    assert!(warning.contains("1 of 2 checks failed"), "{warning}");
+    assert!(warning.contains("Run the same command again"), "{warning}");
+
+    // The planner fails in round 2: partial.
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::content(["Dispatched."]),
+        MockTurn::content(["Nothing found."]),
+        outage(),
+    ]);
+    let mut cfg = outcome_config(repo.clone(), model);
+    cfg.limit_turns = 30;
+    run_review(&store, cfg).await.unwrap();
+    let (status, _, goal, _) = newest_run_outcome(&store);
+    assert_eq!((status.as_str(), goal.as_str()), ("partial", "open"));
+
+    // The limit runs out before the planned check starts: partial.
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::content(["Dispatched."]).with_usage(strands::Usage::new(90_000, 5_000, 95_000)),
+    ]);
+    let mut cfg = outcome_config(repo.clone(), model);
+    cfg.budget.max_tokens = Some(50_000);
+    run_review(&store, cfg).await.unwrap();
+    let (status, reason, goal, _) = newest_run_outcome(&store);
+    assert_eq!((status.as_str(), goal.as_str()), ("partial", "open"));
+    assert!(reason.starts_with("budget_exhausted"), "{reason}");
+
+    // The limit runs out after planning, so the sweep never starts: partial.
+    let model = fake_model([
+        tool_turn("finish_review", "p1", json!({"reason": "sweep it"})),
+        MockTurn::content(["Done planning."])
+            .with_usage(strands::Usage::new(90_000, 5_000, 95_000)),
+    ]);
+    let mut cfg = outcome_config(repo.clone(), model);
+    cfg.enable_sweep = true;
+    cfg.budget.max_tokens = Some(50_000);
+    let summary = run_review(&store, cfg).await.unwrap();
+    assert_eq!(summary.status, "partial");
+    assert!(summary.warning.unwrap().contains("the limit was reached"));
+
+    // An outage kills every sweep batch and nothing else ran: the run is an error.
+    let model = fake_model([
+        tool_turn("finish_review", "p1", json!({"reason": "sweep it"})),
+        MockTurn::content(["Done planning."]),
+        outage(),
+    ]);
+    let mut cfg = outcome_config(repo.clone(), model);
+    cfg.enable_sweep = true;
+    let err = run_review(&store, cfg).await.unwrap_err();
+    assert!(err.contains("1 of 1 sweep batches failed"), "{err}");
+    assert!(err.contains("provider is down"), "{err}");
+    let (status, _, goal, _) = newest_run_outcome(&store);
+    assert_eq!((status.as_str(), goal.as_str()), ("failed", "open"));
+
+    // Real completion is still `completed`, with the goal met.
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::content(["Dispatched."]),
+        MockTurn::content(["Nothing found."]),
+    ]);
+    run_review(&store, outcome_config(repo, model))
+        .await
+        .unwrap();
+    let (status, _, goal, intents) = newest_run_outcome(&store);
+    assert_eq!(
+        (status.as_str(), goal.as_str(), intents.as_str()),
+        ("completed", "met", "done")
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn planner_sees_exhausted_and_blocked_intents_as_unfinished() {
+    let (root, repo, store) = outcome_repo("outcomes-intents");
+    let mut turns = vec![
+        intent_turn("p1", "Audit a", "src/a.js"),
+        intent_turn("p2", "Trace b", "src/b.js"),
+        MockTurn::content(["Dispatched."]),
+    ];
+    // The first worker (10 + 4 turns) never settles, the second hits a provider error.
+    turns.extend((0..14).map(|i| {
+        tool_turn(
+            "read_file",
+            &format!("w{i}"),
+            json!({"file_path": "src/a.js", "line_start": i + 1}),
+        )
+    }));
+    turns.push(outage());
+    turns.push(tool_turn(
+        "finish_review",
+        "p3",
+        json!({"reason": "no more"}),
+    ));
+    turns.push(MockTurn::content(["Done."]));
+    let (model, log) = sekiwake::runtime::fake_model_with_log(turns);
+    let mut cfg = outcome_config(repo, model);
+    cfg.limit_turns = 30;
+    run_review(&store, cfg).await.unwrap();
+
+    let (_, _, _, intents) = newest_run_outcome(&store);
+    assert_eq!(intents, "exhausted,blocked");
+    let prompts = format!("{:?}", log.requests());
+    assert!(prompts.contains("[exhausted]: Audit a"));
+    assert!(prompts.contains("[blocked]: Trace b"));
+    assert!(prompts.contains("neither one is covered"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn closing_the_terminal_ui_records_stopped_runs_and_returns_errors() {
+    use sekiwake::interface::close_tui_run;
+    use sekiwake::investigation::{LiveHandle, run_review_with_diff};
+
+    let (root, repo, store) = outcome_repo("outcomes-tui");
+    let data = root.join("data");
+    let start = |repo: PathBuf, model| {
+        let live = LiveHandle::default();
+        let mut cfg = outcome_config(repo, model);
+        cfg.live = Some(live.clone());
+        let run_store = store.clone();
+        let review =
+            tokio::spawn(async move { run_review_with_diff(&run_store, cfg, Vec::new()).await });
+        (live, review)
+    };
+
+    // Quitting mid-run: stopped, goal not met, with the run id and a way to see findings.
+    let slow = MockTurn::content(["Late."]).with_delay(std::time::Duration::from_secs(600));
+    let (live, review) = start(
+        repo.clone(),
+        fake_model([
+            intent_turn("p1", "Audit a", "src/a.js"),
+            MockTurn::content(["Dispatched."]),
+            slow,
+        ]),
+    );
+    while live.lock().unwrap().run_id.is_none() || newest_run_outcome(&store).3 != "running" {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let text = close_tui_run(&store, &live, review, &data).await.unwrap();
+    assert!(text.contains("Run #1 stopped"), "{text}");
+    assert!(text.contains("sekiwake --markdown-run 1"), "{text}");
+    let (status, _, goal, intents) = newest_run_outcome(&store);
+    assert_eq!(
+        (status.as_str(), goal.as_str(), intents.as_str()),
+        ("stopped", "open", "stopped")
+    );
+    let report = sekiwake::finding::to_markdown_report(&store, 1).unwrap();
+    assert!(report.contains("| Run Status | `stopped` |"), "{report}");
+    assert!(report.contains("stopped by the user"), "{report}");
+
+    // An error before planning reaches the screen, and is returned when the UI closes.
+    let (live, review) = start(root.join("missing"), fake_model(["unused".into()]));
+    while !live.lock().unwrap().done {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let shown = live.lock().unwrap().error.clone().unwrap();
+    let err = close_tui_run(&store, &live, review, &data)
+        .await
+        .unwrap_err();
+    assert_eq!(err, shown);
+
+    // A run that finished before the UI closed keeps its status.
+    let (live, review) = start(
+        repo,
+        fake_model([
+            intent_turn("p1", "Audit a", "src/a.js"),
+            MockTurn::content(["Dispatched."]),
+            MockTurn::content(["Nothing found."]),
+        ]),
+    );
+    while !live.lock().unwrap().done {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let text = close_tui_run(&store, &live, review, &data).await.unwrap();
+    assert!(text.contains("completed, 0 finding(s)"), "{text}");
+    assert_eq!(newest_run_outcome(&store).0, "completed");
     let _ = fs::remove_dir_all(&root);
 }

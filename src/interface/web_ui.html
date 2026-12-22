@@ -618,9 +618,9 @@ function renderAll() {
   const execCount = fnds.filter(f => f.proof_level === 'executed').length;
   const cacheTxt = r.cache_read_tokens === null ? 'unknown (legacy)' : `${r.cache_read_ratio.toFixed(1)}% hit`;
 
-  document.getElementById('liveDot').style.background = r.status === 'running' ? '#f2c94c' : '#3ddc97';
+  document.getElementById('liveDot').style.background = r.status === 'completed' ? '#3ddc97' : r.status === 'failed' ? '#ff5c7a' : '#f2c94c';
   document.getElementById('metricsBar').innerHTML = `
-    <div class="metric"><div class="k">Scan Status</div><div class="v"><span class="badge ${r.status==='failed'?'b-fail':'b-pass'}">${esc(r.status)}</span></div><div class="sub">${esc(r.stop_reason || r.model)}</div></div>
+    <div class="metric"><div class="k">Scan Status</div><div class="v"><span class="badge ${r.status==='completed'?'b-pass':r.status==='failed'?'b-fail':'b-medium'}">${esc(r.status)}</span></div><div class="sub">${esc(r.stop_reason || r.model)}</div></div>
     <div class="metric"><div class="k">Policy Gate (Decoupled)</div><div class="v"><span class="badge ${gate.cls}">${esc(gate.label)}</span></div><div class="sub">Recomputes live on triage</div></div>
     <div class="metric"><div class="k">Findings &amp; Proofs</div><div class="v">${activeCount} active <span style="font-size:13px;color:var(--muted)">/ ${fnds.length} total</span></div><div class="sub">${execCount} executed | ${fpCount} FP</div></div>
     <div class="metric"><div class="k">Module Coverage</div><div class="v">${cov.modules_audited} / ${cov.modules_total}</div><div class="sub">Surfaces: ${cov.entry_points_audited}/${cov.entry_points_total}</div></div>

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use strands::models::Model;
 use tokio::sync::Semaphore;
 
-use crate::investigation::repo::insert_intent;
+use crate::investigation::repo::{insert_intent, log_step_error};
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::worker::run_worker;
 use crate::investigation::{IntentTask, LiveHandle, TokenUsage, update_live};
@@ -117,10 +117,14 @@ pub(crate) async fn verify_candidates(
             "norm_key": norm_key,
         })
         .to_string();
-        let Ok(node_id) = insert_intent(store, run_id, goal_node_id, "spawns", &norm_key, &payload)
-        else {
-            continue;
-        };
+        let node_id =
+            match insert_intent(store, run_id, goal_node_id, "spawns", &norm_key, &payload) {
+                Ok(id) => id,
+                Err(err) => {
+                    log_step_error(store, run_id, goal_node_id, "verification", &err);
+                    continue;
+                }
+            };
 
         let intent = IntentTask {
             node_id,
@@ -149,6 +153,7 @@ pub(crate) async fn verify_candidates(
 
     let mut usage = TokenUsage::default();
     for h in handles {
+        // A failed worker marks its own intent blocked, and `settle_run` counts it.
         if let Ok(Ok(u)) = h.await {
             usage.add(u);
         }

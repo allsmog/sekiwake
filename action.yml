@@ -253,7 +253,9 @@ runs:
         total = len(results)
         run_id = run_props.get("run_id", "-")
         model = run_props.get("model") or os.environ.get("INPUT_MODEL") or "default"
-        status = run_props.get("status", "completed")
+        status = run_props.get("status", "unknown")
+        if status != "completed":
+            print(f"::warning::Sekiwake run status is {esc(status)}, so findings may be missing. See the step log.")
 
         summary_lines = [
             "### Sekiwake Security Review",

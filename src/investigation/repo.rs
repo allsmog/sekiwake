@@ -332,6 +332,193 @@ pub(crate) fn finish_run(
     })
 }
 
+/// How a finished run is reported: its status, and the one message the user sees
+/// when work was lost.
+pub(crate) struct RunOutcome {
+    pub status: &'static str,
+    pub message: Option<String>,
+}
+
+pub(crate) const RETRY_HINT: &str =
+    "Check the API key, model name, and provider status, then run the same command again.";
+
+/// Records that a whole step of the run failed, so `settle_run` counts it.
+pub(crate) fn log_step_error(store: &Store, run_id: i64, goal_node_id: i64, step: &str, err: &str) {
+    let _ = log_activity(
+        store,
+        run_id,
+        goal_node_id,
+        "core",
+        "step_error",
+        step,
+        "",
+        true,
+        err,
+    );
+}
+
+/// Ends a run whose workers have all returned. The status comes from the recorded
+/// work: `completed` only when nothing was lost, `failed` when work was lost and
+/// nothing usable came out, `partial` otherwise.
+pub(crate) fn settle_run(
+    store: &Store,
+    run_id: i64,
+    goal_node_id: i64,
+    stop_reason: &str,
+    usage: TokenUsage,
+) -> Result<RunOutcome, String> {
+    let (lost, nothing_worked, first_error) = store.with_conn(|conn| {
+        // A worker that died without reporting back is still marked running.
+        conn.execute(
+            "UPDATE exploration_nodes SET state = 'blocked'
+             WHERE run_id = ?1 AND kind = 'intent' AND state = 'running'",
+            [run_id],
+        )
+        .map_err(|e| format!("settle intents failed: {e}"))?;
+        let count = |sql: &str| -> Result<i64, String> {
+            conn.query_row(sql, [run_id], |r| r.get(0))
+                .map_err(|e| format!("count run work failed: {e}"))
+        };
+        let intents =
+            "SELECT COUNT(*) FROM exploration_nodes WHERE run_id = ?1 AND kind = 'intent'";
+        let blocked = count(&format!("{intents} AND state = 'blocked'"))?;
+        let unstarted = count(&format!("{intents} AND state = 'open'"))?;
+        let worked = count(&format!("{intents} AND state IN ('done','exhausted')"))?;
+        let batches = "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'sweep_batch'";
+        let swept = count(&format!("{batches} AND is_error = 0"))?;
+        let unswept = count(&format!("{batches} AND is_error = 1"))?;
+        let findings = count("SELECT COUNT(*) FROM findings WHERE run_id = ?1")?;
+
+        let mut lost = Vec::new();
+        if blocked > 0 {
+            lost.push(format!("{blocked} of {} checks failed", blocked + worked));
+        }
+        if unswept > 0 {
+            lost.push(format!(
+                "{unswept} of {} sweep batches failed",
+                unswept + swept
+            ));
+        }
+        let mut st = conn
+            .prepare(
+                "SELECT DISTINCT CASE kind WHEN 'planner_error' THEN 'planning'
+                                           WHEN 'outlier_matrix' THEN 'guard comparison'
+                                           ELSE tool END
+                 FROM activity
+                 WHERE run_id = ?1 AND is_error = 1
+                   AND kind IN ('step_error','planner_error','outlier_matrix')",
+            )
+            .map_err(|e| format!("query failed steps failed: {e}"))?;
+        let steps = st
+            .query_map([run_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("map failed steps failed: {e}"))?;
+        lost.extend(steps.flatten().map(|step| format!("{step} failed")));
+        if unstarted > 0 {
+            lost.push(format!("{unstarted} planned checks never started"));
+        }
+        let first_error: Option<String> = conn
+            .query_row(
+                "SELECT detail FROM activity
+                 WHERE run_id = ?1 AND is_error = 1
+                   AND kind IN ('worker_error','worker_stop','sweep_batch','step_error',
+                                'planner_error','outlier_matrix')
+                 ORDER BY id LIMIT 1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let nothing_worked = blocked + unswept > 0 && worked + swept + findings == 0;
+        Ok((lost, nothing_worked, first_error))
+    })?;
+
+    let limit_hit = stop_reason == "budget_exhausted";
+    if lost.is_empty() && !limit_hit {
+        finish_run(store, run_id, goal_node_id, "completed", stop_reason, usage)?;
+        return Ok(RunOutcome {
+            status: "completed",
+            message: None,
+        });
+    }
+    let mut what = lost.join(", ");
+    if let Some(err) = &first_error {
+        let short: String = err.chars().take(300).collect();
+        what.push_str(&format!(" (first error: {short})"));
+    }
+    let (status, saved_reason, message) = if nothing_worked {
+        let message = format!("run #{run_id} produced no results: {what}. {RETRY_HINT}");
+        ("failed", message.clone(), message)
+    } else {
+        let (saved_reason, why) = match (limit_hit, what.is_empty()) {
+            (true, true) => (stop_reason.to_owned(), "the limit was reached".to_owned()),
+            (true, false) => (
+                format!("{stop_reason}; {what}"),
+                format!("the limit was reached, {what}"),
+            ),
+            (false, _) => (format!("{stop_reason}; {what}"), what),
+        };
+        let next = if limit_hit {
+            "Raise the limit to cover more."
+        } else {
+            "Run the same command again to retry."
+        };
+        let message = format!(
+            "run #{run_id} is incomplete: {why}. Findings recorded so far are kept. {next}"
+        );
+        ("partial", saved_reason, message)
+    };
+    finish_run(store, run_id, goal_node_id, status, &saved_reason, usage)?;
+    Ok(RunOutcome {
+        status,
+        message: Some(message),
+    })
+}
+
+/// Closes a run that is still marked running, along with its unfinished intents.
+/// A run that already ended keeps its status, except that the real ending replaces the
+/// generic interruption `RunHeartbeat` records when it is dropped. Usage never goes down.
+pub(crate) fn close_open_run(
+    store: &Store,
+    run_id: i64,
+    status: &str,
+    stop_reason: &str,
+    usage: TokenUsage,
+) -> Result<(), String> {
+    store.with_conn(|conn| {
+        let closed = conn
+            .execute(
+                "UPDATE runs
+                 SET status = ?1, stop_reason = ?2,
+                     input_tokens = MAX(input_tokens, ?3),
+                     output_tokens = MAX(output_tokens, ?4),
+                     cache_read_tokens = MAX(COALESCE(cache_read_tokens, 0), ?5),
+                     cache_write_tokens = MAX(COALESCE(cache_write_tokens, 0), ?6),
+                     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?7 AND (status = 'running'
+                     OR (status = 'stopped' AND stop_reason = ?8))",
+                params![
+                    status,
+                    stop_reason,
+                    usage.input_tokens as i64,
+                    usage.output_tokens as i64,
+                    usage.cache_read_tokens as i64,
+                    usage.cache_write_tokens as i64,
+                    run_id,
+                    INTERRUPTED_REASON
+                ],
+            )
+            .map_err(|e| format!("close run failed: {e}"))?;
+        if closed > 0 {
+            conn.execute(
+                "UPDATE exploration_nodes SET state = 'stopped'
+                 WHERE run_id = ?1 AND kind = 'intent' AND state IN ('open','running')",
+                [run_id],
+            )
+            .map_err(|e| format!("close intents failed: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn insert_intent(
     store: &Store,
     run_id: i64,
@@ -665,13 +852,31 @@ pub(crate) fn build_graph_overview(
             // Cold-node folding: fold older settled intents beyond the 14 most recent.
             let mut intent_lines = Vec::new();
             if all_intents.len() > 14 {
-                let folded_count = all_intents.len() - 14;
+                let older = &all_intents[..all_intents.len() - 14];
+                let done = older.iter().filter(|(_, s, _, _)| s == "done").count();
                 intent_lines.push(format!(
-                    "- [cold digest] {folded_count} older settled intents folded (already completed)"
+                    "- [cold digest] {} older intents folded ({done} completed)",
+                    older.len()
                 ));
+                for (id, state, summary, scope) in older
+                    .iter()
+                    .filter(|(_, s, _, _)| s == "exhausted" || s == "blocked")
+                    .take(8)
+                {
+                    intent_lines.push(format!("- intent #{id} [{state}]: {summary} (scope: {scope})"));
+                }
             }
             for (id, state, summary, scope) in all_intents.iter().rev().take(14).rev() {
                 intent_lines.push(format!("- intent #{id} [{state}]: {summary} (scope: {scope})"));
+            }
+            if all_intents
+                .iter()
+                .any(|(_, s, _, _)| s == "exhausted" || s == "blocked")
+            {
+                intent_lines.push(
+                    "Note: [exhausted] ran out of turns and [blocked] stopped on an error, so neither one is covered. Try a narrower scope or a different angle."
+                        .to_owned(),
+                );
             }
 
             // Extract open blindspots (scoped negative observations with untested_dimensions)

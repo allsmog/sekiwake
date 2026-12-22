@@ -380,6 +380,10 @@ pub fn to_markdown_report(store: &Store, run_id: i64) -> Result<String, String> 
     let _ = writeln!(md, "| Repository | `{}` |", data.meta.repo_path);
     let _ = writeln!(md, "| Model | `{}` |", data.meta.model);
     let _ = writeln!(md, "| Run Status | `{}` |", data.meta.status);
+    if data.meta.status != "completed" && !data.meta.stop_reason.is_empty() {
+        let why = data.meta.stop_reason.replace(['|', '`', '\n'], " ");
+        let _ = writeln!(md, "| Why It Is Incomplete | `{why}` |");
+    }
     let _ = writeln!(
         md,
         "| Findings (Included) | {} ({} executed proof, {} fixed, {} stale on disk) |",

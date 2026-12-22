@@ -21,9 +21,10 @@ use crate::governance::{
     ProbeRequest, RawExchange, TwinOutput, admit_url, git_diff_changed_files, has_local_image,
 };
 use crate::investigation::{
-    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, LiveState,
-    RunBudget, RunConfig, ThreatModelMode, TwinVerifyConfig, commit_twin_proof, default_goal,
-    replay_run_twins, run_review_with_diff, verify_existing_run_live, verify_existing_run_twin,
+    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, LiveHandle,
+    LiveState, RunBudget, RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig,
+    commit_twin_proof, default_goal, replay_run_twins, run_review_with_diff, stop_run,
+    verify_existing_run_live, verify_existing_run_twin,
 };
 use crate::platform::{Store, default_data_dir};
 use crate::runtime::{DEFAULT_MODEL, build_live_model};
@@ -581,8 +582,9 @@ pub async fn run_cli() -> Result<(), String> {
                 live: None,
             };
             tokio::spawn(async move {
-                if let Err(e) = run_review_with_diff(&bg_store, cfg, diff_scope).await {
-                    eprintln!("background review error: {e}");
+                match run_review_with_diff(&bg_store, cfg, diff_scope).await {
+                    Ok(summary) => print_warning(&summary),
+                    Err(e) => eprintln!("background review error: {e}"),
                 }
             });
         }
@@ -645,13 +647,17 @@ pub async fn run_cli() -> Result<(), String> {
             twin: twin.clone(),
             live: Some(live.clone()),
         };
-        let worker =
-            tokio::spawn(async move { run_review_with_diff(&store, cfg, diff_scope).await });
-        let tui_res = tokio::task::spawn_blocking(move || run_tui(&target_name, &model_id, live))
-            .await
-            .map_err(|e| format!("tui task failed: {e}"))?;
-        worker.abort();
-        return tui_res;
+        let run_store = store.clone();
+        let review =
+            tokio::spawn(async move { run_review_with_diff(&run_store, cfg, diff_scope).await });
+        let tui_live = live.clone();
+        let tui_res =
+            tokio::task::spawn_blocking(move || run_tui(&target_name, &model_id, tui_live))
+                .await
+                .map_err(|e| format!("tui task failed: {e}"));
+        let closing = close_tui_run(&store, &live, review, &data_dir).await?;
+        println!("{closing}");
+        return tui_res?;
     }
 
     let summary = run_review_with_diff(
@@ -676,6 +682,7 @@ pub async fn run_cli() -> Result<(), String> {
         diff_scope,
     )
     .await?;
+    print_warning(&summary);
 
     if cli.sarif {
         eprintln!(
@@ -748,6 +755,51 @@ pub async fn run_cli() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn print_warning(summary: &RunSummary) {
+    if let Some(warning) = &summary.warning {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// Ends the review once the terminal UI has closed. Returns the closing message, or
+/// the error that failed the run. A run that was still going is recorded as stopped.
+pub async fn close_tui_run(
+    store: &Store,
+    live: &LiveHandle,
+    review: tokio::task::JoinHandle<Result<RunSummary, String>>,
+    data_dir: &Path,
+) -> Result<String, String> {
+    review.abort();
+    let (run_id, ending, warning) = match review.await {
+        Ok(res) => {
+            let summary = res?;
+            (summary.run_id, summary.status, summary.warning)
+        }
+        Err(join) => {
+            if join.is_panic() {
+                let msg = format!("the review crashed: {join}. Run the same command again.");
+                stop_run(store, live, Some(&msg))?;
+                return Err(msg);
+            }
+            match stop_run(store, live, None)? {
+                Some(id) => (id, "stopped".to_owned(), None),
+                None => return Ok("Stopped before the run started. Nothing was saved.".to_owned()),
+            }
+        }
+    };
+    let mut out = String::new();
+    if let Some(warning) = warning {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    let count = list_findings(store, run_id)?.len();
+    let _ = write!(
+        out,
+        "Run #{run_id} {ending}, {count} finding(s) recorded. View them with:\n  sekiwake --markdown-run {run_id} --data-dir {}",
+        data_dir.display()
+    );
+    Ok(out)
 }
 
 /// Result returned by `seed_demo_run` for CLI and integration tests.

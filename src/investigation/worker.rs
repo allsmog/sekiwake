@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use strands::hooks::BeforeToolCallEvent;
 use strands::models::Model;
-use strands::{Agent, InvokeLimits, InvokeOptions, ToolError, tools};
+use strands::{Agent, InvokeLimits, InvokeOptions, StopReason, ToolError, tools};
 
 use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::frame_untrusted;
@@ -473,6 +473,13 @@ pub(crate) async fn run_worker_with_rules(
         Ok(r) => {
             let usage = extract_usage(&r);
             let reason = r.stop_reason();
+            let final_state = match reason {
+                StopReason::EndTurn | StopReason::StopSequence => "done",
+                StopReason::Refusal
+                | StopReason::ContentFiltered
+                | StopReason::GuardrailIntervened => "blocked",
+                _ => "exhausted",
+            };
             let _ = log_activity_with_usage(
                 store,
                 run_id,
@@ -481,15 +488,10 @@ pub(crate) async fn run_worker_with_rules(
                 "worker_stop",
                 "",
                 "",
-                false,
+                final_state == "blocked",
                 &format!("{reason:?}"),
                 usage,
             );
-            let final_state = if format!("{reason:?}").contains("Limit") {
-                "exhausted"
-            } else {
-                "done"
-            };
             let _ = set_intent_state(store, intent.node_id, final_state, worker_name);
             Ok(usage)
         }
@@ -506,7 +508,7 @@ pub(crate) async fn run_worker_with_rules(
                 true,
                 &msg,
             );
-            let _ = set_intent_state(store, intent.node_id, "exhausted", worker_name);
+            let _ = set_intent_state(store, intent.node_id, "blocked", worker_name);
             Err(format!("{worker_name} (intent #{}): {msg}", intent.node_id))
         }
     }

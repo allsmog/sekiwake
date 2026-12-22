@@ -9,7 +9,9 @@ use strands::{Agent, InvokeLimits, InvokeOptions};
 use tokio::sync::Semaphore;
 
 use crate::governance::{confine_path, frame_untrusted};
-use crate::investigation::repo::{build_graph_overview, log_activity_with_usage};
+use crate::investigation::repo::{
+    build_graph_overview, log_activity, log_activity_with_usage, log_step_error,
+};
 use crate::investigation::tools_common::extract_usage;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -177,6 +179,10 @@ pub(crate) async fn run_extract_sweep(
                     let _ = mark_file_audited(&b_store, target_id, goal_node_id, fp);
                 }
             }
+            let detail = match &res {
+                Ok(_) => batch.files.join(", "),
+                Err(err) => format!("{err}; not swept: {}", batch.files.join(", ")),
+            };
             let batch_usage = res.as_ref().map(|(_, u)| *u).unwrap_or_default();
             let _ = log_activity_with_usage(
                 &b_store,
@@ -187,7 +193,7 @@ pub(crate) async fn run_extract_sweep(
                 "",
                 "",
                 res.is_err(),
-                &batch.files.join(", "),
+                &detail,
                 batch_usage,
             );
             res
@@ -198,7 +204,11 @@ pub(crate) async fn run_extract_sweep(
     let mut all_handlers: Vec<ExtractedHandler> = Vec::new();
     let mut candidates: Vec<CandidateBug> = Vec::new();
     for h in handles {
-        if let Ok(Ok((parsed, u))) = h.await {
+        let joined = h.await;
+        if let Err(err) = &joined {
+            log_step_error(store, run_id, goal_node_id, "sweep", &err.to_string());
+        }
+        if let Ok(Ok((parsed, u))) = joined {
             total_usage.add(u);
             all_handlers.extend(parsed.handlers);
             for c in parsed.candidates {
@@ -461,8 +471,22 @@ async fn run_outlier_matrix(
                 )
                 .await;
             let _ = agent.shutdown().await;
-            let Ok(agent_res) = res else {
-                return (Vec::new(), TokenUsage::default());
+            let agent_res = match res {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = log_activity(
+                        &c_store,
+                        run_id,
+                        goal_node_id,
+                        &format!("outlier-{dir}"),
+                        "outlier_matrix",
+                        "",
+                        "",
+                        true,
+                        &format!("{err}; cluster {dir}/"),
+                    );
+                    return (Vec::new(), TokenUsage::default());
+                }
             };
             let usage = extract_usage(&agent_res);
             let _ = log_activity_with_usage(

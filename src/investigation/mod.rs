@@ -27,7 +27,10 @@ use crate::finding::{FindingRecord, list_findings};
 use crate::governance::ScopedTarget;
 use crate::investigation::live_verifier::run_live_url_verification;
 use crate::investigation::planner::run_planner_round;
-use crate::investigation::repo::{RunHeartbeat, finish_run, init_run_graph};
+use crate::investigation::repo::{
+    RETRY_HINT, RunHeartbeat, close_open_run, finish_run, init_run_graph, log_step_error,
+    settle_run,
+};
 use crate::investigation::sweep::run_extract_sweep;
 use crate::investigation::threat_model::run_threat_model;
 use crate::investigation::variant::run_variant_analysis;
@@ -74,6 +77,7 @@ impl TokenUsage {
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveState {
+    pub run_id: Option<i64>,
     pub status: String,
     pub tool_calls: usize,
     pub coverage: CoverageCounts,
@@ -82,6 +86,8 @@ pub struct LiveState {
     pub usage: TokenUsage,
     pub stop_reason: String,
     pub error: Option<String>,
+    /// What an incomplete run lost, in plain words.
+    pub warning: Option<String>,
     pub done: bool,
 }
 
@@ -115,7 +121,11 @@ pub struct RunSummary {
     pub indexed_files: usize,
     pub coverage: CoverageCounts,
     pub usage: TokenUsage,
+    /// `completed` or `partial`. A failed run is returned as an error.
+    pub status: String,
     pub stop_reason: String,
+    /// What an incomplete run lost, in plain words. Show it to the user once.
+    pub warning: Option<String>,
     pub findings: Vec<FindingRecord>,
 }
 
@@ -143,6 +153,50 @@ pub async fn run_review_with_diff(
     cfg: RunConfig,
     diff_scope: Vec<String>,
 ) -> Result<RunSummary, String> {
+    let live = cfg.live.clone();
+    let mut started = None;
+    let res = review(store, cfg, diff_scope, &mut started).await;
+    if let Err(msg) = &res {
+        if let Some(run_id) = started {
+            let _ = close_open_run(store, run_id, "failed", msg, TokenUsage::default());
+        }
+        update_live(&live, |s| {
+            s.status = "failed".to_owned();
+            s.error = Some(msg.clone());
+            s.done = true;
+        });
+    }
+    res
+}
+
+/// Records the run behind `live` as stopped by the user, or as failed when it
+/// crashed. Returns its id, or `None` when no run had started. A run that already
+/// ended keeps its status.
+pub fn stop_run(
+    store: &Store,
+    live: &LiveHandle,
+    crash: Option<&str>,
+) -> Result<Option<i64>, String> {
+    let (run_id, usage) = live
+        .lock()
+        .map(|s| (s.run_id, s.usage))
+        .map_err(|_| "live state lock poisoned".to_owned())?;
+    if let Some(id) = run_id {
+        let (status, reason) = match crash {
+            Some(msg) => ("failed", msg),
+            None => ("stopped", "stopped by the user"),
+        };
+        close_open_run(store, id, status, reason, usage)?;
+    }
+    Ok(run_id)
+}
+
+async fn review(
+    store: &Store,
+    cfg: RunConfig,
+    diff_scope: Vec<String>,
+    started: &mut Option<i64>,
+) -> Result<RunSummary, String> {
     update_live(&cfg.live, |s| s.status = "indexing repository".to_owned());
     let indexed = index_repo(store, &cfg.repo_root)?;
     let normalized_diff_scope = normalize_diff_scope(&diff_scope);
@@ -157,6 +211,8 @@ pub async fn run_review_with_diff(
         cfg.limit_turns,
     )?;
     let _heartbeat = RunHeartbeat::start(store, run_id, goal_node_id);
+    *started = Some(run_id);
+    update_live(&cfg.live, |s| s.run_id = Some(run_id));
 
     let initial_cov = coverage_counts(store, indexed.target_id, run_id)?;
     update_live(&cfg.live, |s| {
@@ -226,7 +282,7 @@ pub async fn run_review_with_diff(
                 update_live(&cfg.live, |s| s.usage = total_usage);
             }
             Err(err) => {
-                eprintln!("warning: threat-model pass failed (continuing): {err}");
+                log_step_error(store, run_id, goal_node_id, "threat model", &err);
             }
         }
     }
@@ -275,18 +331,12 @@ pub async fn run_review_with_diff(
             Ok(out) => out,
             Err(msg) => {
                 if round > 1 {
-                    eprintln!(
-                        "warning: round {round} planner failed (keeping earlier findings): {msg}"
-                    );
+                    log_step_error(store, run_id, goal_node_id, "planning", &msg);
                     stop_reason = "planner_error_partial".to_owned();
                     break;
                 }
+                let msg = format!("{msg}. {RETRY_HINT}");
                 finish_run(store, run_id, goal_node_id, "failed", &msg, total_usage)?;
-                update_live(&cfg.live, |s| {
-                    s.status = "failed".to_owned();
-                    s.error = Some(msg.clone());
-                    s.done = true;
-                });
                 return Err(msg);
             }
         };
@@ -366,17 +416,10 @@ pub async fn run_review_with_diff(
         }
 
         for h in handles {
-            match h.await {
-                Ok(Ok(u)) => {
-                    total_usage.add(u);
-                    budget_tracker.record(u);
-                }
-                Ok(Err(err)) => {
-                    eprintln!("warning: worker error: {err}");
-                }
-                Err(err) => {
-                    eprintln!("warning: worker task panicked: {err}");
-                }
+            // A failed worker marks its own intent blocked, and `settle_run` counts it.
+            if let Ok(Ok(u)) = h.await {
+                total_usage.add(u);
+                budget_tracker.record(u);
             }
         }
         update_live(&cfg.live, |s| {
@@ -389,7 +432,7 @@ pub async fn run_review_with_diff(
         }
     }
 
-    if cfg.enable_sweep && budget_tracker.can_dispatch_work().is_ok() {
+    if within_limit(cfg.enable_sweep, &budget_tracker, &mut stop_reason) {
         match run_extract_sweep(
             store,
             &cfg.repo_root,
@@ -441,15 +484,21 @@ pub async fn run_review_with_diff(
                             budget_tracker.record(vu);
                             update_live(&cfg.live, |s| s.usage = total_usage);
                         }
-                        Err(err) => eprintln!("warning: sweep verifier failed: {err}"),
+                        Err(err) => {
+                            log_step_error(store, run_id, goal_node_id, "verification", &err);
+                        }
                     }
                 }
             }
-            Err(err) => eprintln!("warning: extract sweep failed: {err}"),
+            Err(err) => log_step_error(store, run_id, goal_node_id, "sweep", &err),
         }
     }
 
-    if cfg.enable_variant_analysis && budget_tracker.can_dispatch_work().is_ok() {
+    if within_limit(
+        cfg.enable_variant_analysis,
+        &budget_tracker,
+        &mut stop_reason,
+    ) {
         match run_variant_analysis(
             store,
             &cfg.repo_root,
@@ -470,12 +519,12 @@ pub async fn run_review_with_diff(
                 budget_tracker.record(vu);
                 update_live(&cfg.live, |s| s.usage = total_usage);
             }
-            Err(err) => eprintln!("warning: variant analysis failed: {err}"),
+            Err(err) => log_step_error(store, run_id, goal_node_id, "variant analysis", &err),
         }
     }
 
     if let Some(target_url) = &cfg.live_url
-        && budget_tracker.can_dispatch_work().is_ok()
+        && within_limit(true, &budget_tracker, &mut stop_reason)
     {
         let current_findings = list_findings(store, run_id)?;
         let _ = store.with_conn(|conn| {
@@ -505,12 +554,12 @@ pub async fn run_review_with_diff(
                 total_usage.add(lv.usage);
                 update_live(&cfg.live, |s| s.usage = total_usage);
             }
-            Err(err) => eprintln!("warning: live URL verification failed: {err}"),
+            Err(err) => log_step_error(store, run_id, goal_node_id, "live verification", &err),
         }
     }
 
     if let Some(twin_cfg) = &cfg.twin
-        && budget_tracker.can_dispatch_work().is_ok()
+        && within_limit(true, &budget_tracker, &mut stop_reason)
     {
         let current_findings = list_findings(store, run_id)?;
         match run_digital_twin_verification(
@@ -534,22 +583,19 @@ pub async fn run_review_with_diff(
                 total_usage.add(tv.usage);
                 update_live(&cfg.live, |s| s.usage = total_usage);
             }
-            Err(err) => eprintln!("warning: digital twin verification failed: {err}"),
+            Err(err) => log_step_error(store, run_id, goal_node_id, "twin verification", &err),
         }
     }
 
-    finish_run(
-        store,
-        run_id,
-        goal_node_id,
-        "completed",
-        &stop_reason,
-        total_usage,
-    )?;
+    let outcome = settle_run(store, run_id, goal_node_id, &stop_reason, total_usage)?;
+    if outcome.status == "failed" {
+        return Err(outcome.message.unwrap_or(stop_reason));
+    }
     let findings = list_findings(store, run_id)?;
     let coverage = coverage_counts(store, indexed.target_id, run_id)?;
     update_live(&cfg.live, |s| {
-        s.status = "completed".to_owned();
+        s.status = outcome.status.to_owned();
+        s.warning = outcome.message.clone();
         s.coverage = coverage.clone();
         s.findings = findings.clone();
         s.usage = total_usage;
@@ -562,7 +608,9 @@ pub async fn run_review_with_diff(
         indexed_files: files.len(),
         coverage,
         usage: total_usage,
+        status: outcome.status.to_owned(),
         stop_reason,
+        warning: outcome.message,
         findings,
     })
 }
@@ -573,6 +621,16 @@ pub(crate) fn update_live(live: &Option<LiveHandle>, f: impl FnOnce(&mut LiveSta
     {
         f(&mut guard);
     }
+}
+
+/// True when a wanted step may start. A step the limit cuts off is recorded as the
+/// stop reason, so the run is not reported as completed.
+fn within_limit(wanted: bool, tracker: &BudgetTracker, stop_reason: &mut String) -> bool {
+    if wanted && tracker.can_dispatch_work().is_err() {
+        *stop_reason = "budget_exhausted".to_owned();
+        return false;
+    }
+    wanted
 }
 
 fn derive_schedule(limit_turns: u64) -> (usize, u64, u64) {
