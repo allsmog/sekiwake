@@ -39,6 +39,33 @@ const KEY_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
+/// Words before `key` that make it an identifier or a lookup key, which is no secret.
+const PLAIN_KEYS: &str = "primary foreign unique composite candidate surrogate natural parent \
+    child partition sort range hash row column index cache lookup query group object map dict \
+    item node entity record field property prop attribute attr config setting header param event \
+    feature flag translation i18n locale message error label public publishable idempotency dedup \
+    dedupe norm canonical routing shard bucket registry socket websocket next last first prev start end \
+    evaluated arrow enter escape tab shift ctrl alt meta hot short press";
+
+/// Words before `keys` that make a list of them secret. Other lists hold names.
+const SECRET_KEY_LISTS: &str = "app encryption signing master service client session";
+
+/// Hosts whose incoming webhook URLs carry the secret in the path, and the path
+/// segment that comes before it.
+const WEBHOOK_HOSTS: &[(&str, &str)] = &[
+    ("hooks.slack.com", "/services"),
+    ("hooks.slack.com", "/workflows"),
+    ("hooks.slack.com", "/triggers"),
+    ("discord.com", "/webhooks"),
+    ("discordapp.com", "/webhooks"),
+    ("webhook.office.com", "/webhookb2"),
+    ("webhook.office.com", "/webhook"),
+    ("outlook.office.com", "/webhook"),
+    ("outlook.office365.com", "/webhook"),
+    ("logic.azure.com", "/workflows"),
+    ("api.powerplatform.com", "/workflows"),
+];
+
 /// True when a header, JSON key, form field, or environment name conventionally
 /// holds a credential. `tokenType` or `password_policy` only describe one.
 pub fn is_secret_name(name: &str) -> bool {
@@ -66,6 +93,18 @@ pub fn is_secret_name(name: &str) -> bool {
     if is(words.last(), describes) || is_usage_count {
         return false;
     }
+    while words
+        .last()
+        .is_some_and(|w| w.bytes().all(|c| c.is_ascii_digit()))
+    {
+        words.pop();
+    }
+    if let [.., kind, last] = words.as_slice() {
+        let named_key = last == "key" && !is(Some(kind), PLAIN_KEYS);
+        if named_key || (last == "keys" && is(Some(kind), SECRET_KEY_LISTS)) {
+            return true;
+        }
+    }
     let n = words.concat();
     [
         "password",
@@ -85,6 +124,10 @@ pub fn is_secret_name(name: &str) -> bool {
         "sessid",
         "jwt",
         "pgpass",
+        "appkey",
+        "encryptionkey",
+        "signingkey",
+        "masterkey",
     ]
     .iter()
     .any(|s| n.contains(s))
@@ -97,9 +140,12 @@ pub fn is_secret_name(name: &str) -> bool {
 
 /// Masks credential values in text before it is stored or exported: values under
 /// a secret name (JSON, header lines, form fields, assignments), URL passwords and
-/// one-time codes, bearer tokens, JWTs, PEM private keys, and published key shapes.
-/// Names, structure, and probe payloads stay, so evidence remains readable.
+/// one-time codes, webhook URLs, bearer tokens, JWTs, PEM private keys, published key
+/// shapes, and every value in text that reads like an env file. Names, structure, and
+/// probe payloads stay, so evidence remains readable.
 pub fn redact_secrets(text: &str) -> String {
+    let masked = reads_like_env_file(text).then(|| mask_env_values(text, false));
+    let text = masked.as_deref().unwrap_or(text);
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut copied, mut i) = (0usize, 0usize);
@@ -112,7 +158,9 @@ pub fn redact_secrets(text: &str) -> String {
             }
             word_span(text, start, i)
         } else if b[start..].starts_with(b"://") {
-            url_password_span(b, start + 3)
+            webhook_span(text, start + 3).or_else(|| url_password_span(b, start + 3))
+        } else if b[start..].starts_with(b":\\/\\/") {
+            webhook_span(text, start + 5)
         } else {
             None
         };
@@ -123,6 +171,71 @@ pub fn redact_secrets(text: &str) -> String {
         }
     }
     out.push_str(&text[copied..]);
+    out
+}
+
+/// True for files that hold one `NAME=value` per line, such as `.env` or `prod.env`.
+pub fn is_env_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let rest = name.strip_prefix(".env").or(name.strip_prefix(".dev.vars"));
+    name.ends_with(".env")
+        || rest.is_some_and(|r| r == "rc" || !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
+/// Lines of the file at `path` as they may be stored or reported. Any value in an env
+/// file may be a secret, whatever its name, so all of them are masked.
+pub fn redact_file_lines(path: &str, lines: &str) -> String {
+    if is_env_file(path) {
+        mask_env_values(lines, true)
+    } else {
+        lines.to_owned()
+    }
+}
+
+/// Name and position of the `=` in `NAME=value`, also when exported or commented out.
+fn env_assignment(line: &str) -> Option<(&str, usize)> {
+    let start = line.trim_start_matches(['#', ' ', '\t']);
+    let start = start.strip_prefix("export ").unwrap_or(start);
+    let (name, _) = start.split_once('=')?;
+    let at = line.len() - start.len() + name.len();
+    let name = name.trim();
+    let is_name = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|c| is_name_byte(c) || c == b'.');
+    is_name.then_some((name, at))
+}
+
+/// Three or more `UPPER_CASE=value` lines that make up most of the text.
+fn reads_like_env_file(text: &str) -> bool {
+    let (mut assigned, mut other) = (0, 0);
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match env_assignment(line) {
+            Some((name, _)) if !name.bytes().any(|c| c.is_ascii_lowercase()) => assigned += 1,
+            _ if line.trim_start().starts_with('#') => {}
+            _ => other += 1,
+        }
+    }
+    assigned >= 3 && assigned > other
+}
+
+/// Masks the value of every assignment. `whole_file` also masks lines that are neither
+/// an assignment nor a comment, because they continue a value.
+fn mask_env_values(text: &str, whole_file: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let is_plain = body.trim().is_empty() || body.trim_start().starts_with('#');
+        let keep = match env_assignment(body) {
+            Some((_, at)) if !body[at + 1..].trim().is_empty() => at + 1,
+            None if whole_file && !is_plain => 0,
+            _ => body.len(),
+        };
+        out.push_str(&body[..keep]);
+        if keep < body.len() {
+            out.push_str(MARK);
+        }
+        out.push_str(&line[body.len()..]);
+    }
     out
 }
 
@@ -213,6 +326,29 @@ fn word_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
         (in_url && one_time && b.get(end) == Some(&b'=') && to > end + 6).then_some((end + 1, to))
     };
     span.filter(|&(from, to)| !is_evidence(word, &text[from..to]))
+}
+
+/// Secret path of an incoming webhook URL whose host starts at `from`. JSON may write
+/// its slashes as `\/`.
+fn webhook_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let ends = |i: &usize| {
+        b[*i].is_ascii_whitespace()
+            || b"\"'<>`".contains(&b[*i])
+            || (b[*i] == b'\\' && b.get(i + 1) != Some(&b'/'))
+    };
+    let to = (from..b.len()).find(ends).unwrap_or(b.len());
+    let url = &text[from..to];
+    let (host, path) = url.split_at(url.find(['/', '\\', ':', '?'])?);
+    let host = host.to_ascii_lowercase();
+    WEBHOOK_HOSTS.iter().find_map(|(name, segment)| {
+        let is_host = host
+            .strip_suffix(name)
+            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+        let after = is_host.then(|| path.split_once(segment))??.1;
+        let secret = after.trim_start_matches('\\').strip_prefix('/')?;
+        (!secret.is_empty()).then_some((to - secret.len(), to))
+    })
 }
 
 /// Password part of `scheme://user:password@host`, with the authority at `from`.
@@ -436,6 +572,86 @@ mod tests {
             "Access-Control-Allow-Credentials: true",
             "fetch(u, {credentials: 'include'})",
             "http://a.example:80@internal/ sk-fading-circle-wrapper code=200 /s?code=ab",
+        ] {
+            assert_eq!(redact_secrets(same), same);
+        }
+        for name in [
+            "APP_KEY",
+            "ENCRYPTION_KEY",
+            "APP_KEYS",
+            "STRIPE_KEY",
+            "SENDGRID_KEY_2",
+            "signingKey",
+            "master-key",
+            "appkey",
+            "clientKey",
+            "AccountKey",
+            "X-Api-Key",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+            let text = format!("{name}=abc");
+            assert_eq!(redact_secrets(&text), format!("{name}=[REDACTED]"));
+        }
+        for name in [
+            "primaryKey",
+            "primary_key",
+            "FOREIGN_KEY",
+            "cacheKey",
+            "CACHE_KEY",
+            "keyCode",
+            "keyName",
+            "publicKey",
+            "PUBLIC_KEY",
+            "partitionKey",
+            "sortKey",
+            "uniqueKey",
+            "objectKey",
+            "queryKey",
+            "rowKey",
+            "hotkey",
+            "monkey",
+            "keys",
+            "key",
+            "sortKeys",
+            "foreign_keys",
+            "Idempotency-Key",
+            "Sec-WebSocket-Key",
+            "Surrogate-Key",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+        for (raw, want) in [
+            (
+                "see https://hooks.slack.com/services/T0/B0/xyz.",
+                "see https://hooks.slack.com/services/[REDACTED]",
+            ),
+            (
+                r#"{"u":"https:\/\/hooks.slack.com\/services\/T0\/B0\/xyz","n":1}"#,
+                r#"{"u":"https:\/\/hooks.slack.com\/services\/[REDACTED]","n":1}"#,
+            ),
+            (
+                "https://discord.com/api/webhooks/123/abc https://ptb.discordapp.com/api/v10/webhooks/1/a?wait=true",
+                "https://discord.com/api/webhooks/[REDACTED] https://ptb.discordapp.com/api/v10/webhooks/[REDACTED]",
+            ),
+            (
+                "https://acme.webhook.office.com/webhookb2/a@b/IncomingWebhook/c/d",
+                "https://acme.webhook.office.com/webhookb2/[REDACTED]",
+            ),
+            (
+                "https://prod-1.westus.logic.azure.com:443/workflows/a/triggers/manual/paths/invoke?sig=b",
+                "https://prod-1.westus.logic.azure.com:443/workflows/[REDACTED]",
+            ),
+            (
+                "# db\nAPP_NAME=Shop\nexport DB_HOST = db.internal\nEMPTY=\nHOOK=\"a b\"\n",
+                "# db\nAPP_NAME=[REDACTED]\nexport DB_HOST =[REDACTED]\nEMPTY=\nHOOK=[REDACTED]\n",
+            ),
+        ] {
+            assert_eq!(redact_secrets(raw), want);
+            assert_eq!(redact_secrets(want), want, "idempotent");
+        }
+        for same in [
+            "https://hooks.slack.com/docs https://discord.com/channels/1/2 https://a.example/webhooks/1",
+            "one line A=1\nand another B=2\nplain text\nmore text",
         ] {
             assert_eq!(redact_secrets(same), same);
         }

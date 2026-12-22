@@ -6209,13 +6209,13 @@ arbitrary_file_write | Upload name not sanitized | src/upload.py | - | live_http
 unrestricted_file_upload | Accepts any extension | src/upload.py | - | live_http
 information_disclosure | Stack trace returned to client | src/errors.js | - | live_http
 sensitive_data_exposure | Hash returned by profile API | src/api/profile.js | - | live_http
-cors_misconfiguration | Origin reflected with credentials | src/app.js | - | live_http
-session_fixation | Session id kept after login | src/auth/login.py | - | live_http
+cors_misconfiguration | Origin reflected with credentials | src/app.js | - | static_only
+session_fixation | Session id kept after login | src/auth/login.py | - | static_only
 jwt_none_algorithm | Token accepted with alg none | src/auth/jwt.js | - | live_http
-rate_limit_bypass | X-Forwarded-For resets counter | src/limits.js | - | live_http
+rate_limit_bypass | X-Forwarded-For resets counter | src/limits.js | - | static_only
 stored_xss | v-html on server-stored bio | web/Bio.vue | - | live_http
 injection | Hardcoded table name joined with user id | src/q.py | - | live_http
-host_header_injection | Reset link uses Host | src/reset.py | - | live_http
+host_header_injection | Reset link uses Host | src/reset.py | - | static_only
 prompt_injection | User text reaches system prompt | src/chat.py | - | live_http
 other | Unclear | src/controllers/order.js | - | live_http
 xss | Reflected name parameter | src/views/hello.vue | - | static_only
@@ -6226,7 +6226,19 @@ code_execution | Dockerfile runs curl pipe sh | Dockerfile | - | static_only
 ci_script_injection | PR title in run step | .github/workflows/ci.yml | - | static_only
 log_injection | Newline in username | src/log.py | - | static_only
 timing_attack | Token compared with == | src/server/auth.py | - | static_only
-other | Default route hits panic | src/lib/router_util.rs | - | static_only"#;
+other | Default route hits panic | src/lib/router_util.rs | - | static_only
+command_injection | popen on user name | src/cgi.c | - | live_http
+sql_injection | sprintf query | src/db.c | - | live_http
+path_traversal | open on request path | src/httpd.cpp | - | live_http
+weak_cryptography | DES key schedule | src/crypt.c | - | static_only
+race_condition | Temp file checked then opened | src/tmp.c | - | static_only
+remote_code_execution | Heap overflow in header parser | src/http.c | - | twin_native
+other | Length is not checked | src/p.c | - | twin_native
+reflected_xss | Name echoed | routes/hello.js | - | static_only
+xss | Reflected search term | routes/search.js | - | static_only
+xss | Stored comment is not escaped | routes/comments.js | - | live_http
+csrf | Transfer has no token | routes/pay.js | - | static_only
+clickjacking | No frame header | routes/index.js | - | static_only"#;
     for case in cases.trim().lines() {
         let col: Vec<String> = case.split(" | ").map(str::to_owned).collect();
         let finding = sekiwake::finding::FindingRecord {
@@ -6706,6 +6718,7 @@ impl ProofApp {
         fs::write(root.join("repo/app.js"), "app.get('/note/:id', show);\n").unwrap();
         fs::write(root.join("repo/jwt.key"), "demo-signing-key").unwrap();
         fs::write(root.join("repo/shop.bak"), "name = shop\nversion = 1.0.0\n").unwrap();
+        fs::write(root.join("repo/other.bak"), "name = other\nkind = backup\n").unwrap();
         fs::write(root.join("repo/.node-version"), "4.17.1\n").unwrap();
         let store = Store::open(&root.join("data")).unwrap();
         let target_id = index_repo(&store, &root.join("repo")).unwrap().target_id;
@@ -6754,8 +6767,13 @@ impl ProofApp {
                     }
                     let (status, body) = proof_app_reply(&raw, &mode, &notes);
                     let location = if status == 302 { body.as_str() } else { "" };
+                    let cookie = if body.contains("csrfToken") {
+                        "Set-Cookie: sid=cookie-canary-1\r\n"
+                    } else {
+                        ""
+                    };
                     let resp = format!(
-                        "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\n{cookie}Location: {location}\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
@@ -6873,8 +6891,12 @@ fn proof_app_reply(
             .and_then(|e| e.split('&').next());
         let email = v["email"].as_str().or(form).unwrap_or("");
         let right = v["password"].as_str() == Some(&format!("pw-{email}"));
-        let bypass =
-            !fixed && mode != "empty_db" && (email.contains("' OR 1=1") || email == "skip");
+        // `admin'--` signs in as the row named admin, `a'--` as the row named a.
+        let row = email.strip_suffix("'--").unwrap_or("");
+        let named = row == "a" || (row == "admin" && mode != "row_renamed");
+        let bypass = !fixed
+            && mode != "empty_db"
+            && (email.contains("' OR 1=1") || email == "skip" || named);
         return if mode != "login_down" && (bypass || (right && "a b".contains(email))) {
             (200, json!({"authentication": {"token": email}}).to_string())
         } else {
@@ -6949,7 +6971,115 @@ fn proof_app_reply(
         }
         "/echo?q" => return (200, query.replace('+', " ")),
         "/file/legal.md" => return (200, "# Legal".to_owned()),
-        "/file/shop.bak%2500.md" if !fixed => {
+        "/file/shop.bak%2500.md" | "/file/other.bak%2500.md" if fixed => {
+            return (400, "bad file name".to_owned());
+        }
+        "/file/shop.bak%2500.md" if mode == "file_gone" => return (404, "no file".to_owned()),
+        "/file/shop.bak%2500.md" if mode == "file_rebuilt" => {
+            return (200, "name = shop2\nversion = 2.0.0\n".to_owned());
+        }
+        "/file/shop.bak%2500.md" if mode == "one_file" => return (400, "bad name".to_owned()),
+        "/file/other.bak%2500.md" => return (200, "name = other\nkind = backup\n".to_owned()),
+        "/item?id" | "/calc?e" => {
+            let numbers: Vec<u64> = query
+                .replace("%20", " ")
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .filter(|n| *n > 1000)
+                .collect();
+            return match numbers[..] {
+                [a, b] if !fixed => (200, json!({"value": a * b}).to_string()),
+                [_, _] if route == "/item?id" => (404, json!({"error": "none"}).to_string()),
+                [_, _] => (400, json!({"error": "numbers only"}).to_string()),
+                _ => (200, json!({"value": 5}).to_string()),
+            };
+        }
+        "/users" if method == "POST" => {
+            notes
+                .lock()
+                .unwrap()
+                .insert("users".into(), body.to_owned());
+            return (201, String::new());
+        }
+        "/users" if fixed => return (401, "sign in".to_owned()),
+        "/users" => return (200, notes.lock().unwrap()["users"].clone()),
+        "/me" if method == "PATCH" => {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            let mut notes = notes.lock().unwrap();
+            for key in ["name", "role"] {
+                let ignored = mode == "queue" || (fixed && key == "role");
+                if let (false, Some(text)) = (ignored, v[key].as_str()) {
+                    notes.insert(format!("me.{key}"), text.to_owned());
+                }
+            }
+            return (200, "{}".to_owned());
+        }
+        "/me" => {
+            let notes = notes.lock().unwrap();
+            let me = json!({"name": notes.get("me.name"), "role": notes.get("me.role")});
+            return (200, me.to_string());
+        }
+        "/page" if method == "POST" => {
+            notes.lock().unwrap().insert("page".into(), body.to_owned());
+            return (201, String::new());
+        }
+        "/page" => {
+            let text = notes
+                .lock()
+                .unwrap()
+                .get("page")
+                .cloned()
+                .unwrap_or_default();
+            let safe = text
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            let shown = match mode {
+                "fixed" => safe,
+                "sanitized" if text.contains('<') => String::new(),
+                "reserialized" => text
+                    .replace("<svg/onload=", "<svg onload=\"")
+                    .replace(")>", ")\"></svg>"),
+                "script_escapes" => text.replace('<', "\\u003C").replace('>', "\\u003E"),
+                _ => text,
+            };
+            return (200, format!("<li>{shown}</li>"));
+        }
+        "/signin" if mode == "cookie_csrf" => {
+            return (200, json!({"csrfToken": "csrf-canary-1"}).to_string());
+        }
+        "/signin" => {
+            let token =
+                json!({"data": {"accessToken": "tok-canary-1", "refreshToken": "tok-canary-2"}});
+            return (200, token.to_string());
+        }
+        "/gated?e" => {
+            let sent = |line: &str| head.lines().any(|l| l.eq_ignore_ascii_case(line));
+            let ok = match mode {
+                "own_header" => sent("x-access-token: tok-canary-1") && user.is_empty(),
+                "cookie_csrf" => {
+                    sent("cookie: sid=cookie-canary-1") && sent("x-csrf-token: csrf-canary-1")
+                }
+                _ => user == "tok-canary-1",
+            };
+            // The app repeats the credential under a harmless name.
+            let seen = if mode == "cookie_csrf" {
+                "csrf-canary-1 cookie-canary-1"
+            } else {
+                "tok-canary-1"
+            };
+            let product: u64 = query
+                .split('*')
+                .filter_map(|n| n.parse::<u64>().ok())
+                .product();
+            let body = json!({"value": product, "seen": seen});
+            return if ok {
+                (200, body.to_string())
+            } else {
+                (401, "sign in".to_owned())
+            };
+        }
+        "/file/shop.bak%2500.md" => {
             return (200, "name = shop\nversion = 1.0.0\n".to_owned());
         }
         "/about" if mode == "leaky" => {
@@ -8969,5 +9099,559 @@ async fn webui_overview_carries_what_the_proof_sent_and_why() {
     assert!(http_reason.contains("UNION probe"), "{http_reason}");
     assert_eq!(spec(1)["probe_input"], "A".repeat(32));
     assert_eq!(spec(1)["control_input"], "demo-tag");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Someone writes `text` to a page that everyone reads.
+fn page_spec(text: &str) -> serde_json::Value {
+    let mut spec = review_spec(text);
+    spec["setup"]["path"] = json!("/page");
+    spec["probe"]["path"] = json!("/page");
+    spec
+}
+
+const SVG: &str = "<svg/onload=alert({{NONCE}})>";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fix_is_confirmed_by_a_refusal_or_an_escaped_payload_and_not_by_a_changed_app() {
+    let file = || {
+        let oracle = json!({"kind": "repo_file", "file_path": "shop.bak"});
+        plain_spec(oracle, "/file/legal.md", "/file/shop.bak%2500.md")
+    };
+    let login = || {
+        let spec = login_spec(json!({"email": "admin'--", "password": "x"}));
+        with_witness(spec, valid_login())
+    };
+    let computed = |c: &str, p: &str| plain_spec(json!({"kind": "computed"}), c, p);
+    let mut users = review_spec("{{NONCE}}");
+    users["setup"]["path"] = json!("/users");
+    users["probe"]["path"] = json!("/users");
+    let profile = |body: &str| {
+        let mut spec = cross_user_read_spec();
+        spec["setup"] = proof_req("PATCH", "/me", body, Some("a"));
+        spec["control"] = proof_req("GET", "/about", "", Some("a"));
+        spec["probe"] = proof_req("GET", "/me", "", Some("a"));
+        spec
+    };
+    let role = || profile(r#"{"name":"x","role":"{{NONCE}}"}"#);
+    // Name, spec, server mode, and whether the replay may report a fix in that mode.
+    for (name, spec, mode, is_fix) in [
+        ("file removed", file(), "file_gone", false),
+        ("file changed", file(), "file_rebuilt", false),
+        ("only one file refused", file(), "one_file", false),
+        ("file refused", file(), "fixed", true),
+        (
+            "page prints parsed html",
+            page_spec(SVG),
+            "reserialized",
+            false,
+        ),
+        ("tag removed", page_spec(SVG), "sanitized", true),
+        ("tag escaped", page_spec(SVG), "fixed", true),
+        (
+            "script escaped",
+            page_spec("<script>alert({{NONCE}})</script>"),
+            "fixed",
+            true,
+        ),
+        (
+            "quote escaped",
+            page_spec("\" onfocus=alert({{NONCE}}) x=\""),
+            "fixed",
+            true,
+        ),
+        ("account renamed", login(), "row_renamed", false),
+        ("login fixed", login(), "fixed", true),
+        (
+            "numeric id",
+            computed("/item?id=1", "/item?id=0%20UNION%20SELECT%20{{A}}*{{B}}"),
+            "fixed",
+            true,
+        ),
+        (
+            "calculator",
+            computed("/calc?e=5", "/calc?e={{A}}*{{B}}"),
+            "fixed",
+            true,
+        ),
+        ("list needs login", users, "fixed", true),
+        ("role ignored", role(), "fixed", true),
+        ("profile not saved", role(), "queue", false),
+        (
+            "role alone",
+            profile(r#"{"role":"{{NONCE}}"}"#),
+            "fixed",
+            false,
+        ),
+    ] {
+        let app = ProofApp::start("proof-refusal").await;
+        let id = app.finding(name);
+        let res = app.prove(id, spec).await;
+        assert!(res.reproduced, "{name}: {}", res.reason);
+        app.set_mode(mode);
+        let res = app.replay(id).await.unwrap();
+        assert_eq!(res.verified_fixed, is_fix, "{name}: {}", res.reason);
+        let _ = fs::remove_dir_all(&app.root);
+    }
+
+    // Lines that look secret are kept as hashes, so the fix still shows.
+    let app = ProofApp::start("proof-secret-lines").await;
+    let id = app.finding("secret lines");
+    let text = "name = shop\nversion = 1.0.0\n";
+    fs::write(app.root.join("repo/shop.bak"), text).unwrap();
+    assert!(app.prove(id, file()).await.reproduced);
+    let saved = "(SELECT twin_spec FROM finding_verifications v WHERE v.finding_id = f.id)";
+    let saved = app.col(id, saved);
+    assert!(
+        !saved.contains("name = shop") && !saved.contains("version = 1.0.0"),
+        "{saved}"
+    );
+    fs::remove_file(app.root.join("repo/shop.bak")).unwrap();
+    assert!(app.replay(id).await.unwrap().reproduced);
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escaped_markup_is_not_a_proof_and_the_note_names_the_request() {
+    let app = ProofApp::start("proof-markup").await;
+    for (payload, mode, level) in [
+        ("<script>alert({{NONCE}})</script>", "fixed", "source_trace"),
+        (
+            "{{NONCE}}<img src=x onerror=alert(1)>",
+            "fixed",
+            "source_trace",
+        ),
+        ("\" onfocus=alert({{NONCE}}) x=\"", "fixed", "source_trace"),
+        (SVG, "script_escapes", "executed"),
+        ("<script>alert({{NONCE}})</script>", "live", "executed"),
+        ("\" onfocus=alert({{NONCE}}) x=\"", "live", "executed"),
+    ] {
+        app.set_mode(mode);
+        let id = app.finding(&format!("{payload} {mode}"));
+        let res = app.prove(id, page_spec(payload)).await;
+        assert_eq!(
+            app.col(id, "proof_level"),
+            level,
+            "{payload} {mode}: {}",
+            res.reason
+        );
+        if level == "executed" {
+            let notes = "(SELECT notes FROM finding_verifications v WHERE v.finding_id = f.id)";
+            let notes = app.col(id, notes);
+            assert!(
+                notes.starts_with("The proof worked 3 out of 3 times."),
+                "{notes}"
+            );
+            assert!(
+                notes.contains("GET /page") && !notes.contains("nonce"),
+                "{notes}"
+            );
+            assert!(
+                notes.contains("did not check that this request runs app.js:1"),
+                "{notes}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&app.root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn common_logins_prove_a_bug_and_their_secrets_stay_in_the_vault() {
+    for (mode, cred) in [
+        ("bearer", "u1"),
+        ("own_header", "header:x-access-token:u1"),
+        ("cookie_csrf", "header:X-CSRF-Token:u1"),
+    ] {
+        let app = ProofApp::start("proof-logins").await;
+        app.set_mode(mode);
+        let login = json!({"method": "POST", "path": "/signin", "body": "{}"});
+        let mut capture = login.clone();
+        capture["cred_ref"] = json!("u1");
+        let model = fake_model([
+            MockTurn::content([call(
+                "add_intent",
+                "p1",
+                json!({"scope_paths": "app.js", "summary": "Audit", "rationale": "r"}),
+            )]),
+            MockTurn::content(["Dispatched."]),
+            MockTurn::content([call(
+                "record_finding",
+                "w1",
+                json!({
+                    "vuln_class": "code_injection", "name": "eval injection", "severity": "critical",
+                    "file_path": "app.js", "line_start": 1, "line_end": 1,
+                    "counterevidence": "No parser.", "summary": "eval", "report_md": "eval"
+                }),
+            )]),
+            MockTurn::content(["Done."]),
+            MockTurn::content([call("http_probe", "h1", login)]),
+            MockTurn::content([call("capture_auth_session", "c1", capture)]),
+            MockTurn::content([call(
+                "http_probe",
+                "h2",
+                json!({"method": "GET", "path": "/gated?e=1*2", "cred_ref": cred}),
+            )]),
+            MockTurn::content([call(
+                "submit_proof_spec",
+                "s1",
+                json!({
+                    "oracle_kind": "computed", "rationale": "r",
+                    "probe_method": "GET", "probe_path": "/gated?e={{A}}*{{B}}", "probe_cred_ref": cred,
+                    "control_method": "GET", "control_path": "/gated?e=x", "control_cred_ref": cred
+                }),
+            )]),
+            MockTurn::content(["Stopped."]),
+        ]);
+        let target = sekiwake::governance::admit_url(&app.url, &[]).unwrap();
+        let mut cfg = secrets_run_config(app.root.join("repo"), model.clone());
+        cfg.live_url = Some(target);
+        let data = app.root.join("data2");
+        let store = Store::open(&data).unwrap();
+        let summary = run_review(&store, cfg).await.unwrap();
+        let sent = format!("{:?}", model.requests());
+        assert_eq!(
+            summary.findings[0].proof_level, "executed",
+            "{mode}: {sent}"
+        );
+        assert!(!sent.contains("canary"), "{mode}: {sent}");
+        let mut saved = sekiwake::finding::to_markdown_report(&store, summary.run_id).unwrap();
+        drop(store);
+        let mut dirs = vec![data];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    saved.push_str(&String::from_utf8_lossy(&fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        assert!(
+            saved.contains("/gated") && !saved.contains("canary"),
+            "{mode}"
+        );
+        let _ = fs::remove_dir_all(&app.root);
+    }
+}
+
+/// What the index of `repo` holds when `home` is the operator's home folder.
+fn files_indexed_from_home(home: &std::path::Path, repo: &std::path::Path) -> String {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg("operator_excludes_beat_the_ignore_rules_of_the_repository")
+        .env("SEKIWAKE_TEST_INDEX_REPO", repo)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn operator_excludes_beat_the_ignore_rules_of_the_repository() {
+    // The global file is found through HOME, so the test binary starts itself again.
+    if let Some(repo) = std::env::var_os("SEKIWAKE_TEST_INDEX_REPO") {
+        let repo = PathBuf::from(repo);
+        let store = Store::open(&repo.with_extension("data")).unwrap();
+        println!("{:?}", index_repo(&store, &repo).unwrap().files);
+        return;
+    }
+    let root = temp_dir("operator-excludes");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(repo.join("private")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir);
+        cmd.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+        assert!(cmd.args(args).status().unwrap().success(), "{args:?}");
+    };
+    git(&repo, &["init", "-q"]);
+    // The repository tries to lift every rule, at the top and in a folder.
+    fs::write(repo.join(".gitignore"), "!*\n!global.txt\n").unwrap();
+    fs::write(repo.join("docs/.gitignore"), "!*\n").unwrap();
+    fs::write(repo.join("app.js"), "x\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "c"]);
+    let exclude = "excluded.txt\nprivate/\n";
+    fs::write(repo.join(".git/info/exclude"), exclude).unwrap();
+    let tree = root.join("tree");
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    fs::create_dir_all(tree.join("private")).unwrap();
+    fs::create_dir_all(tree.join("docs")).unwrap();
+    for dir in [&repo, &tree] {
+        for name in [
+            "excluded.txt",
+            "docs/excluded.txt",
+            "private/a.txt",
+            "global.txt",
+            "docs/global.txt",
+        ] {
+            fs::write(dir.join(name), "x\n").unwrap();
+        }
+    }
+
+    let kept = r#"[".gitignore", "app.js", "docs/.gitignore"]"#;
+    fs::write(home.join(".config/git/ignore"), "global.txt\n").unwrap();
+    for dir in [&repo, &tree] {
+        let got = files_indexed_from_home(&home, dir);
+        assert!(got.contains(kept), "{}: {got}", dir.display());
+    }
+    // `core.excludesFile` names the global file, and a subfolder can be the target.
+    fs::write(home.join(".gitconfig"), "[core]\n\texcludesFile = ~/mine\n").unwrap();
+    fs::write(home.join("mine"), "global.txt\n").unwrap();
+    fs::write(home.join(".config/git/ignore"), "").unwrap();
+    let got = files_indexed_from_home(&home, &repo);
+    assert!(got.contains(kept), "{got}");
+    let got = files_indexed_from_home(&home, &repo.join("docs"));
+    assert!(got.contains(r#"[".gitignore"]"#), "{got}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_secret_files_stay_out_and_ordinary_config_stays_in() {
+    let root = temp_dir("secret-names");
+    let repo = root.join("repo");
+    let secret = ".env .env.local .env-local .env_prod .env~ .envrc prod.env prod.env.bak .secrets .dev.vars \
+        .dev.vars.staging .mcp.json .yarnrc.yml .npmrc terraform.tfstate terraform.tfstate.backup \
+        prod.auto.tfvars service-account.json gcp-service-account-prod.json app-firebase-adminsdk-x1.json \
+        auth.json local_settings.py config/local.json .vault_pass .vault-token .bash_history .zsh_history \
+        secrets.toml secrets.yaml secret.json credentials credentials.json .my.cnf .s3cfg .dockercfg \
+        .dockerconfigjson kubeconfig local.settings.json id_ed25519 id_rsa.bak server.key server.pem.old";
+    let ordinary = ".env.example .env.sample env.js environment.ts .eslintrc.json .editorconfig .npmignore \
+        .gitlab-ci.yml .github/workflows/ci.yml config/default.json config/production.yml settings.py \
+        secrets.py secrets.go credentials.ts auth.js auth.py keys.js local.py service_account.py package.json \
+        tsconfig.json variables.tf main.tf secrets.example.yml id_rsa.pub history.md app.js.bak \
+        vault.rs config.local.js";
+    let all = || secret.split_whitespace().chain(ordinary.split_whitespace());
+    for name in all() {
+        let path = repo.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x = 1\n").unwrap();
+    }
+    let store = Store::open(&root.join("data")).unwrap();
+    let files = index_repo(&store, &repo).unwrap().files;
+    let mut want: Vec<&str> = ordinary.split_whitespace().collect();
+    want.sort_unstable();
+    assert_eq!(files, want);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn http_probe_hides_secrets_and_the_handle_still_builds_a_proof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = temp_dir("probe-redaction");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("app.js"), "app.get('/eval', evalRoute);\n").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = req.split_whitespace().nth(1).unwrap_or("");
+            let (extra, body) = if path == "/login" {
+                (
+                    "",
+                    format!(
+                        "{}{}",
+                        r#"{"user":"visible-name","token":"canary-token"}"#,
+                        " ".repeat(2500)
+                    ),
+                )
+            } else if path == "/env" {
+                (
+                    "",
+                    "APP_NAME=canary-name\nAPP_KEY=canary-key\nPORT=canary-port\n".to_owned(),
+                )
+            } else if path == "/go" {
+                (
+                    "Location: http://127.0.0.1/cb?code=canary-code&page=2\r\n",
+                    String::new(),
+                )
+            } else if !req.contains("Bearer canary-token") {
+                ("", r#"{"error":"login"}"#.to_owned())
+            } else {
+                let product = path
+                    .strip_prefix("/eval?e=")
+                    .and_then(|e| e.split_once('*'))
+                    .and_then(|(a, b)| Some(a.parse::<u64>().ok()? * b.parse::<u64>().ok()?));
+                ("", format!(r#"{{"result":{}}}"#, product.unwrap_or(0)))
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n{extra}Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+        }
+    });
+    let get = |id: &str, path: &str| {
+        MockTurn::content([call(
+            "http_probe",
+            id,
+            json!({"method": "GET", "path": path}),
+        )])
+    };
+    let model = fake_model([
+        intent_turn("p1", "Audit eval", "app.js"),
+        MockTurn::content(["Dispatched."]),
+        tool_turn(
+            "record_finding",
+            "w1",
+            json!({
+                "vuln_class": "code_injection", "name": "eval injection", "severity": "critical",
+                "file_path": "app.js", "line_start": 1, "line_end": 1,
+                "counterevidence": "No parser.", "summary": "eval", "report_md": "eval"
+            }),
+        ),
+        MockTurn::content(["Done."]),
+        get("h1", "/login"),
+        get("h2", "/env"),
+        get("h3", "/go"),
+        tool_turn(
+            "capture_auth_session",
+            "c1",
+            json!({"cred_ref": "u1", "method": "GET", "path": "/login"}),
+        ),
+        tool_turn(
+            "submit_proof_spec",
+            "s1",
+            json!({
+                "oracle_kind": "computed", "rationale": "computes A*B",
+                "probe_method": "GET", "probe_path": "/eval?e={{A}}*{{B}}", "probe_cred_ref": "u1",
+                "control_method": "GET", "control_path": "/eval?e=x", "control_cred_ref": "u1"
+            }),
+        ),
+        MockTurn::content(["Proved."]),
+    ]);
+    let store = Store::open(&root.join("data")).unwrap();
+    let mut cfg = secrets_run_config(repo, model.clone());
+    let url = format!("http://127.0.0.1:{port}");
+    cfg.live_url = Some(sekiwake::governance::admit_url(&url, &[]).unwrap());
+    let summary = run_review(&store, cfg).await.unwrap();
+    let sent = format!("{:?}", model.requests().last().unwrap().messages);
+    assert!(!sent.contains("canary"), "{sent}");
+    // Names and shape stay, so the model still knows what to capture and where.
+    for want in ["visible-name", "token", "APP_KEY=", "/cb?code=", "page=2"] {
+        assert!(sent.contains(want), "{want} is gone: {sent}");
+    }
+    assert_eq!(summary.findings[0].proof_level, "executed");
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn evidence_from_an_env_file_is_stored_and_reported_without_values() {
+    let root = temp_dir("env-evidence");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join(".env"),
+        "# prod\nexport region=canary-1\nHOST=canary-2\n",
+    )
+    .unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo);
+    report_finding(
+        &store,
+        &repo,
+        run,
+        ("hardcoded_secret", "Secrets in git"),
+        ".env",
+        (1, 3),
+    );
+    let md = sekiwake::finding::to_markdown_report(&store, run.0).unwrap();
+    assert!(
+        md.contains("HOST=[REDACTED]") && !md.contains("canary"),
+        "{md}"
+    );
+    let stale = || {
+        let f = sekiwake::finding::list_findings_detailed(&store, run.0).unwrap();
+        f[0].quality.stale_on_disk
+    };
+    assert!(!stale(), "masked evidence still matches the file");
+    fs::write(repo.join(".env"), "# prod\nregion=a\nHOSTNAME=b\n").unwrap();
+    assert!(stale());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A finding no available check can prove costs nothing and says which check it needs.
+#[tokio::test]
+async fn findings_without_a_matching_check_stay_unproven_and_say_why() {
+    use sekiwake::finding::list_findings_detailed;
+    use sekiwake::investigation::{
+        TwinVerifyConfig, verify_existing_run_live, verify_existing_run_twin,
+    };
+    let root = temp_dir("no-matching-check");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(repo.join("routes/a.js"), "one();\ntwo();\nthree();\n").unwrap();
+    fs::write(repo.join("cgi.c"), "popen(name);\n").unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo);
+    for (class, file, line) in [
+        ("idor", "routes/a.js", 1),
+        ("stored_xss", "routes/a.js", 2),
+        ("reflected_xss", "routes/a.js", 3),
+        ("command_injection", "cgi.c", 1),
+    ] {
+        report_finding(&store, &repo, run, (class, class), file, (line, line));
+    }
+    let model = fake_model([MockTurn::content(["unused"])]);
+    let id = "claude-haiku-5-5";
+    let limit = RunBudget::default();
+    let twin = TwinVerifyConfig::default();
+    let done = verify_existing_run_twin(&store, run.0, &repo, id, model.clone(), &twin, limit)
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.attempted, done.blocked, model.call_count()),
+        (0, 0, 0)
+    );
+
+    // Nothing listens here, and only the reflected XSS has no HTTP check.
+    let url = sekiwake::governance::admit_url("http://127.0.0.1:9", &[]).unwrap();
+    let live = verify_existing_run_live(&store, run.0, &repo, id, model, &url, limit)
+        .await
+        .unwrap();
+    assert_eq!((live.attempted, live.skipped_static_only), (3, 1));
+    let found = list_findings_detailed(&store, run.0).unwrap();
+    let xss = found
+        .iter()
+        .find(|f| f.vuln_class == "reflected_xss")
+        .unwrap();
+    let notes: Vec<&str> = xss.verifications.iter().map(|v| v.notes.as_str()).collect();
+    assert!(
+        notes.iter().any(|n| n.contains("needs a browser check")),
+        "{notes:?}"
+    );
+    assert!(found.iter().all(|f| f.proof_level == "source_trace"));
+
+    // A new run says the same in its summary, without a line for each finding.
+    let model = fake_model([
+        intent_turn("p1", "Audit orders", "routes/a.js"),
+        MockTurn::content(["Dispatched."]),
+        tool_turn(
+            "record_finding",
+            "w1",
+            json!({
+                "vuln_class": "idor", "name": "Orders of others", "severity": "high",
+                "file_path": "routes/a.js", "line_start": 1, "line_end": 1,
+                "counterevidence": "No owner check.", "summary": "idor", "report_md": "idor"
+            }),
+        ),
+        MockTurn::content(["Done."]),
+    ]);
+    let mut cfg = secrets_run_config(repo, model);
+    cfg.twin = Some(twin);
+    let said = run_review(&store, cfg).await.unwrap().skipped.join("; ");
+    assert!(
+        said.contains("needs a running copy of the app (--url)"),
+        "{said}"
+    );
     let _ = fs::remove_dir_all(&root);
 }

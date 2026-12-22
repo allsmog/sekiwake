@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::governance::confine_path;
+use crate::governance::{confine_path, redact_file_lines};
 use crate::platform::{Store, hex_sha256};
 use crate::surface::enclosing_scope;
 
@@ -54,7 +54,8 @@ pub(crate) fn snapshot_code_slice(
         ));
     }
 
-    let (blob_sha, blob_len) = store.put_blob(slice.as_bytes())?;
+    let stored = redact_file_lines(&norm_path, &slice);
+    let (blob_sha, blob_len) = store.put_blob(stored.as_bytes())?;
     let snap_id =
         hex_sha256(format!("{norm_path}:{start}:{end}:{blob_sha}").as_bytes())[..24].to_owned();
 

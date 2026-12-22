@@ -6,7 +6,9 @@ mod target_gate;
 
 pub use framing::{frame_untrusted, fresh_nonce};
 pub use path_gate::{confine_indexed, confine_path};
-pub use redact::{is_secret_name, redact_body, redact_json, redact_secrets};
+pub use redact::{
+    is_env_file, is_secret_name, redact_body, redact_file_lines, redact_json, redact_secrets,
+};
 pub use sandbox::{
     AdmittedSandbox, TwinOutput, TwinSpec, admit_sandbox, build_sandbox_argv, build_tar_archive,
     git_diff_changed_files, has_local_image, local_image_id, run_twin,

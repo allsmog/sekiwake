@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
+use ignore::gitignore::GitignoreBuilder;
 
+use crate::governance::is_env_file;
 use crate::platform::Store;
 use crate::surface::symbols::is_code_file;
 use crate::surface::{IndexedRepo, repo};
@@ -37,6 +39,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
     let mut oversized = 0usize;
     let mut tracked: Option<HashMap<String, u64>> = None;
     let mut kept_out: Vec<String> = Vec::new();
+    let excluded = operator_excludes(&canonical);
     let walker = WalkBuilder::new(&canonical)
         .hidden(false)
         .git_ignore(true)
@@ -45,11 +48,14 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         // A committed `.ignore` file could re-include what the operator keeps out of git.
         .ignore(false)
         .require_git(false)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if excluded(e.path(), is_dir) || e.file_name() == ".git" {
+                return false;
+            }
             let fname = e.file_name().to_string_lossy();
             // Skip hidden dot-directories (e.g. .git, .cache, .venv) while keeping .github CI workflows.
             !(is_dir && fname.starts_with('.') && fname != ".github")
@@ -131,21 +137,66 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
     })
 }
 
-/// File names that conventionally hold an operator's own secrets.
+/// Tells whether the operator's own ignore rules cover a path: `.git/info/exclude` first,
+/// then the global file. Git lets a committed `.gitignore` override both, so a hostile
+/// repository could lift them with `!*`. Here they always win.
+fn operator_excludes(repo_root: &Path) -> impl Fn(&Path, bool) -> bool + Send + Sync + 'static {
+    let (top, git_dir) =
+        find_git_dir(repo_root).unwrap_or_else(|| (repo_root.to_owned(), PathBuf::new()));
+    // A linked worktree shares the exclude file of its main repository.
+    let common = fs::read_to_string(git_dir.join("commondir"))
+        .map_or_else(|_| git_dir.clone(), |rel| git_dir.join(rel.trim()));
+    let mut exclude = GitignoreBuilder::new(&top);
+    if common.is_absolute() {
+        exclude.add(common.join("info/exclude"));
+    }
+    let exclude = exclude.build();
+    let (global, _) = GitignoreBuilder::new(&top).build_global();
+    move |path, is_dir| {
+        let own = exclude.as_ref().map(|rules| rules.matched(path, is_dir));
+        match own {
+            Ok(rule) if !rule.is_none() => rule.is_ignore(),
+            _ => global.matched(path, is_dir).is_ignore(),
+        }
+    }
+}
+
+/// File names that conventionally hold an operator's own secrets. Source files with a
+/// similar name, such as `secrets.py`, are not in the list.
 fn is_local_secret_file(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    let is = |word: &str, set: &str| set.split(' ').any(|s| s == word);
+    let rel = rel.to_ascii_lowercase();
+    let mut name = rel.rsplit('/').next().unwrap_or(&rel);
+    // An editor or a tool leaves `.env~` or `terraform.tfstate.backup` behind.
+    for suffix in ["~", ".bak", ".backup", ".old", ".orig", ".save", ".swp"] {
+        name = name.strip_suffix(suffix).unwrap_or(name);
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let is = |word: &str, set: &str| set.split_whitespace().any(|s| s == word);
+    let is_data = is(ext, "json yml yaml toml ini") || !name.contains('.');
     !is(ext, "example sample template dist defaults")
-        && (name.starts_with(".env.")
+        && (is_env_file(name)
             || is(
                 ext,
-                "env pem key p12 pfx jks keystore kdbx ppk tfstate tfvars",
+                "pem key p12 pfx jks keystore kdbx ppk ovpn tfstate tfvars",
             )
+            || (is_data && is(stem, "secret secrets credential credentials"))
+            || (ext == "json"
+                && [
+                    "service-account",
+                    "service_account",
+                    "serviceaccount",
+                    "adminsdk",
+                ]
+                .iter()
+                .any(|part| name.contains(part)))
+            || rel.ends_with("config/local.json")
             || is(
-                &name,
-                ".envrc .npmrc .pypirc .netrc .pgpass .htpasswd .git-credentials id_rsa id_dsa \
-                 id_ecdsa id_ed25519 credentials.json secrets.json secrets.yml secrets.yaml",
+                name,
+                ".secret .secrets .npmrc .yarnrc.yml .pypirc .netrc .pgpass .my.cnf .htpasswd \
+                 .git-credentials .dockercfg .dockerconfigjson .s3cfg .boto .mcp.json .vault_pass \
+                 .vault-pass .vault-token .bash_history .zsh_history .python_history .psql_history \
+                 .mysql_history id_rsa id_dsa id_ecdsa id_ed25519 kubeconfig auth.json \
+                 local_settings.py local.settings.json",
             ))
 }
 

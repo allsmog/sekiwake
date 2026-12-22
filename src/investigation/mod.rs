@@ -653,7 +653,11 @@ async fn review(
     }
     let findings = list_findings(store, run_id)?;
     let coverage = coverage_counts(store, indexed.target_id, run_id)?;
-    let skipped = skipped_work(store, run_id)?;
+    let mut skipped = skipped_work(store, run_id)?;
+    if cfg.live_url.is_some() || cfg.twin.is_some() {
+        let (url, twin) = (cfg.live_url.is_some(), cfg.twin.is_some());
+        skipped.extend(proof_router::checks_not_made(&findings, url, twin));
+    }
     update_live(&cfg.live, |s| {
         s.status = outcome.status.to_owned();
         s.warning = outcome.message.clone();

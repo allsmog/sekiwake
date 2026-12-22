@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::finding::VerificationRecord;
-use crate::governance::confine_path;
+use crate::governance::{confine_path, redact_file_lines};
 use crate::platform::hex_sha256;
 
 /// Single-source proof-strength and on-disk staleness descriptor shared across
@@ -108,8 +108,12 @@ fn check_slice_staleness(
         );
     }
     let slice = lines[start - 1..end].join("\n");
-    let current_hash = hex_sha256(slice.as_bytes());
-    if current_hash != expected_sha256 {
+    // Evidence from an env file is stored with its values masked.
+    let stored = redact_file_lines(file_path, &slice);
+    if ![slice, stored]
+        .iter()
+        .any(|s| hex_sha256(s.as_bytes()) == expected_sha256)
+    {
         (
             true,
             "source lines changed on disk since evidence was captured".to_owned(),

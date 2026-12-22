@@ -18,7 +18,7 @@ pub const DEFAULT_PROOF_REPLAYS: usize = 3;
 
 /// Deterministic, host-judged proof oracle.
 /// HTTP status code alone is NEVER an oracle; every variant checks concrete
-/// response content derived from Rust-minted fresh nonces or confined repo bytes.
+/// response content derived from Rust-minted random values or confined repo bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProofOracle {
@@ -116,12 +116,16 @@ impl ProofSpec {
         let markup = self
             .setup
             .as_ref()
-            .is_some_and(|s| markup_before(s, "{{NONCE}}").is_some());
+            .and_then(markup_of)
+            .map(|(core, _)| core);
         match &self.oracle {
             ProofOracle::Computed => {
                 "the response contained the product of two random numbers sent in the request".into()
             }
-            ProofOracle::Planted if markup => format!(
+            ProofOracle::Planted if markup.as_ref().is_some_and(|m| !m.contains('<')) => format!(
+                "text with quotes written with {writer} came back with the quotes unescaped in a response read with {reader}, which matters only inside an HTML attribute"
+            ),
+            ProofOracle::Planted if markup.is_some() => format!(
                 "HTML markup written with {writer} came back unescaped in a response read with {reader}"
             ),
             ProofOracle::Planted | ProofOracle::CrossUserWrite => {
@@ -150,6 +154,60 @@ impl ProofSpec {
         let requests = (&self.setup, &self.control, &self.probe);
         serde_json::json!([self.oracle, self.auth_sessions, self.jwt_sessions, requests])
             .to_string()
+    }
+
+    /// The login probe with the witness's account in place of the one it names, such as
+    /// `alice'--` for `admin'--`, so that renaming an account is not taken for a fix.
+    /// `None` when the probe names no account, as in `' OR 1=1--`.
+    fn login_as_witness(&self) -> Option<ProbeRequest> {
+        let witness = login_fields(&self.witness.as_ref()?.body);
+        let mut req = self.probe.clone();
+        let mut changed = false;
+        for (name, text) in login_fields(&self.probe.body) {
+            let Some((_, known)) = witness.iter().find(|(n, _)| *n == name) else {
+                continue;
+            };
+            let end = text
+                .find(['\'', '"', '\\', '`', ';', ')'])
+                .unwrap_or(text.len());
+            if end == 0 || text[..end] == **known {
+                continue;
+            }
+            let swapped = format!("{known}{}", &text[end..]);
+            req = edit_value(&req, &text, &mut |_| swapped.clone())?;
+            changed = true;
+        }
+        changed.then_some(req)
+    }
+
+    /// The probe with another repository file of the same directory and type in place of
+    /// the proved one, with the first and last lines of that file.
+    fn second_file(&self, repo_root: &Path) -> Option<(ProbeRequest, String, (String, String))> {
+        let ProofOracle::RepoFile { file_path } = &self.oracle else {
+            return None;
+        };
+        let path = Path::new(file_path);
+        let (name, ext) = (path.file_name()?.to_str()?, path.extension()?);
+        let dir = confine_path(repo_root, file_path).ok();
+        let dir = dir.as_deref().and_then(Path::parent).unwrap_or(repo_root);
+        let mut others: Vec<String> = fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|e| Path::new(&e.file_name()).extension() == Some(ext))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n != name)
+            .collect();
+        others.sort();
+        others.into_iter().find_map(|other| {
+            let known = |r: &ProbeRequest| request_carries(r, &other);
+            if known(&self.control) || self.witness.as_ref().is_some_and(known) {
+                return None;
+            }
+            let rel = path.with_file_name(&other);
+            let lines = repo_file_markers(repo_root, rel.to_str()?).ok()?;
+            let req = substitute_req(&self.probe, &[(name, &other)]);
+            (!requests_identical(&req, &self.probe)).then_some((req, other, lines))
+        })
     }
 
     fn same_request_line(&self) -> bool {
@@ -237,32 +295,37 @@ impl ProofSpec {
     }
 }
 
+/// Every non-empty string under a secret name in a JSON value, with that name.
+fn secret_strings(v: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map {
+                if is_secret_name(k)
+                    && let Some(s) = val.as_str().filter(|s| !s.is_empty())
+                {
+                    out.push((k.clone(), s.to_owned()));
+                }
+                secret_strings(val, out);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|i| secret_strings(i, out)),
+        _ => {}
+    }
+}
+
 /// Names of the sessions a response hands out: cookies and secret-named JSON strings.
 fn sessions_issued(ex: &RawExchange) -> Vec<String> {
-    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
-        match v {
-            serde_json::Value::Object(map) => {
-                for (k, val) in map {
-                    if is_secret_name(k) && val.as_str().is_some_and(|s| !s.is_empty()) {
-                        out.push(k.clone());
-                    }
-                    walk(val, out);
-                }
-            }
-            serde_json::Value::Array(items) => items.iter().for_each(|i| walk(i, out)),
-            _ => {}
-        }
+    let mut found = Vec::new();
+    if let Ok(v) = serde_json::from_str(&ex.resp_body) {
+        secret_strings(&v, &mut found);
     }
-    let mut out = Vec::new();
+    let mut out: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
     for pair in ex.set_cookies.iter().filter_map(|c| c.split(';').next()) {
         if let Some((name, value)) = pair.split_once('=')
             && !value.trim().is_empty()
         {
             out.push(format!("cookie {}", name.trim()));
         }
-    }
-    if let Ok(v) = serde_json::from_str(&ex.resp_body) {
-        walk(&v, &mut out);
     }
     out
 }
@@ -273,14 +336,196 @@ fn issues_session(probe: &RawExchange, ctrl: &RawExchange) -> bool {
     sessions_issued(probe).iter().any(|s| !known.contains(s))
 }
 
-/// Text from the start of an HTML tag up to `value` in a request, when `value` sits
-/// inside that tag.
-fn markup_before(req: &ProbeRequest, value: &str) -> Option<String> {
-    let text = percent_decode(&format!("{}\n{}", req.path, req.body), true).replace('\\', "");
-    let before = &text[..text.find(value)?];
-    let tag = &before[before.rfind('<')?..];
-    let opens = tag[1..].starts_with(|c: char| c.is_ascii_alphabetic());
-    (opens && !tag.contains('>')).then(|| tag.to_owned())
+/// Text fields of a JSON or form login body, without the password.
+fn login_fields(body: &str) -> Vec<(String, String)> {
+    let fields: Vec<(String, String)> = match serde_json::from_str(body) {
+        Ok(serde_json::Value::Object(map)) => map
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+            .collect(),
+        _ => body
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (form_name(k).0, percent_decode(v, true)))
+            .collect(),
+    };
+    fields
+        .into_iter()
+        .filter(|(k, _)| !is_password_name(k))
+        .collect()
+}
+
+/// Applies `edit` to the one decoded value of a request that contains `mark`: a JSON
+/// string, a form or query parameter, or else the whole body.
+fn edit_value(
+    req: &ProbeRequest,
+    mark: &str,
+    edit: &mut dyn FnMut(&str) -> String,
+) -> Option<ProbeRequest> {
+    use serde_json::Value;
+    fn json(v: &mut Value, mark: &str, edit: &mut dyn FnMut(&str) -> String) -> bool {
+        match v {
+            Value::String(s) if s.contains(mark) => {
+                *s = edit(s);
+                true
+            }
+            Value::Object(map) => map.values_mut().any(|v| json(v, mark, edit)),
+            Value::Array(items) => items.iter_mut().any(|v| json(v, mark, edit)),
+            _ => false,
+        }
+    }
+    fn params(text: &str, mark: &str, edit: &mut dyn FnMut(&str) -> String) -> Option<String> {
+        let is_name = |k: &str| {
+            let plain = |c: char| c.is_ascii_alphanumeric() || "_-.[]%$".contains(c);
+            !k.is_empty() && k.chars().all(plain)
+        };
+        let mut pairs: Vec<String> = text.split('&').map(str::to_owned).collect();
+        let (at, value) = pairs.iter().enumerate().find_map(|(i, pair)| {
+            let (k, v) = pair.split_once('=').filter(|(k, _)| is_name(k))?;
+            let value = percent_decode(v, true);
+            value.contains(mark).then(|| (i, (k.to_owned(), value)))
+        })?;
+        let mut encoded = String::new();
+        for b in edit(&value.1).bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~{}".contains(&b) {
+                encoded.push(char::from(b));
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        pairs[at] = format!("{}={encoded}", value.0);
+        Some(pairs.join("&"))
+    }
+    let mut out = req.clone();
+    let parsed = serde_json::from_str::<Value>(&req.body).ok();
+    // A bare string is text that happens to start and end with a quote.
+    if let Some(mut v) = parsed.filter(|v| v.is_object() || v.is_array()) {
+        if json(&mut v, mark, edit) {
+            out.body = v.to_string();
+            return Some(out);
+        }
+    } else if let Some(body) = params(&req.body, mark, edit) {
+        out.body = body;
+        return Some(out);
+    } else if req.body.contains(mark) {
+        out.body = edit(&req.body);
+        return Some(out);
+    }
+    let (path, query) = req.path.split_once('?')?;
+    out.path = format!("{path}?{}", params(query, mark, edit)?);
+    Some(out)
+}
+
+/// The part of `text` that has to come back unchanged for the markup around `mark` to be
+/// live: from the first tag to the last `>`, or all of it when quotes and an event handler
+/// break out of an attribute. `None` when `mark` is plain data, also inside an XML document.
+fn markup_core(text: &str, mark: &str) -> Option<String> {
+    let at = text.find(mark)?;
+    let opens = |i: usize| {
+        let next = text[i + 1..].chars().next();
+        next.is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!')
+    };
+    if text.trim_start().starts_with("<?xml") {
+        return None;
+    }
+    if let Some(tag) = text.match_indices('<').map(|(i, _)| i).find(|i| opens(*i)) {
+        let end = text.rfind('>').map_or(text.len(), |e| e + 1);
+        let end = if end <= tag { text.len() } else { end };
+        return Some(text[tag.min(at)..end.max(at + mark.len())].to_owned());
+    }
+    let has_handler = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\''))
+        .filter_map(|word| {
+            word.split_once('=')
+                .map(|(name, _)| name.to_ascii_lowercase())
+        })
+        .any(|name| name.len() > 3 && name.starts_with("on"));
+    (has_handler && text.contains(['"', '\''])).then(|| text.to_owned())
+}
+
+/// Markup that a setup request writes, still holding its placeholder, and the same request
+/// writing only the placeholder.
+fn markup_of(setup: &ProbeRequest) -> Option<(String, ProbeRequest)> {
+    let is_xml = |(k, v): &(String, String)| {
+        k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("xml")
+    };
+    if setup.headers.iter().any(is_xml) {
+        return None;
+    }
+    let has_number = request_carries(setup, "{{NUMBER}}");
+    let mark = if has_number {
+        "{{NUMBER}}"
+    } else {
+        "{{NONCE}}"
+    };
+    let mut core = None;
+    let plain = edit_value(setup, mark, &mut |text| {
+        core = markup_core(text, mark);
+        match &core {
+            Some(core) => text.replacen(core.as_str(), mark, 1),
+            None => text.to_owned(),
+        }
+    })?;
+    Some((core?, plain))
+}
+
+/// Text with JSON and script escapes such as `\"`, `\n`, `\u003C`, and `\x3c` resolved.
+fn unescape_script(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        let Some(kind) = rest.chars().next() else {
+            break;
+        };
+        rest = &rest[kind.len_utf8()..];
+        let digits = match kind {
+            'u' => 4,
+            'x' => 2,
+            _ => 0,
+        };
+        let code = rest.get(..digits).filter(|h| !h.is_empty());
+        if let Some(code) = code.and_then(|h| u32::from_str_radix(h, 16).ok()) {
+            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            rest = &rest[digits..];
+        } else {
+            out.push(match kind {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            });
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `body` shows `core` with its dangerous characters written as HTML entities:
+/// every `<` of a tag, or every quote when there is no tag.
+fn shows_escaped(body: &str, core: &str) -> bool {
+    const LT: char = '\u{E000}';
+    let has_tag = core.contains('<');
+    let quote = |plain: char, mark: char| if has_tag { plain } else { mark };
+    let (double, single) = (quote('"', '\u{E001}'), quote('\'', '\u{E002}'));
+    let mut text = unescape_script(body);
+    for (entities, to) in [
+        (["&lt;", "&#60;", "&#x3c;", "&#x3C;"], LT),
+        (["&gt;", "&#62;", "&#x3e;", "&#x3E;"], '>'),
+        (["&quot;", "&#34;", "&#x22;", "&#034;"], double),
+        (["&apos;", "&#39;", "&#x27;", "&#039;"], single),
+        (["&#47;", "&#x2f;", "&#x2F;", "&sol;"], '/'),
+        (["&#61;", "&#x3d;", "&#x3D;", "&equals;"], '='),
+        (["&amp;", "&#38;", "&#x26;", "&#038;"], '&'),
+    ] {
+        for entity in entities {
+            text = text.replace(entity, &to.to_string());
+        }
+    }
+    let mut want = unescape_script(core).replace('<', &LT.to_string());
+    want = want.replace('"', &double.to_string());
+    text.contains(&want.replace('\'', &single.to_string()))
 }
 
 /// Host a browser would go to for a `Location` with its own authority.
@@ -298,10 +543,12 @@ fn redirect_host(location: &str) -> Option<String> {
     Some(host.split(':').next()?.to_owned())
 }
 
-/// Credential handle behind a `cookie:<name>:<handle>` or plain reference.
+/// Credential handle behind a `cookie:<name>:<handle>`, `header:<name>:<handle>`, or plain
+/// reference.
 pub(crate) fn base_handle(raw: &str) -> &str {
     let t = raw.trim();
-    match t.strip_prefix("cookie:").and_then(|r| r.split_once(':')) {
+    let mapped = t.strip_prefix("cookie:").or(t.strip_prefix("header:"));
+    match mapped.and_then(|r| r.split_once(':')) {
         Some((_, handle)) => handle.trim(),
         None => t,
     }
@@ -471,9 +718,15 @@ pub struct ProofBaseline {
     setup: Option<ResponseShape>,
     #[serde(default)]
     witness: Option<ResponseShape>,
-    /// Lines a `repo_file` probe returned, so that editing the checkout changes nothing.
     #[serde(default)]
-    repo_markers: Option<(String, String)>,
+    probe: Option<ResponseShape>,
+    /// Hashes of the first and last line a `repo_file` probe returned, so that editing the
+    /// checkout changes nothing and no line of the file is stored.
+    #[serde(default)]
+    repo_line_hashes: Option<(String, String)>,
+    /// Whether the login probe also worked with the witness's account name.
+    #[serde(default)]
+    worked_as_witness: bool,
 }
 
 impl ProofBaseline {
@@ -482,7 +735,10 @@ impl ProofBaseline {
         matches!(
             spec.oracle,
             ProofOracle::Planted | ProofOracle::CrossUserWrite
-        ) || self.witness.is_some()
+        ) || (self.witness.is_some()
+            && (self.worked_as_witness
+                || !spec.is_password_login()
+                || spec.login_as_witness().is_none()))
             || (spec.witness.is_none() && ctrl.is_some_and(|c| spec.control_is_witness(c)))
     }
 
@@ -491,7 +747,9 @@ impl ProofBaseline {
             control: ResponseShape::of(control),
             setup: setup.map(ResponseShape::of),
             witness: None,
-            repo_markers: None,
+            probe: None,
+            repo_line_hashes: None,
+            worked_as_witness: false,
         }
     }
 }
@@ -501,6 +759,7 @@ struct Trial<'a> {
     target: &'a ScopedTarget,
     spec: &'a ProofSpec,
     vault: &'a CredentialVault,
+    repo_root: &'a Path,
     values: Minted,
 }
 
@@ -573,7 +832,8 @@ impl Trial<'_> {
         };
         let (hx, hy) = (handle(x), handle(y));
         let same = |a: &str, b: &str| {
-            self.vault.get(a).is_some() && self.vault.get(a) == self.vault.get(b)
+            self.vault.get(a).is_some_and(|h| !h.is_empty())
+                && self.vault.get(a) == self.vault.get(b)
         };
         hx == hy
             || (login(&hx).is_some() && login(&hx) == login(&hy))
@@ -634,11 +894,26 @@ impl Trial<'_> {
         match (&spec.oracle, &spec.setup) {
             (ProofOracle::Planted, Some(writer)) => {
                 let value = self.values.planted(&self.values.fill(writer));
-                if probe.resp_body.contains(value) {
-                    return None; // Shown, but escaped.
+                if let Some((core, plain)) = markup_of(writer) {
+                    return self
+                        .markup_blocker(value, &core, &plain, probe_req, probe)
+                        .await;
                 }
                 if self.same_identity(writer, probe_req) {
-                    return Some("the value written by setup is no longer shown at all".into());
+                    // Whoever has no login is now told to sign in, or the app still saves and
+                    // shows the rest of the same request.
+                    let setup_works = matches!((&base.setup, setup), (Some(then), Some(now)) if then.matches(now));
+                    let anonymous = probe_req
+                        .cred_ref
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty();
+                    let refused = anonymous && matches!(probe.status, 401 | 403) && setup_works;
+                    if refused || self.saves_other_field(base, writer, probe_req, probe).await {
+                        return None;
+                    }
+                    return Some("the value written by setup is no longer shown, and nothing else shows that writing still works; save the proof again with a second, harmless text field in the setup body that the page also shows".into());
                 }
                 let mut own = probe_req.clone();
                 own.cred_ref = writer.cred_ref.clone();
@@ -664,6 +939,91 @@ impl Trial<'_> {
             }
             _ => self.route_blocker(base, setup, ctrl, probe).await,
         }
+    }
+
+    /// `fix_blocker` for a page that showed live markup. It must now show the same markup
+    /// escaped, or drop it and still show plain text.
+    async fn markup_blocker(
+        &self,
+        value: &str,
+        core: &str,
+        plain: &ProbeRequest,
+        probe_req: &ProbeRequest,
+        probe: &RawExchange,
+    ) -> Option<String> {
+        let core = core
+            .replace("{{NONCE}}", value)
+            .replace("{{NUMBER}}", value);
+        if shows_escaped(&probe.resp_body, &core) {
+            return None;
+        }
+        if probe.resp_body.contains(value) {
+            return Some("the text still comes back with its markup changed instead of escaped; open the page and check whether it still runs".into());
+        }
+        let fresh = Minted::new();
+        let plain = fresh.fill(plain);
+        let wrote = send_probe(self.target, &plain, self.vault).await;
+        let read = send_probe(self.target, probe_req, self.vault).await;
+        match (wrote, read) {
+            (Ok(_), Ok(ex)) if ex.resp_body.contains(fresh.planted(&plain)) => None,
+            _ => Some("the page shows neither the markup nor plain text written the same way; it may be cached, full, or moderated".into()),
+        }
+    }
+
+    /// Whether another text field of the setup body is still saved and shown, while the
+    /// probe answers with the same fields as when the proof was made.
+    async fn saves_other_field(
+        &self,
+        base: &ProofBaseline,
+        writer: &ProbeRequest,
+        probe_req: &ProbeRequest,
+        probe: &RawExchange,
+    ) -> bool {
+        let Ok(serde_json::Value::Object(body)) = serde_json::from_str(&writer.body) else {
+            return false;
+        };
+        if !base.probe.as_ref().is_some_and(|then| then.matches(probe)) {
+            return false;
+        }
+        let harmless = |(name, v): &(&String, &serde_json::Value)| {
+            !is_secret_name(name)
+                && v.as_str()
+                    .is_some_and(|s| !s.is_empty() && !s.contains("{{"))
+        };
+        let mut shown = false;
+        for (name, _) in body.iter().filter(harmless).take(3) {
+            let fresh = Minted::new();
+            let mut edited = body.clone();
+            edited[name] = fresh.nonce.clone().into();
+            let mut req = fresh.fill(writer);
+            req.body = fresh
+                .fill(&ProbeRequest {
+                    body: serde_json::Value::from(edited).to_string(),
+                    ..req.clone()
+                })
+                .body;
+            let wrote = send_probe(self.target, &req, self.vault).await;
+            let read = send_probe(self.target, probe_req, self.vault).await;
+            shown = matches!((wrote, read), (Ok(_), Ok(ex)) if ex.resp_body.contains(&fresh.nonce));
+            if shown {
+                break;
+            }
+        }
+        // Put the original text back.
+        let _ = send_probe(self.target, &self.values.fill(writer), self.vault).await;
+        shown
+    }
+
+    /// Whether the login probe gets a session with the witness's account name in it.
+    async fn logs_in_as_witness(&self, ctrl: &RawExchange) -> bool {
+        let Some(mut req) = self.spec.login_as_witness() else {
+            return false;
+        };
+        if let Some(body) = salt_password(&req.body, &fresh_nonce_hex()) {
+            req.body = body;
+        }
+        let ex = send_probe(self.target, &req, self.vault).await;
+        ex.is_ok_and(|ex| (200..=299).contains(&ex.status) && issues_session(&ex, ctrl))
     }
 
     /// `fix_blocker` for oracles whose positive control is the witness or the control.
@@ -702,18 +1062,54 @@ impl Trial<'_> {
             }
         }
         let ok = (200..=299).contains(&probe.status);
+        let refused = (400..=499).contains(&probe.status);
         let like_control = ResponseShape::of(ctrl).matches(probe);
         let same = match &spec.oracle {
-            ProofOracle::RepoFile { .. } if base.repo_markers.is_none() => {
-                return Some("the expected file lines look secret and were not saved, so an edited file and a fix look the same".into());
+            ProofOracle::RepoFile { file_path } => {
+                let denied = refused && !matches!(probe.status, 404 | 410);
+                if !denied && probe.resp_body != ctrl.resp_body {
+                    return Some(format!(
+                        "the probe got HTTP {}, which can also mean that '{file_path}' was removed or changed on the server; a clear fix refuses the request, for example with HTTP 400 or 403",
+                        probe.status
+                    ));
+                }
+                if let Some((req, other, (head, tail))) = spec.second_file(self.repo_root)
+                    && let Ok(ex) = send_probe(self.target, &req, self.vault).await
+                    && ex.resp_body.contains(&head)
+                    && ex.resp_body.contains(&tail)
+                {
+                    return Some(format!(
+                        "the same request still returns the repository file '{other}'"
+                    ));
+                }
+                true
             }
-            // An injected payload that is now plain data is answered like the control.
-            ProofOracle::Computed => like_control,
-            ProofOracle::AuthBypass { .. } if spec.is_password_login() => !ok || like_control,
+            // An injected payload that is now plain data is answered like the control or
+            // refused. A database error can look like a refusal, so SQL needs a 404 for that.
+            ProofOracle::Computed => {
+                let text = format!("{} {}", spec.probe.path, spec.probe.body);
+                let is_sql = text.to_ascii_lowercase().contains("select");
+                like_control || (refused && (!is_sql || probe.status == 404))
+            }
+            ProofOracle::AuthBypass { .. } if spec.is_password_login() => {
+                if spec.login_as_witness().is_some() {
+                    if !base.worked_as_witness {
+                        return Some("the saved login names an account that may have been renamed or removed, and it did not work for the witness's account when the proof was made; save the proof again with a witness that signs in to the account named in the probe".into());
+                    }
+                    if self.logs_in_as_witness(ctrl).await {
+                        return Some(
+                            "the same login still works with the witness's account name".into(),
+                        );
+                    }
+                }
+                !ok || like_control
+            }
             ProofOracle::AuthBypass { .. } => {
                 !ok || (spec.is_forged_token() && probe.resp_body == ctrl.resp_body)
             }
-            _ => true,
+            ProofOracle::RedirectTarget | ProofOracle::Planted | ProofOracle::CrossUserWrite => {
+                true
+            }
         };
         (!same).then(|| {
             format!(
@@ -808,46 +1204,55 @@ pub fn populate_jwt_session(
     };
 
     let header = ("Authorization".to_owned(), format!("Bearer {token}"));
-    vault.replace(&step.cred_ref, vec![header]);
+    vault.replace(&step.cred_ref, vec![header], Vec::new());
     Ok(())
 }
 
-/// Extracts `Set-Cookie` and JSON auth token fields from an HTTP response into
-/// `vault` under opaque handle `cred_ref` without exposing raw secret strings.
+/// How likely a secret-named login field is the session token; lower is better, and `None`
+/// is a secret with another purpose.
+fn token_rank(name: &str) -> Option<u8> {
+    let n = name.to_ascii_lowercase().replace(['_', '-'], "");
+    let other = [
+        "csrf", "xsrf", "refresh", "reset", "password", "passwd", "pwd", "secret",
+    ];
+    match n.as_str() {
+        _ if other.iter().any(|o| n.contains(o)) => None,
+        "token" => Some(0),
+        "accesstoken" => Some(1),
+        _ if n.contains("token") || n.contains("jwt") => Some(2),
+        _ => Some(3),
+    }
+}
+
+/// Stores the cookies and secret-named JSON strings of a login response in `vault` under
+/// opaque handle `cred_ref`. Returns what was stored, by name only.
 pub fn extract_session_credentials(
     ex: &RawExchange,
     cred_ref: &str,
     vault: &mut CredentialVault,
-) -> Vec<&'static str> {
-    let mut stored = Vec::new();
-    let mut found = CredentialVault::default();
-    if !ex.set_cookies.is_empty() {
-        let cookie_pairs: Vec<&str> = ex
-            .set_cookies
-            .iter()
-            .filter_map(|c| c.split(';').next())
-            .collect();
-        if !cookie_pairs.is_empty() {
-            found.insert(cred_ref, "Cookie", cookie_pairs.join("; "));
-            stored.push("Cookie");
-        }
+) -> Vec<String> {
+    let (mut stored, mut headers, mut fields) = (Vec::new(), Vec::new(), Vec::new());
+    let pairs = ex.set_cookies.iter().filter_map(|c| c.split(';').next());
+    let cookies = pairs.collect::<Vec<_>>().join("; ");
+    if !cookies.is_empty() {
+        headers.push(("Cookie".to_owned(), cookies));
+        stored.push("Cookie".to_owned());
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ex.resp_body) {
-        let tok = v
-            .pointer("/authentication/token")
-            .or_else(|| v.get("token"))
-            .or_else(|| v.get("access_token"))
-            .and_then(|t| t.as_str());
-        if let Some(t) = tok
-            && !t.is_empty()
-        {
-            found.insert(cred_ref, "Authorization", format!("Bearer {t}"));
-            stored.push("Authorization: Bearer");
-        }
+        secret_strings(&v, &mut fields);
     }
+    // Field names go to the model, so only plain identifiers are kept.
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    fields.retain(|(name, _)| name.len() <= 40 && name.chars().all(plain));
+    let ranked = fields.iter().filter_map(|f| Some((token_rank(&f.0)?, f)));
+    if let Some((_, (name, token))) = ranked.min_by_key(|(rank, _)| *rank) {
+        headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+        stored.push(format!("Authorization: Bearer from {name}"));
+    }
+    stored.extend(fields.iter().map(|(name, _)| format!("field {name}")));
     // A new login replaces the old session as a whole; a failed one leaves it alone.
-    if let Some(entries) = found.get(cred_ref) {
-        vault.replace(cred_ref, entries.to_vec());
+    if !stored.is_empty() {
+        vault.replace(cred_ref, headers, fields);
     }
     stored
 }
@@ -958,7 +1363,7 @@ fn requests_identical(a: &ProbeRequest, b: &ProbeRequest) -> bool {
         && a.cred_ref == b.cred_ref
 }
 
-/// Pure-Rust execution and judgment of a `ProofSpec`: mints fresh nonces on
+/// Pure-Rust execution and judgment of a `ProofSpec`: mints new random values on
 /// every replay (`3/3` required for `reproduced`) so neither generic 500s nor
 /// prompt-injected responses can forge a proof.
 pub async fn execute_and_judge_proof(
@@ -1043,16 +1448,39 @@ pub(crate) fn worst_replay<T>(
         })
 }
 
+/// The form in which a line of a `repo_file` is compared and hashed.
+fn marker_line(line: &str) -> String {
+    line.trim().chars().take(64).collect()
+}
+
+/// Whether a line of `body`, or of a string in a JSON body, has this hash.
+fn has_line_hash(body: &str, hash: &str) -> bool {
+    fn strings(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::String(s) => {
+                out.push('\n');
+                out.push_str(s);
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|i| strings(i, out)),
+            _ => {}
+        }
+    }
+    let mut text = body.to_owned();
+    if let Ok(v) = serde_json::from_str(body) {
+        strings(&v, &mut text);
+    }
+    text.lines()
+        .any(|l| hex_sha256(marker_line(l).as_bytes()) == hash)
+}
+
 /// First and last lines of a repository file, which must differ to say anything.
 fn repo_file_markers(repo_root: &Path, file_path: &str) -> Result<(String, String), String> {
     let abs = confine_path(repo_root, file_path)
         .map_err(|e| format!("repo_file confinement error: {e}"))?;
     let text = fs::read_to_string(&abs)
         .map_err(|e| format!("cannot read repo_file '{file_path}': {e}"))?;
-    let mut lines = text
-        .lines()
-        .map(|l| l.trim().chars().take(64).collect::<String>())
-        .filter(|l| l.len() >= 4);
+    let mut lines = text.lines().map(marker_line).filter(|l| l.len() >= 4);
     match (lines.next(), lines.next_back()) {
         (Some(head), Some(tail)) if head != tail => Ok((head, tail)),
         _ => Err(format!(
@@ -1086,18 +1514,16 @@ async fn execute_and_judge_proof_inner(
         };
     }
 
-    // Lines that prove a file read: those of the checkout now, and those saved with the proof.
-    let mut repo_markers: Vec<(String, String)> = Vec::new();
+    // Lines that prove a file read: those of the checkout now, and hashes of those saved
+    // with the proof.
+    let mut repo_markers: Option<(String, String)> = None;
+    let saved_lines = baseline.and_then(|b| b.repo_line_hashes.clone());
     match &spec.oracle {
-        ProofOracle::RepoFile { file_path } => {
-            let saved = baseline.and_then(|b| b.repo_markers.clone());
-            match repo_file_markers(repo_root, file_path) {
-                Ok(m) => repo_markers.push(m),
-                Err(e) if saved.is_none() => return fail_result(total, &e),
-                Err(_) => {}
-            }
-            repo_markers.extend(saved);
-        }
+        ProofOracle::RepoFile { file_path } => match repo_file_markers(repo_root, file_path) {
+            Ok(m) => repo_markers = Some(m),
+            Err(e) if saved_lines.is_none() => return fail_result(total, &e),
+            Err(_) => {}
+        },
         ProofOracle::AuthBypass { expected_field } => {
             if expected_field.trim().len() < 4 {
                 return fail_result(
@@ -1130,6 +1556,7 @@ async fn execute_and_judge_proof_inner(
             target,
             spec,
             vault,
+            repo_root,
             values: Minted::new(),
         };
         let v = &run.values;
@@ -1155,7 +1582,7 @@ async fn execute_and_judge_proof_inner(
                     .as_ref()
                     .is_some_and(|s| request_carries(s, planted)) =>
             {
-                "this oracle needs a setup request that writes {{NONCE}} or {{NUMBER}}"
+                "this kind of proof needs a setup request that writes a random placeholder value"
             }
             ProofOracle::Planted | ProofOracle::CrossUserWrite
                 if request_carries(&probe_req, planted) =>
@@ -1233,17 +1660,25 @@ async fn execute_and_judge_proof_inner(
                 )
             }
             ProofOracle::Planted | ProofOracle::CrossUserWrite => {
-                // Markup counts only where it comes back as markup, not escaped.
-                let tag = setup_req.as_ref().and_then(|s| markup_before(s, planted));
-                let shown = format!("{}{planted}", tag.unwrap_or_default());
-                let unescape = |s: &str| s.replace("\\u003c", "<").replace('\\', "");
-                let p_hit = unescape(&probe_ex.resp_body).contains(&shown);
+                // Markup counts only where all of it comes back as markup, not escaped.
+                let markup = spec.setup.as_ref().and_then(markup_of);
+                let shown = markup.map_or(planted.to_owned(), |(core, _)| {
+                    core.replace("{{NONCE}}", planted)
+                        .replace("{{NUMBER}}", planted)
+                });
+                let p_hit = probe_ex.resp_body.contains(&shown)
+                    || unescape_script(&probe_ex.resp_body).contains(&unescape_script(&shown));
+                let changed = if !p_hit && probe_ex.resp_body.contains(planted) {
+                    "; the text came back with its markup escaped or changed"
+                } else {
+                    ""
+                };
                 let c_hit = ctrl_ex.resp_body.contains(planted);
                 (
                     p_hit,
                     c_hit,
                     format!(
-                        "planted value={shown}: probe_hit={p_hit} (status {}), ctrl_hit={c_hit} (status {})",
+                        "planted value={shown}: probe_hit={p_hit} (status {}), ctrl_hit={c_hit} (status {}){changed}",
                         probe_ex.status, ctrl_ex.status
                     ),
                 )
@@ -1251,9 +1686,11 @@ async fn execute_and_judge_proof_inner(
             ProofOracle::RepoFile { .. } => {
                 let hit = |ex: &RawExchange| {
                     let has = |line: &String| ex.resp_body.contains(line);
-                    repo_markers
-                        .iter()
-                        .any(|(head, tail)| has(head) && has(tail))
+                    let same = |hash: &String| has_line_hash(&ex.resp_body, hash);
+                    repo_markers.as_ref().is_some_and(|(h, t)| has(h) && has(t))
+                        || saved_lines
+                            .as_ref()
+                            .is_some_and(|(h, t)| same(h) && same(t))
                 };
                 let (p_hit, c_hit) = (hit(&probe_ex), hit(&ctrl_ex));
                 (
@@ -1319,25 +1756,39 @@ async fn execute_and_judge_proof_inner(
         } else {
             fail_reason = detail;
         }
-        observed = Some(ProofBaseline::of(setup_ex.as_ref(), &ctrl_ex));
+        let mut base = ProofBaseline::of(setup_ex.as_ref(), &ctrl_ex);
+        base.probe = Some(ResponseShape::of(&probe_ex));
+        observed = Some(base);
         last_probe = Some(probe_ex);
         last_control = Some(ctrl_ex);
     }
 
     let reproduced = passed == total;
     if reproduced && let Some(base) = observed.as_mut() {
-        base.repo_markers = repo_markers
-            .into_iter()
-            .next()
-            .filter(|(h, t)| redact_secrets(h) == *h && redact_secrets(t) == *t);
+        base.repo_line_hashes =
+            repo_markers.map(|(h, t)| (hex_sha256(h.as_bytes()), hex_sha256(t.as_bytes())));
         base.witness = record_witness(target, spec, vault, last_control.as_ref()).await;
+        if salted_login
+            && base.witness.is_some()
+            && let Some(ctrl) = &last_control
+        {
+            let values = Minted::new();
+            let run = Trial {
+                target,
+                spec,
+                vault,
+                repo_root,
+                values,
+            };
+            base.worked_as_witness = run.logs_in_as_witness(ctrl).await;
+        }
     }
     let verified_fixed = fixed_trials == total;
     let reason = if reproduced {
-        format!("executed proof verified ({passed}/{total} fresh-nonce replays passed)")
+        format!("The proof worked {passed} out of {total} times")
     } else if verified_fixed {
         format!(
-            "verified_fixed: the saved proof no longer works (0/{total} replays), while legitimate requests to the same feature still do; this checked only the saved requests, so the bug may still exist in another form"
+            "verified_fixed: the saved proof no longer works (0 out of {total} times), while legitimate requests to the same feature still do; this checked only the saved requests, so the bug may still exist in another form"
         )
     } else if fail_reason.is_empty() {
         format!("inconclusive ({passed}/{total} replays passed)")
@@ -1345,6 +1796,17 @@ async fn execute_and_judge_proof_inner(
         format!("inconclusive ({passed}/{total}): {fail_reason}")
     };
 
+    // The app may repeat a credential under a harmless name, and both are stored.
+    for ex in [&mut last_probe, &mut last_control].into_iter().flatten() {
+        let masked = vault.mask(&ex.resp_body);
+        if masked != ex.resp_body {
+            ex.resp_body_bytes = masked.clone().into_bytes();
+            ex.resp_body = masked;
+        }
+        ex.resp_head_redacted = vault.mask(&ex.resp_head_redacted);
+    }
+    let audit_log = audit_log.iter().map(|l| vault.mask(l)).collect();
+    let reason = vault.mask(&reason);
     let mut result = ProofRunResult {
         reproduced,
         verified_fixed,
@@ -1361,12 +1823,14 @@ async fn execute_and_judge_proof_inner(
         let claim = spec.claim(shown);
         result.reason = if shown {
             format!(
-                "{}. It showed that {claim}. Only a person can say whether the app intends that",
-                result.reason
+                "{}. It showed that {claim}, using {} {}. Only a person can say whether the app intends that",
+                result.reason,
+                spec.probe.method.trim().to_ascii_uppercase(),
+                redact_secrets(spec.probe.path.split('?').next().unwrap_or(""))
             )
         } else {
             format!(
-                "probe differed from its control in {passed}/{total} replays: {claim}. Static text cannot show the access was unauthorized"
+                "The probe and its control differed {passed} out of {total} times: {claim}. Static text cannot show the access was unauthorized"
             )
         };
     }
@@ -1458,6 +1922,23 @@ pub fn commit_http_proof(
 
     let notes = if result.verified_fixed && !result.reason.contains("verified_fixed") {
         format!("verified_fixed: {}", result.reason)
+    } else if shows_bug {
+        let place: String = store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(e.file_path || ':' || e.line_start, 'the reported line')
+                 FROM findings f
+                 LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
+                 LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
+                 WHERE f.id = ?1",
+                params![finding_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("cannot load finding #{finding_id}: {e}"))
+        })?;
+        format!(
+            "{}. Sekiwake did not check that this request runs {place}",
+            result.reason
+        )
     } else {
         result.reason.clone()
     };

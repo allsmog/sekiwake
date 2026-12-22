@@ -72,7 +72,7 @@ model to verify existing findings without repeating source review.
 
 Start an isolated copy of the app first. Sekiwake uses deterministic HTTP
 proof verification. Its Rust verifier compares a probe with a control and
-requires all three trials to pass, each with a fresh nonce.
+requires all three trials to pass, each with new random values.
 
 ```bash
 sekiwake ../my-app --url http://127.0.0.1:3000

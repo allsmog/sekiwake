@@ -1234,7 +1234,7 @@ pub fn seed_demo_run(data_dir: &Path) -> Result<DemoSeedResult, String> {
             verified_fixed: false,
             passed_replays: 3,
             total_replays: 3,
-            reason: "executed proof verified (3/3 fresh-nonce replays passed)".to_owned(),
+            reason: "The proof worked 3 out of 3 times".to_owned(),
             audit_log: vec![
                 "trial 1/3: computed 1019*1031=1050589: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
                 "trial 2/3: computed 1021*1033=1054693: probe_hit=true (status 200), ctrl_hit=false (status 200)".to_owned(),
