@@ -255,8 +255,10 @@ fn event_loop(app: &mut App, stop: &AtomicBool) -> Result<(), String> {
                     leave_terminal();
                     let said = run_editor(&command);
                     enter_terminal().map_err(|e| format!("cannot reopen the terminal UI: {e}"))?;
+                    // Not `clear`: it asks the terminal for the cursor and fails without an answer.
                     terminal
-                        .clear()
+                        .size()
+                        .and_then(|size| terminal.resize(size.into()))
                         .map_err(|e| format!("cannot reopen the terminal UI: {e}"))?;
                     // Ctrl-C inside the editor was meant for the editor.
                     stop.store(false, Ordering::SeqCst);

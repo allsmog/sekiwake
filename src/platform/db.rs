@@ -126,7 +126,8 @@ fn upgrade_schema(conn: &Connection) -> Result<(), String> {
     let sql = |e: rusqlite::Error| e.to_string();
     let latest = UPGRADES.len();
     let read_version = |c: &Connection| {
-        c.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .map(|v| v as usize)
             .map_err(sql)
     };
     let version = read_version(conn)?;

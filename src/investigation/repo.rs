@@ -640,7 +640,7 @@ fn insert_intent_inner(
         ) {
             // The planner model may name a node that does not exist; keep the intent anyway.
             Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {}
+                if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {}
             other => {
                 other.map_err(|e| format!("insert intent edge failed: {e}"))?;
             }

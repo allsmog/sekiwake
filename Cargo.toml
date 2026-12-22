@@ -31,12 +31,12 @@ ast-grep-language = { version = "0.51.4", default-features = false, features = [
   "tree-sitter-zig",
 ] }
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
+crossterm = "0.29"
 ignore = "0.4"
-ratatui = "0.29"
-rusqlite = { version = "0.32", features = ["bundled"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 strands = { version = "0.1.0", default-features = false, features = ["anthropic", "openai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "signal"] }
