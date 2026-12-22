@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -358,6 +358,22 @@ pub fn run_twin(
     run_docker_with_stdin(&cname, &argv, tar_bytes, spec.timeout)
 }
 
+/// Reads a child pipe to its end while the child runs, keeping the first
+/// `MAX_TWIN_OUTPUT_BYTES`. A pipe nobody reads fills up and blocks the container.
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe
+                .by_ref()
+                .take(MAX_TWIN_OUTPUT_BYTES as u64)
+                .read_to_end(&mut kept);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
+}
+
 fn run_docker_with_stdin(
     container_name: &str,
     argv: &[String],
@@ -378,6 +394,9 @@ fn run_docker_with_stdin(
             let _ = stdin.write_all(&data);
         });
     }
+
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -404,18 +423,14 @@ fn run_docker_with_stdin(
         }
     }
 
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|e| format!("failed to collect twin output: {e}"))?;
-    let trunc = |b: &[u8]| {
-        let s = String::from_utf8_lossy(&b[..b.len().min(MAX_TWIN_OUTPUT_BYTES)]);
-        s.into_owned()
-    };
     Ok(TwinOutput {
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: status.code().unwrap_or(-1),
         timed_out,
-        stdout: trunc(&output.stdout),
-        stderr: trunc(&output.stderr),
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
     })
 }
 

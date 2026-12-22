@@ -7589,3 +7589,43 @@ async fn follow_up_actions_refuse_unindexed_files_and_record_their_spend() {
     assert_eq!(notes, "login uses password=[REDACTED]");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// True when `image` can run twins here; otherwise prints a line that the test harness does not
+/// swallow, so a run without Docker images never looks like full coverage.
+fn twin_image_ready(image: &str, test: &str) -> bool {
+    use std::io::Write;
+    let ready = sekiwake::governance::has_local_image(image)
+        && sekiwake::governance::admit_sandbox(Some(image)).is_ok();
+    if !ready {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED twin checks in {test}: {image} is missing or the sandbox is unavailable"
+        );
+    }
+    ready
+}
+
+#[test]
+fn twin_output_larger_than_the_pipe_is_not_a_timeout() {
+    use sekiwake::governance::{TwinSpec, admit_sandbox, build_tar_archive, run_twin};
+    let image = "node:24-alpine";
+    if !twin_image_ready(image, "twin_output") {
+        return;
+    }
+    let (tar, _) = build_tar_archive(&std::env::temp_dir(), &[], &[("a.txt", b"a")]).unwrap();
+    let spec = TwinSpec {
+        image,
+        mem_mb: 128,
+        pids_limit: 32,
+        work_mb: 16,
+        timeout: std::time::Duration::from_secs(20),
+        inner_sh: "head -c 400000 /dev/zero | tr '\\0' a; head -c 400000 /dev/zero | tr '\\0' b >&2; exit 3",
+    };
+    let out = run_twin(&admit_sandbox(Some(image)).unwrap(), &spec, &tar).unwrap();
+    assert!(
+        !out.timed_out,
+        "output beyond the pipe looked like a timeout"
+    );
+    assert_eq!(out.exit_code, 3);
+    assert!(out.stdout.starts_with("aaaa") && out.stderr.starts_with("bbbb"));
+}
