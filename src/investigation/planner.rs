@@ -16,7 +16,7 @@ use crate::investigation::tools_common::{
     attach_activity_hooks, attach_fail_loop_guard, read_repo_slice, read_spill_slice,
     run_ast_search, run_text_search,
 };
-use crate::investigation::{IntentTask, LiveHandle, tell_user};
+use crate::investigation::{IntentTask, LiveHandle, tell_user, wait_if_paused};
 use crate::platform::Store;
 use crate::surface::{SymbolIndex, lines_read_total};
 
@@ -387,6 +387,7 @@ pub(crate) async fn run_planner_round(
     submodules: &[String],
     diff_scope: &[String],
     repo_rules: Option<&str>,
+    steering_notes: &[String],
     nonce: &str,
     live: &Option<LiveHandle>,
     run_id: i64,
@@ -417,13 +418,21 @@ pub(crate) async fn run_planner_round(
     let overview = frame_untrusted(nonce, "graph_overview", &overview);
     let diff_block = format_diff_scope_block(nonce, diff_scope);
     let rules_block = format_repo_rules_block(nonce, repo_rules);
+    let steering_block = if steering_notes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "## Operator Steering Guidance\n- {}\n\n",
+            steering_notes.join("\n- ")
+        )
+    };
     let round_hint = if round < max_rounds {
         "After dispatching intents, stop WITHOUT calling `finish_review` so workers can run first."
     } else {
         "This is the final planning round; dispatch up to 4 intents or call `finish_review` if done."
     };
     let first_prompt = format!(
-        "Planning round {round} of {max_rounds}.\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers, or call `finish_review` if no high-value surfaces remain. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
+        "{steering_block}Planning round {round} of {max_rounds}.\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers, or call `finish_review` if no high-value surfaces remain. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
     );
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {
@@ -438,7 +447,7 @@ pub(crate) async fn run_planner_round(
         ""
     };
     let retry_prompt = format!(
-        "Planning round {round} of {max_rounds} (RETRY: previous attempt dispatched 0 tool calls).\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nEmit 2 to {MAX_INTENTS_PER_ROUND} `add_intent(scope_paths, summary, rationale)` tool calls immediately{or_finish}. Do NOT write a prose plan without calling `add_intent`."
+        "{steering_block}Planning round {round} of {max_rounds} (RETRY: previous attempt dispatched 0 tool calls).\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nEmit 2 to {MAX_INTENTS_PER_ROUND} `add_intent(scope_paths, summary, rationale)` tool calls immediately{or_finish}. Do NOT write a prose plan without calling `add_intent`."
     );
 
     // If the first session dispatched nothing and did not finish (prose, a refusal, a cut-off
@@ -449,6 +458,9 @@ pub(crate) async fn run_planner_round(
         (format!("r{round}"), first_prompt),
         (format!("r{round}-retry"), retry_prompt),
     ] {
+        if !wait_if_paused(live, None).await {
+            break;
+        }
         let mut planner = Agent::builder()
             .model(model.model())
             .printer(false)
@@ -500,7 +512,11 @@ pub(crate) async fn run_planner_round(
     // Unloseable Round 1: if Haiku still returned 0 intents without calling finish_review
     // (for example, an empty completion), deterministically seed disjoint intents from
     // the top symbol-ranked primary code files so workers always run.
-    if round == 1 && intents.is_empty() && !finished.load(Ordering::SeqCst) {
+    if round == 1
+        && intents.is_empty()
+        && !finished.load(Ordering::SeqCst)
+        && wait_if_paused(live, None).await
+    {
         let top = if !diff_scope.is_empty() {
             let mut prioritized: Vec<String> = diff_scope
                 .iter()

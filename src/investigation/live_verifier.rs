@@ -529,6 +529,7 @@ pub(crate) async fn run_live_url_verification(
     goal_node_id: i64,
     target: &ScopedTarget,
     findings: &[FindingRecord],
+    initial_vault: Option<&CredentialVault>,
 ) -> Result<LiveVerifySummary, String> {
     let mut summary = LiveVerifySummary::default();
 
@@ -575,7 +576,7 @@ pub(crate) async fn run_live_url_verification(
             target: target.clone(),
             finding: f.clone(),
             nonce: nonce.to_owned(),
-            vault: Arc::new(Mutex::new(CredentialVault::default())),
+            vault: Arc::new(Mutex::new(initial_vault.cloned().unwrap_or_default())),
             session_steps: Arc::new(Mutex::new(Vec::new())),
             jwt_steps: Arc::new(Mutex::new(Vec::new())),
             probe_count: Arc::new(AtomicUsize::new(0)),

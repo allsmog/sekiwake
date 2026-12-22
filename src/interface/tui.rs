@@ -30,8 +30,8 @@ use crate::finding::{
 use crate::governance::{confine_path, pipe_to_operator_program, run_operator_program};
 use crate::investigation::{
     ActivityRow, LiveHandle, LiveState, ProofLane, ReplayOutcome, RunRow, TokenUsage,
-    classify_finding_lane, estimate_usage_cost_usd, list_runs, load_run, recent_activity,
-    replay_finding,
+    cancel_live_worker, classify_finding_lane, estimate_usage_cost_usd, list_runs, load_run,
+    pause_live, push_live_steering, recent_activity, replay_finding, resume_live,
 };
 use crate::platform::Store;
 use crate::surface::{CoverageCounts, coverage_counts};
@@ -1665,6 +1665,7 @@ enum Effect {
 enum Ask {
     Filter,
     Url,
+    Steer,
 }
 
 /// A review running in this process.
@@ -1978,6 +1979,7 @@ impl App {
             KeyCode::Char('1') => self.tab = Tab::Findings,
             KeyCode::Char('2') => self.tab = Tab::Activity,
             KeyCode::Char('3') => self.show_runs(),
+            KeyCode::Char(c @ ('p' | 's' | 'x')) if self.review_running() => self.live_key(c),
             KeyCode::Tab => match self.tab {
                 Tab::Findings => self.tab = Tab::Activity,
                 Tab::Activity => self.show_runs(),
@@ -2009,6 +2011,36 @@ impl App {
         Effect::None
     }
 
+    fn live_key(&mut self, code: char) {
+        let Some(live) = &mut self.live else { return };
+        let msg = match code {
+            'p' => {
+                live.state.paused = !live.state.paused;
+                let p = usize::from(live.state.paused);
+                [resume_live, pause_live][p](&live.handle);
+                let labels = [
+                    "Resumed the review.",
+                    "Paused the review. Press p to resume.",
+                ];
+                labels[p].to_owned()
+            }
+            's' => {
+                self.ask = Some((Ask::Steer, String::new()));
+                "Send guidance to the planner and active workers".to_owned()
+            }
+            'x' => match live.state.active_workers.first_mut() {
+                Some(w) => {
+                    w.state = "cancelling".to_owned();
+                    cancel_live_worker(&live.handle, &w.name);
+                    format!("Cancelling worker {}.", clean(&w.name))
+                }
+                None => "No active worker to cancel.".to_owned(),
+            },
+            _ => return,
+        };
+        self.say(msg);
+    }
+
     fn answer(&mut self, (ask, mut text): (Ask, String), code: KeyCode) {
         match code {
             KeyCode::Esc => {
@@ -2018,9 +2050,16 @@ impl App {
                 return;
             }
             KeyCode::Enter => {
-                if ask == Ask::Url && !text.trim().is_empty() {
-                    self.ctx.url = Some(text.trim().to_owned());
+                let t = text.trim();
+                if !t.is_empty() && ask == Ask::Url {
+                    self.ctx.url = Some(t.to_owned());
                     self.start_replay();
+                } else if !t.is_empty() && ask == Ask::Steer {
+                    if let Some(live) = &mut self.live {
+                        push_live_steering(&live.handle, t);
+                        live.state.steering_notes.push(t.to_owned());
+                    }
+                    self.say(format!("Steering note sent: {}", clean(t)));
                 }
                 return;
             }
@@ -2315,11 +2354,12 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     };
     let state = match live {
         Some(l) if !l.state.done => {
+            let pfx = ["", "[PAUSED] "][usize::from(l.state.paused)];
             let step = clean(&l.state.status);
             if step.is_empty() || step.starts_with("running") {
-                "running".to_owned()
+                format!("{pfx}running")
             } else {
-                format!("running, {step}")
+                format!("{pfx}running, {step}")
             }
         }
         Some(l) if l.state.error.is_some() => "failed".to_owned(),
@@ -2364,6 +2404,25 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     ])
 }
 
+fn live_banner(s: &LiveState) -> Option<String> {
+    let mut parts = Vec::new();
+    if s.paused {
+        parts.push("[PAUSED]".to_owned());
+    }
+    if !s.active_workers.is_empty() {
+        let mut ws = Vec::new();
+        for w in &s.active_workers {
+            ws.push(format!("{} ({})", clean(&w.name), clean(&w.state)));
+        }
+        let n = plural(ws.len(), "active worker");
+        parts.push(format!("{n}: {}", ws.join(", ")));
+    }
+    if let Some(n) = s.steering_notes.last() {
+        parts.push(format!("Steering: {}", clean(n)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
 /// Why the run on screen is not complete, in the core's words.
 fn notice(app: &App) -> Option<String> {
     if let Some(live) = app.live_here() {
@@ -2371,6 +2430,7 @@ fn notice(app: &App) -> Option<String> {
         return match (&state.error, &state.warning) {
             (Some(e), _) => Some(format!("The run failed: {}", clean(e))),
             (_, Some(w)) => Some(sentence_case(&clean(w))),
+            _ if !state.done => live_banner(state),
             _ => None,
         };
     }
@@ -2401,10 +2461,11 @@ fn footer(app: &App, width: usize) -> Vec<Line<'static>> {
             span(clean(text), PLAIN),
             span(" ", DECIDING),
         ])],
-        (Some((Ask::Url, text)), _) => {
+        (Some((ask @ (Ask::Url | Ask::Steer), text)), _) => {
+            let label = ["Steer: ", "Address: "][usize::from(*ask == Ask::Url)];
             let mut lines = wrap(&[span(app.message.clone(), PLAIN)], width);
             lines.push(Line::from(vec![
-                span("Address: ", BOLD),
+                span(label, BOLD),
                 span(clean(text), PLAIN),
                 span(" ", DECIDING),
             ]));
@@ -2441,6 +2502,7 @@ fn hints(app: &App, width: usize) -> Line<'static> {
             ]
         }
         (Some((Ask::Url, _)), ..) => vec![("enter", "replay"), ("esc", "cancel")],
+        (Some((Ask::Steer, _)), ..) => vec![("enter", "send note"), ("esc", "cancel")],
         (_, true, _) => vec![("any key", "close")],
         (_, _, Tab::Runs) => vec![("j k", "move"), ("enter", "open run"), ("1", "findings")],
         (_, _, Tab::Activity) => vec![
@@ -2483,6 +2545,10 @@ fn hints(app: &App, width: usize) -> Line<'static> {
             keys
         }
     };
+    if app.ask.is_none() && !app.help && app.review_running() {
+        let p = ["pause", "resume"][usize::from(app.live.as_ref().is_some_and(|l| l.state.paused))];
+        keys.extend([("p", p), ("s", "steer"), ("x", "stop worker")]);
+    }
     let ends: &[(&str, &str)] = if app.ask.is_some() || app.help {
         &[]
     } else {
@@ -2542,6 +2608,7 @@ fn help_page(width: usize, height: usize) -> Vec<Line<'static>> {
             "Views",
             &[
                 ("1 2 3, tab", "findings, activity, saved runs"),
+                ("p s x (live)", "pause/resume, steer, cancel worker"),
                 ("q", "quit"),
                 ("ctrl-c", "quit at once"),
             ],
@@ -3224,6 +3291,29 @@ mod tests {
         press(&mut app, "c");
         has(&screen(&mut app, 140, 30), &["Marked #1 confirmed"]);
         assert_eq!(press(&mut app, "q"), Effect::Quit);
+        let mut st = LiveState {
+            status: "round 1/2".into(),
+            ..LiveState::default()
+        };
+        st.active_workers.push(crate::investigation::ActiveWorker {
+            name: "w1".into(),
+            intent_id: 7,
+            summary: "Audit".into(),
+            state: "running".into(),
+        });
+        let mut ctl = live_app(&store, st);
+        let s0 = screen(&mut ctl, 140, 30);
+        has(&s0, &["1 active worker: w1 (running)"]);
+        press(&mut ctl, "p");
+        let s1 = screen(&mut ctl, 140, 30);
+        has(&s1, &["[PAUSED]", "Paused the review"]);
+        press(&mut ctl, "pscheck auth.js\nx");
+        let s2 = screen(&mut ctl, 140, 30);
+        has(&s2, &["Steering: check auth.js", "Cancelling worker w1"]);
+        let h = ctl.live.as_ref().unwrap().handle.lock().unwrap();
+        assert!(
+            !h.paused && h.pending_steering == ["check auth.js"] && h.cancelled_workers == ["w1"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

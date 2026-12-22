@@ -3,18 +3,18 @@
 Dates are targets for part-time work, and each row has a concrete check that
 says when it is done.
 
-| Milestone | Scope | Done when |
-|---|---|---|
-| 0 | Stack decisions and a single-file baseline hunter | A baseline run on OWASP Juice Shop is scored and recorded below |
-| 1 | `sekiwake <repo>` end to end: key check, one run, structured findings | In an empty home directory with one key, the README's first command shows a finding |
-| 2 | Full model/tool call trace, structured findings with SHA-256 evidence, surface coverage tracking | Any finding can be traced back to the exact tool calls and code slices that produced it |
-| 3 | Parallel hunters, PASTA threat model, sweep + variant analysis, live `--url` and offline `--twin` proof verification | More than 3 of 8 Juice Shop flaws with executed proof, zero false proofs |
-| 4 | Review states (`open`, `confirmed`, `false_positive`, `fixed`), deduplication, SARIF 2.1.0, `--ui` workbench, tag `v0.1.0` | Someone else installs `v0.1.0` from the README without help |
-| 5 | Saved model profiles with failover and health, provider-matched spend analytics, one install command | Reported spend matches the provider's own usage report |
-| 6 to 7 | Real-world runs on authorized open-source projects, prompt fixes from real failures, context caps | One real, reportable bug with a complete executed evidence trail |
-| 8 | Live view of each active worker with steer and stop, explicit host allowlist for authorized non-loopback targets | A running review can be redirected without restarting it |
-| 9 | Large repositories: hierarchical summaries and list caps so million-line monorepos complete cleanly | A run on a large monorepo finishes inside its limit |
-| 10 to 11 | Per-target test accounts, operator pause prompts, report export | Production release readiness |
+| Milestone | Scope | Done when | Status |
+|---|---|---|---|
+| 0 | Stack decisions and a single-file baseline hunter | A baseline run on OWASP Juice Shop is scored and recorded below | Done |
+| 1 | `sekiwake <repo>` end to end: key check, one run, structured findings | In an empty home directory with one key, the README's first command shows a finding | Done (`v0.1.0`) |
+| 2 | Full model/tool call trace, structured findings with SHA-256 evidence, surface coverage tracking | Any finding can be traced back to the exact tool calls and code slices that produced it | Done (`v0.1.0`) |
+| 3 | Parallel hunters, PASTA threat model, sweep + variant analysis, live `--url` and offline `--twin` proof verification | More than 3 of 8 Juice Shop flaws with executed proof, zero false proofs | Done (`v0.1.0+`) |
+| 4 | Review states (`open`, `confirmed`, `false_positive`, `fixed`), deduplication, SARIF 2.1.0, `--ui` workbench, tag `v0.1.0` | Someone else installs `v0.1.0` from the README without help | Done (`v0.1.0` to `v0.3.0`) |
+| 5 | Saved model profiles with failover and health, provider-matched spend analytics, one install command | Reported spend matches the provider's own usage report | Shipped in `v0.4.0` (`config.toml`, `--profile`, failover, `sekiwake check` health, OpenAI + custom pricing, `install.sh` + Homebrew + Windows + SBOM) |
+| 6 to 7 | Real-world runs on authorized open-source projects, prompt fixes from real failures, context caps | One real, reportable bug with a complete executed evidence trail | In progress (real-world gate open) |
+| 8 | Live view of each active worker with steer and stop, explicit host allowlist for authorized non-loopback targets | A running review can be redirected without restarting it | Shipped in `v0.4.0` (TUI + Web UI live steering, `--allow-host` HTTPS with pinned IP) |
+| 9 | Large repositories: hierarchical summaries and list caps so million-line monorepos complete cleanly | A run on a large monorepo finishes inside its limit | Planned |
+| 10 to 11 | Per-target test accounts, operator pause prompts, report export | Production release readiness | In progress (`sekiwake auth-profile`, pause/steer, Markdown/HTML/SARIF export, `--fail-on`, active MCP tools shipped in `v0.4.0`) |
 
 ## Stop points
 

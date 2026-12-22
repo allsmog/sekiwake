@@ -36,15 +36,19 @@ impl Store {
         // Several processes can share this database. Taking the write lock when a transaction
         // begins makes it wait its turn instead of failing at its first write.
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| format!("cannot set busy_timeout on {}: {e}", db_path.display()))?;
         upgrade_schema(&conn).map_err(|e| {
             format!(
                 "cannot upgrade database {}: {e}. It was left unchanged; pass --data-dir to use another folder",
                 db_path.display()
             )
         })?;
+        restrict_to_owner(&db_path);
         if let Err(e) = settle_dead_runs(&conn) {
             eprintln!("warning: could not mark interrupted runs as stopped: {e}");
         }
+        restrict_to_owner(&db_path);
         let blob_root = data_dir.join("blobs");
         let spill_root = data_dir.join("spill");
         for dir in [&blob_root, &spill_root] {
@@ -119,8 +123,8 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.recursive(true).create(dir)
 }
 
-/// The database holds findings and proof logins, so only its owner may read it. SQLite gives
-/// its WAL files the same mode. A file system without modes is left alone.
+/// The database holds findings and proof logins, so only its owner may read it,
+/// including any SQLite WAL/SHM sidecar files. A file system without modes is left alone.
 fn restrict_to_owner(db_path: &Path) {
     #[cfg(unix)]
     {
@@ -131,6 +135,14 @@ fn restrict_to_owner(db_path: &Path) {
             .mode(0o600)
             .open(db_path);
         let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if fs::symlink_metadata(&sidecar_path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
     #[cfg(not(unix))]
     let _ = db_path;

@@ -2,6 +2,75 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
+## v0.4.0 (unreleased)
+
+Model profiles with local OpenAI-compatible endpoints and explicit failover,
+allowlisted HTTPS staging verification with encrypted auth profiles, live run
+steering, active MCP tools, CI severity gates, and Windows/Homebrew/SBOM
+release packaging, plus the v0.3.1 security hardening fixes.
+
+### Security hardening (v0.3.1 fixes)
+- **Proof file confinement:** `RepoFile`, `second_file`, and `populate_jwt_session`
+  only read non-symlink indexed repository files, blocking `.env`, `.git/`, and
+  ignored files even inside the target directory.
+- **CodeQL private staging:** Local CodeQL databases stage only indexed source
+  files in owner-only (`0o700`) temporary directories instead of passing the
+  raw repository root.
+- **Target gate and framing hardening:** Outbound HTTP probes reject framing
+  and host header overrides (`Host`, `Content-Length`, `Transfer-Encoding`,
+  `Connection`, `Proxy-Connection`, `TE`), deny link-local, CGNAT, ULA, NAT64,
+  IPv4-mapped, and metadata IPs, and untrusted-data framing neutralizes
+  tab/newline/CR tag variants.
+- **Web workbench and SQLite hardening:** `sekiwake ui` requires a per-launch
+  `X-Sekiwake-Token` session token plus origin checks on mutating requests,
+  caps `/btw` side questions at 8 turns, and delegates Markdown/HTML report
+  generation to the core report engine. SQLite enables `busy_timeout = 5000`
+  and applies `0o600` permissions to `-wal` and `-shm` sidecar files on Unix.
+
+### Model profiles, local models, and pricing
+- Added `~/.sekiwake/config.toml` (`SEKIWAKE_CONFIG` override) and `--profile <NAME>`
+  supporting Anthropic, OpenAI, and OpenAI-compatible local endpoints (such as
+  keyless loopback Ollama), operator-configured `fallback` chains for transient
+  errors, and custom per-million-token pricing.
+- Added built-in pricing for current OpenAI models so `--max-cost` works across
+  Anthropic, OpenAI, and custom-priced profiles.
+- Updated `sekiwake check` to display configured model profile health, Digital
+  Twin GHCR/local-fallback readiness, and saved auth profile counts.
+
+### Staging verification and encrypted auth profiles
+- Added repeatable `--allow-host <HOST>` on review, `verify`, `replay`,
+  `open`, and `ui` to permit authorized non-loopback and `https://` targets
+  with pinned resolved socket addresses and verified `rustls` TLS/SNI.
+- Added `sekiwake auth-profile set|list|delete` and `--auth-profile <NAME>` to
+  store role headers and cookies encrypted at rest with AES-256-GCM (optional
+  `SEKIWAKE_AUTH_PASSPHRASE` PBKDF2-HMAC-SHA256; without it the key is a file
+  beside the profiles) and preload them into the
+  opaque credential vault.
+
+### Live steering and active MCP tools
+- Added live worker visibility and steering controls: pause/resume (`p`), send
+  operator steering guidance (`s`), and cancel an active worker (`x`) in the
+  terminal UI or via the Live Control bar and `/api/live/*` endpoints in
+  `sekiwake ui`.
+- Added active MCP tools `review_changes` (diff-scoped security review) and
+  `verify_finding` (`$0` replay or on-demand live/twin verification) to
+  `sekiwake mcp`. Agents reach only loopback unless you start the server with
+  `--allow-host <HOST>`.
+
+### CI gates and distribution
+- Added `--fail-on <SEVERITY>` (`critical`, `high`, `medium`, `low`, `info`) to
+  `sekiwake <repo>` and `sekiwake verify`, printing full output/SARIF before
+  returning a non-zero exit status on matching findings.
+- Updated `action.yml` with `fail-on`, `allow-host`, and `profile` inputs,
+  uploading SARIF to GitHub Code Scanning before failing the workflow step.
+- Updated default Digital Twin images to multi-arch GHCR images
+  (`ghcr.io/allsmog/sekiwake-c-asan:latest`,
+  `ghcr.io/allsmog/sekiwake-foundry:latest`) with automatic fallback to local
+  `:local` images when present.
+- Added Windows (`x86_64-pc-windows-msvc`) release archives, deterministic
+  CycloneDX 1.5 JSON SBOM generation, and Homebrew formula generation
+  (`sekiwake.rb`) to the release workflow.
+
 ## v0.3.0
 
 Released on 2026-12-21.

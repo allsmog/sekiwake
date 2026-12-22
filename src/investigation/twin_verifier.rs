@@ -31,9 +31,32 @@ use crate::investigation::{LiveHandle, TokenUsage, tell_user, update_live};
 use crate::platform::{Store, hex_sha256};
 use crate::surface::{SymbolIndex, index_repo};
 
-pub const DEFAULT_TWIN_C_IMAGE: &str = "sekiwake-c-asan:local";
-pub const DEFAULT_TWIN_FOUNDRY_IMAGE: &str = "sekiwake-foundry:local";
+pub const DEFAULT_TWIN_C_IMAGE: &str = "ghcr.io/allsmog/sekiwake-c-asan:latest";
+pub const DEFAULT_TWIN_FOUNDRY_IMAGE: &str = "ghcr.io/allsmog/sekiwake-foundry:latest";
+pub const LOCAL_TWIN_C_IMAGE: &str = "sekiwake-c-asan:local";
+pub const LOCAL_TWIN_FOUNDRY_IMAGE: &str = "sekiwake-foundry:local";
 pub const DEFAULT_TWIN_NODE_IMAGE: &str = "node:24-alpine";
+
+/// Resolves a twin image locally, falling back to `local_fallback` when `configured` is absent
+/// locally and `local_fallback` exists; otherwise returns `configured` for `docker pull` guidance.
+pub fn resolve_twin_image(configured: &str, local_fallback: &str) -> String {
+    resolve_twin_image_with(configured, local_fallback, has_local_image)
+}
+
+fn resolve_twin_image_with(
+    configured: &str,
+    local_fallback: &str,
+    is_present: impl Fn(&str) -> bool,
+) -> String {
+    if !is_present(configured)
+        && !local_fallback.is_empty()
+        && configured != local_fallback
+        && is_present(local_fallback)
+    {
+        return local_fallback.to_owned();
+    }
+    configured.to_owned()
+}
 
 const MAX_TWIN_FINDINGS_PER_RUN: usize = 15;
 const MAX_TWIN_SUBMISSIONS_PER_FINDING: usize = 4;
@@ -99,6 +122,39 @@ pub struct TwinVerifyConfig {
     pub node_image: String,
 }
 
+impl TwinVerifyConfig {
+    pub const LOCAL_C_IMAGE: &'static str = LOCAL_TWIN_C_IMAGE;
+    pub const LOCAL_FOUNDRY_IMAGE: &'static str = LOCAL_TWIN_FOUNDRY_IMAGE;
+
+    pub fn resolve_image_with(
+        configured: &str,
+        local_fallback: &str,
+        is_present: impl Fn(&str) -> bool,
+    ) -> String {
+        resolve_twin_image_with(configured, local_fallback, is_present)
+    }
+
+    pub fn resolved_c_image(&self) -> String {
+        resolve_default(&self.c_image, DEFAULT_TWIN_C_IMAGE, LOCAL_TWIN_C_IMAGE)
+    }
+
+    pub fn resolved_foundry_image(&self) -> String {
+        resolve_default(
+            &self.foundry_image,
+            DEFAULT_TWIN_FOUNDRY_IMAGE,
+            LOCAL_TWIN_FOUNDRY_IMAGE,
+        )
+    }
+}
+
+fn resolve_default(configured: &str, default_img: &str, local_fallback: &str) -> String {
+    if configured == default_img {
+        resolve_twin_image(configured, local_fallback)
+    } else {
+        configured.to_owned()
+    }
+}
+
 impl Default for TwinVerifyConfig {
     fn default() -> Self {
         Self {
@@ -153,11 +209,11 @@ impl TwinRecipe {
         }
     }
 
-    fn image(self, cfg: &TwinVerifyConfig) -> &str {
+    fn image(self, cfg: &TwinVerifyConfig) -> String {
         match self {
-            Self::CHarness => &cfg.c_image,
-            Self::Foundry => &cfg.foundry_image,
-            Self::NodeModule => &cfg.node_image,
+            Self::CHarness => cfg.resolved_c_image(),
+            Self::Foundry => cfg.resolved_foundry_image(),
+            Self::NodeModule => cfg.node_image.clone(),
         }
     }
 }
@@ -691,10 +747,10 @@ impl TwinVerifierTools {
         if probe_input == control_input {
             return Err(ToolError::msg("probe_input and control_input must differ"));
         }
-        if !has_local_image(&self.twin_cfg.c_image) {
+        let c_image = self.twin_cfg.resolved_c_image();
+        if !has_local_image(&c_image) {
             return Err(ToolError::msg(format!(
-                "required C twin image '{}' is not available locally",
-                self.twin_cfg.c_image
+                "required C twin image '{c_image}' is not available locally (run `docker pull {c_image}`)"
             )));
         }
 
@@ -720,7 +776,7 @@ impl TwinVerifierTools {
         let staged_vec: Vec<String> = staged.into_iter().collect();
         let spec = serde_json::json!({
             "recipe": "c_harness",
-            "image": self.twin_cfg.c_image,
+            "image": c_image,
             "target_files": staged_vec,
             "harness_c": harness_c,
             "probe_input": probe_input,
@@ -771,16 +827,16 @@ impl TwinVerifierTools {
                 "invalid binary_path '{binary_path}'"
             )));
         }
-        if !has_local_image(&self.twin_cfg.c_image) {
+        let c_image = self.twin_cfg.resolved_c_image();
+        if !has_local_image(&c_image) {
             return Err(ToolError::msg(format!(
-                "required C twin image '{}' is not available locally",
-                self.twin_cfg.c_image
+                "required C twin image '{c_image}' is not available locally (run `docker pull {c_image}`)"
             )));
         }
 
         let spec = serde_json::json!({
             "recipe": "c_project",
-            "image": self.twin_cfg.c_image,
+            "image": c_image,
             "build_preset": build_preset.trim(),
             "binary_path": bin_clean,
             "args_before_input": safe_args,
@@ -816,10 +872,10 @@ impl TwinVerifierTools {
                 "test_sol_source must define both `test_benign` (control) and `test_probe` (probe)",
             ));
         }
-        if !has_local_image(&self.twin_cfg.foundry_image) {
+        let foundry_image = self.twin_cfg.resolved_foundry_image();
+        if !has_local_image(&foundry_image) {
             return Err(ToolError::msg(format!(
-                "required Foundry twin image '{}' is not available locally",
-                self.twin_cfg.foundry_image
+                "required Foundry twin image '{foundry_image}' is not available locally (run `docker pull {foundry_image}`)"
             )));
         }
 
@@ -838,7 +894,7 @@ impl TwinVerifierTools {
 
         let spec = serde_json::json!({
             "recipe": "foundry",
-            "image": self.twin_cfg.foundry_image,
+            "image": foundry_image,
             "test_sol_name": test_sol_name,
             "test_sol_source": test_sol_source,
             "staged_files": staged_files.len(),
@@ -1037,8 +1093,7 @@ pub(crate) async fn run_digital_twin_verification(
         .iter()
         .map(|(_, r)| r.image(twin_cfg))
         .find(|img| has_local_image(img))
-        .or_else(|| eligible_capped.first().map(|(_, r)| r.image(twin_cfg)))
-        .map(str::to_owned);
+        .or_else(|| eligible_capped.first().map(|(_, r)| r.image(twin_cfg)));
 
     let admitted =
         match tokio::task::spawn_blocking(move || admit_sandbox(preferred_img.as_deref()))
@@ -1073,9 +1128,9 @@ pub(crate) async fn run_digital_twin_verification(
             break;
         }
         let req_image = recipe.image(twin_cfg);
-        if !has_local_image(req_image) {
+        if !has_local_image(&req_image) {
             let reason = format!(
-                "the offline proof could not run: the local image '{req_image}' is missing, and target code never runs outside the sandbox"
+                "the offline proof could not run: the local image '{req_image}' is missing (run `docker pull {req_image}`), and target code never runs outside the sandbox"
             );
             summary.blocked += 1;
             let _ = apply_verification(
@@ -1089,7 +1144,7 @@ pub(crate) async fn run_digital_twin_verification(
                     promote_executed: false,
                 },
             );
-            if announced_missing.insert(req_image.to_owned()) {
+            if announced_missing.insert(req_image) {
                 tell_user(live, &reason);
             }
             continue;
@@ -2803,14 +2858,14 @@ async fn replay_twin(
         .to_owned();
 
     let image = match recipe.as_str() {
-        "foundry" => twin_cfg.foundry_image.clone(),
-        "c_harness" | "c_project" => twin_cfg.c_image.clone(),
+        "foundry" => twin_cfg.resolved_foundry_image(),
+        "c_harness" | "c_project" => twin_cfg.resolved_c_image(),
         "module_http" => twin_cfg.node_image.clone(),
         other => return Err(format!("the saved proof is of an unknown kind '{other}'")),
     };
     if !has_local_image(&image) {
         return Err(format!(
-            "the local image '{image}' is missing, so this offline proof cannot be replayed"
+            "the local image '{image}' is missing (run `docker pull {image}`), so this offline proof cannot be replayed"
         ));
     }
 
@@ -2937,12 +2992,11 @@ async fn replay_twins(
         .iter()
         .flat_map(|(_, proofs)| proofs.iter().flatten())
         .map(|spec| match spec["recipe"].as_str().unwrap_or_default() {
-            "foundry" => twin_cfg.foundry_image.as_str(),
-            "c_harness" | "c_project" => twin_cfg.c_image.as_str(),
-            _ => twin_cfg.node_image.as_str(),
+            "foundry" => twin_cfg.resolved_foundry_image(),
+            "c_harness" | "c_project" => twin_cfg.resolved_c_image(),
+            _ => twin_cfg.node_image.clone(),
         })
-        .find(|img| has_local_image(img))
-        .map(str::to_owned);
+        .find(|img| has_local_image(img));
 
     let admitted = tokio::task::spawn_blocking(move || admit_sandbox(preferred_img.as_deref()))
         .await

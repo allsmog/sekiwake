@@ -16,7 +16,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # Empty on the Mac rows, which then build on the runner itself.
+    # Empty on macOS and Windows rows, which build directly on the runner.
     container: ${{ matrix.container }}
     defaults:
       run:
@@ -35,13 +35,25 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             container: rust:1-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
+            archive_ext: tar.gz
+            bin_ext: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             container: rust:1-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
+            archive_ext: tar.gz
+            bin_ext: ""
           - target: aarch64-apple-darwin
             os: macos-26
+            archive_ext: tar.gz
+            bin_ext: ""
           - target: x86_64-apple-darwin
             os: macos-26-intel
+            archive_ext: tar.gz
+            bin_ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: ".exe"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -65,22 +77,30 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          BIN_EXT: ${{ matrix.bin_ext }}
         run: |
           set -euo pipefail
           STAGE="dist/stage"
-          ARCHIVE="sekiwake-${TAG}-${TARGET}.tar.gz"
+          BIN="sekiwake${BIN_EXT}"
           mkdir -p "${STAGE}"
-          cp "target/${TARGET}/release/sekiwake" "${STAGE}/sekiwake"
+          cp "target/${TARGET}/release/${BIN}" "${STAGE}/${BIN}"
           cp LICENSE README.md "${STAGE}/"
-          chmod 755 "${STAGE}/sekiwake"
-          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" sekiwake LICENSE README.md
+          if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
+            ARCHIVE="sekiwake-${TAG}-${TARGET}.tar.gz"
+            chmod 755 "${STAGE}/${BIN}"
+            tar -C "${STAGE}" -czf "dist/${ARCHIVE}" "${BIN}" LICENSE README.md
+          else
+            ZIP_ARCHIVE="sekiwake-${TAG}-${TARGET}.zip"
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}/${BIN}','${STAGE}/LICENSE','${STAGE}/README.md' -DestinationPath 'dist/${ZIP_ARCHIVE}' -Force"
+          fi
           rm -rf "${STAGE}"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
-          path: dist/sekiwake-*.tar.gz
+          path: dist/sekiwake-*.${{ matrix.archive_ext }}
           if-no-files-found: error
 
   release:
@@ -100,7 +120,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # All platforms or none: install.sh offers every target, and "latest" must serve them all.
+      # All platforms or none: every target must build before a release is published.
       - name: Stop unless every platform was built
         env:
           GH_TOKEN: ${{ github.token }}
@@ -124,18 +144,236 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Generate CycloneDX 1.5 JSON SBOM
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG"]
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          cargo_lock = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+
+          pkg_meta = {}
+          in_pkg = False
+          for raw in cargo_toml.splitlines():
+              line = raw.strip()
+              if line.startswith("["):
+                  in_pkg = line == "[package]"
+                  continue
+              if in_pkg:
+                  m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', line)
+                  if m:
+                      pkg_meta[m.group(1)] = m.group(2)
+
+          root_name = pkg_meta.get("name", "sekiwake")
+          root_version = pkg_meta.get("version", tag.lstrip("v"))
+
+          packages = []
+          current = None
+          in_deps = False
+          for raw in cargo_lock.splitlines():
+              line = raw.strip()
+              if line == "[[package]]":
+                  if current:
+                      packages.append(current)
+                  current = {"dependencies": []}
+                  in_deps = False
+                  continue
+              if current is None:
+                  continue
+              if in_deps:
+                  if line == "]":
+                      in_deps = False
+                  else:
+                      m = re.match(r'^"([^"]+)"', line)
+                      if m:
+                          current["dependencies"].append(m.group(1))
+                  continue
+              if line.startswith("dependencies = ["):
+                  in_deps = not line.endswith("]")
+                  continue
+              m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', line)
+              if m:
+                  current[m.group(1)] = m.group(2)
+          if current:
+              packages.append(current)
+
+          by_name = {}
+          for p in packages:
+              by_name.setdefault(p["name"], []).append(p["version"])
+
+
+          def purl_for(name: str, version: str) -> str:
+              return f"pkg:cargo/{name}@{version}"
+
+
+          def resolve_dep(spec: str):
+              parts = spec.split()
+              name = parts[0]
+              if len(parts) >= 2:
+                  return purl_for(name, parts[1])
+              versions = sorted(by_name.get(name, []))
+              return purl_for(name, versions[0]) if versions else None
+
+
+          root_component = {
+              "type": "application",
+              "bom-ref": purl_for(root_name, root_version),
+              "name": root_name,
+              "version": root_version,
+              "purl": purl_for(root_name, root_version),
+          }
+          if pkg_meta.get("description"):
+              root_component["description"] = pkg_meta["description"]
+          if pkg_meta.get("license"):
+              root_component["licenses"] = [{"license": {"id": pkg_meta["license"]}}]
+
+          components = []
+          dependencies = []
+          for p in sorted(packages, key=lambda x: (x["name"], x["version"])):
+              ref = purl_for(p["name"], p["version"])
+              deps = sorted(
+                  {d for spec in p.get("dependencies", []) if (d := resolve_dep(spec))}
+              )
+              dependencies.append({"ref": ref, "dependsOn": deps})
+              if p["name"] == root_name and p["version"] == root_version and "source" not in p:
+                  continue
+              comp = {
+                  "type": "library",
+                  "bom-ref": ref,
+                  "name": p["name"],
+                  "version": p["version"],
+                  "purl": ref,
+              }
+              if p.get("checksum"):
+                  comp["hashes"] = [{"alg": "SHA-256", "content": p["checksum"]}]
+              components.append(comp)
+
+          bom = {
+              "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "component": root_component,
+              },
+              "components": components,
+              "dependencies": dependencies,
+          }
+
+          out_path = pathlib.Path("dist") / f"sekiwake-{tag}.cdx.json"
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+          out_path.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote {out_path} ({len(components)} components)")
+          PY
+
       - name: Generate SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd dist
-          sha256sum sekiwake-*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum sekiwake-*.tar.gz sekiwake-*.zip sekiwake-*.cdx.json | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          version = tag.lstrip("v")
+
+          sums_path = pathlib.Path("dist/SHA256SUMS.txt")
+          digests = {}
+          for line in sums_path.read_text(encoding="utf-8").splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  digests[parts[1].lstrip("*")] = parts[0]
+
+          required_targets = {
+              "darwin_arm": f"sekiwake-{tag}-aarch64-apple-darwin.tar.gz",
+              "darwin_intel": f"sekiwake-{tag}-x86_64-apple-darwin.tar.gz",
+              "linux_arm": f"sekiwake-{tag}-aarch64-unknown-linux-gnu.tar.gz",
+              "linux_intel": f"sekiwake-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+          }
+          missing = [fname for fname in required_targets.values() if fname not in digests]
+          if missing:
+              raise SystemExit(f"Missing archives in SHA256SUMS.txt for Homebrew formula: {missing}")
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          desc_match = re.search(r'^description\s*=\s*"([^"]+)"', cargo_toml, re.MULTILINE)
+          lic_match = re.search(r'^license\s*=\s*"([^"]+)"', cargo_toml, re.MULTILINE)
+          desc = desc_match.group(1) if desc_match else "Security review CLI with replayable proof verification"
+          lic = lic_match.group(1) if lic_match else "MIT"
+
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          formula = f'''class Sekiwake < Formula
+            desc "{desc}"
+            homepage "https://github.com/{repo}"
+            version "{version}"
+            license "{lic}"
+
+            on_macos do
+              on_arm do
+                url "{base_url}/{required_targets["darwin_arm"]}"
+                sha256 "{digests[required_targets["darwin_arm"]]}"
+              end
+
+              on_intel do
+                url "{base_url}/{required_targets["darwin_intel"]}"
+                sha256 "{digests[required_targets["darwin_intel"]]}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "{base_url}/{required_targets["linux_arm"]}"
+                sha256 "{digests[required_targets["linux_arm"]]}"
+              end
+
+              on_intel do
+                url "{base_url}/{required_targets["linux_intel"]}"
+                sha256 "{digests[required_targets["linux_intel"]]}"
+              end
+            end
+
+            def install
+              bin.install "sekiwake"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/sekiwake --version")
+            end
+          end
+          '''
+          out_path = pathlib.Path("dist/sekiwake.rb")
+          out_path.write_text(formula, encoding="utf-8")
+
+          digests["sekiwake.rb"] = hashlib.sha256(out_path.read_bytes()).hexdigest()
+          sorted_lines = [f"{digests[name]}  {name}" for name in sorted(digests)]
+          sums_path.write_text("\n".join(sorted_lines) + "\n", encoding="utf-8")
+          print(f"Wrote {out_path} and updated {sums_path}")
+          PY
 
       - name: Attest build provenance for release artifacts
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/sekiwake-*.tar.gz
+            dist/sekiwake-*.zip
+            dist/sekiwake-*.cdx.json
+            dist/sekiwake.rb
             dist/SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
@@ -170,7 +408,7 @@ jobs:
           verify_section = f"""
           ### Verification
 
-          Verify archive integrity with `SHA256SUMS.txt`:
+          Verify archive, CycloneDX SBOM (`sekiwake-{tag}.cdx.json`), and Homebrew formula integrity with `SHA256SUMS.txt`:
 
           ```bash
           sha256sum -c SHA256SUMS.txt --ignore-missing
@@ -196,15 +434,52 @@ jobs:
           # GitHub never serves a prerelease as "latest", so install.sh skips a trial.
           trial=()
           case "${TAG}" in *-*) trial=(--prerelease) ;; esac
+          assets=(
+            dist/sekiwake-*.tar.gz
+            dist/sekiwake-*.zip
+            dist/sekiwake-*.cdx.json
+            dist/sekiwake.rb
+            dist/SHA256SUMS.txt
+          )
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "${TAG}" --notes-file release-notes.md
-            gh release upload "${TAG}" dist/sekiwake-*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release upload "${TAG}" "${assets[@]}" --clobber
           else
-            gh release create "${TAG}" dist/sekiwake-*.tar.gz dist/SHA256SUMS.txt \
+            gh release create "${TAG}" "${assets[@]}" \
               --title "${TAG}" \
               --notes-file release-notes.md \
               --verify-tag \
               "${trial[@]}"
+          fi
+
+      - name: Update Homebrew tap formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The secrets context is not allowed in a step condition, so check it here.
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "Skipping Homebrew tap update: HOMEBREW_TAP_TOKEN is not set."
+            exit 0
+          fi
+          case "${TAG}" in
+            *-*)
+              echo "Skipping Homebrew tap update for prerelease ${TAG}."
+              exit 0
+              ;;
+          esac
+          CONTENT_B64="$(base64 -w 0 dist/sekiwake.rb)"
+          EXISTING_SHA="$(gh api "repos/allsmog/homebrew-tap/contents/Formula/sekiwake.rb" --jq '.sha' 2>/dev/null || true)"
+          if [ -n "${EXISTING_SHA}" ]; then
+            gh api --method PUT "repos/allsmog/homebrew-tap/contents/Formula/sekiwake.rb" \
+              -f message="Update sekiwake formula to ${TAG}" \
+              -f content="${CONTENT_B64}" \
+              -f sha="${EXISTING_SHA}" >/dev/null
+          else
+            gh api --method PUT "repos/allsmog/homebrew-tap/contents/Formula/sekiwake.rb" \
+              -f message="Add sekiwake formula ${TAG}" \
+              -f content="${CONTENT_B64}" >/dev/null
           fi
 
   docker:
