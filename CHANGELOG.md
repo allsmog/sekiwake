@@ -2,7 +2,9 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
-## v0.4.0 (unreleased)
+## v0.4.0
+
+Released on 2026-12-22.
 
 Model profiles with local OpenAI-compatible endpoints and explicit failover,
 allowlisted HTTPS staging verification with encrypted auth profiles, live run
