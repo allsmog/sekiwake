@@ -2,16 +2,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use serde::Deserialize;
 use strands::hooks::{AfterToolCallEvent, BeforeToolCallEvent};
 use strands::types::ToolResultContent;
-use strands::{Agent, AgentResult};
+use strands::{Agent, AgentResult, InvokeLimits, InvokeOptions, StopReason};
 
 use crate::finding::FindingRecord;
 use crate::governance::{
     confine_indexed, confine_path, frame_untrusted, redact_json, redact_secrets,
 };
-use crate::investigation::budget::split_usage;
+use crate::investigation::budget::{AgentMeter, MeteredModel, split_usage};
 use crate::investigation::repo::log_activity;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -29,6 +31,71 @@ pub(crate) fn extract_usage(res: &AgentResult) -> TokenUsage {
     res.metrics()
         .map(|m| split_usage(&m.accumulated_usage))
         .unwrap_or_default()
+}
+
+/// Wall-clock limit for one question, so a call that never answers cannot hold back the rest of
+/// the run. A slow local model can need many minutes. Unit tests use a short one.
+const ANSWER_TIME_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 1800 });
+
+/// Sends one prompt without tools and parses the JSON reply. The meter holds what the provider
+/// reported, for a failed call too, and whether the run limit refused the call.
+pub(crate) async fn ask_json<T: for<'de> Deserialize<'de>>(
+    model: &MeteredModel,
+    system_prompt: &str,
+    prompt: String,
+) -> (Result<T, String>, AgentMeter) {
+    let built = Agent::builder()
+        .model(model.model())
+        .printer(false)
+        .system_prompt(system_prompt)
+        .build();
+    let mut agent = match built {
+        Ok(agent) => agent,
+        Err(e) => return (Err(format!("could not start: {e}")), AgentMeter::default()),
+    };
+    let meter = model.attach(&mut agent);
+    let opts = InvokeOptions {
+        limits: Some(InvokeLimits {
+            turns: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(ANSWER_TIME_LIMIT, agent.invoke_with(prompt, opts)).await;
+    let _ = agent.shutdown().await;
+    if res.is_err() {
+        model.give_up(&meter);
+    }
+    let reply = match res {
+        _ if meter.cut_off() => Err("was refused at the run limit".to_owned()),
+        Ok(Ok(res)) => parse_json_loose(&res.to_string()).ok_or_else(|| match res.stop_reason() {
+            StopReason::EndTurn => "returned unparseable JSON".to_owned(),
+            other => format!("ended without a usable answer ({other:?})"),
+        }),
+        Ok(Err(e)) => Err(format!("failed: {e}")),
+        Err(_) => Err(format!(
+            "got no full answer in {}s",
+            ANSWER_TIME_LIMIT.as_secs()
+        )),
+    };
+    (reply, meter)
+}
+
+pub(crate) fn parse_json_loose<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<T>(trimmed) {
+        return Some(v);
+    }
+    // Try extracting outermost `{ ... }` or `[ ... ]` block.
+    for (open, close) in [('{', '}'), ('[', ']')] {
+        if let (Some(s), Some(e)) = (trimmed.find(open), trimmed.rfind(close))
+            && e > s
+            && let Ok(v) = serde_json::from_str::<T>(&trimmed[s..=e])
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 pub(crate) fn attach_activity_hooks(

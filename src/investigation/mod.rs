@@ -1198,7 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stuck_worker_hits_its_time_limit_and_keeps_its_findings() {
+    async fn a_call_without_an_answer_hits_its_time_limit_and_findings_stay() {
         let root = temp_dir("worker-time-limit");
         let repo = root.join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
@@ -1226,7 +1226,9 @@ mod tests {
                 }),
             ))])
             .with_usage(strands::models::streaming::Usage::new(700, 0, 700)),
-            // The provider accepts the next call and then never answers.
+            // The provider accepts the next call of the worker, and then the one of the sweep,
+            // and never answers.
+            MockTurn::text("too late").with_delay(std::time::Duration::from_secs(3600)),
             MockTurn::text("too late").with_delay(std::time::Duration::from_secs(3600)),
         ]);
         let store = Store::open(&root.join("data")).unwrap();
@@ -1240,7 +1242,7 @@ mod tests {
                 model,
                 planner_model: None,
                 threat_model: ThreatModelMode::None,
-                enable_sweep: false,
+                enable_sweep: true,
                 enable_variant_analysis: false,
                 max_parallel_workers: 1,
                 limit_turns: 16,
@@ -1257,12 +1259,12 @@ mod tests {
         assert_eq!(summary.findings.len(), 1);
         assert_eq!(summary.usage.input_tokens, 700);
         assert_eq!(summary.status, "partial");
-        assert!(
-            summary
-                .warning
-                .unwrap()
-                .contains("1 of 1 checks ran out of time")
-        );
+        let warning = summary.warning.unwrap();
+        assert!(warning.contains("1 of 1 checks ran out of time"));
+        let sweep = "1 of 1 sweep batches failed (first error: time limit reached after 3s)";
+        assert!(warning.contains(sweep), "{warning}");
+        // The two planner calls of the fake model, and the two that ran out of time.
+        assert_eq!(summary.spend.unreported_calls, 4);
         let (state, reason): (String, String) = store
             .with_conn(|conn| {
                 conn.query_row(

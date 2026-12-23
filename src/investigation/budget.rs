@@ -579,6 +579,13 @@ impl MeteredModel {
         &self.budget
     }
 
+    /// Counts a call that ran out of time, because the provider can still charge for it.
+    pub(crate) fn give_up(&self, meter: &AgentMeter) {
+        if std::mem::take(&mut meter.calls().awaiting_usage) {
+            self.budget.ledger().unreported_calls += 1;
+        }
+    }
+
     /// Checks and records every model call `agent` makes. Usage is read from the response
     /// stream, so a call that fails after reporting usage is still counted.
     pub(crate) fn attach(&self, agent: &mut Agent) -> AgentMeter {
