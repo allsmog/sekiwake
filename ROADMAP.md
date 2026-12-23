@@ -73,6 +73,17 @@ model uses, and without it in brackets.
 |---|---|---|---|
 | `6094f0e`: an agent with tools for every 4 suspects | 81% | 51% | $0.14 ($0.20) |
 | `6094f0e` with one call for up to 8 suspects and their code | 85% | 48% | $0.04 ($0.04) |
+| the same with the places that call the code | 84% | 35% | $0.05 ($0.04) |
+
+All three keep about the same share of the real ones. The old checks run twice on
+160 suspects differed by 7 points there and by 1 point in the others. Before its
+last change of wording, the last form run twice on 150 NextGen suspects kept 31
+and 36 of 40 real ones and let 34 and 38 of 110 others through. The final wording
+kept 38 and let 38 through. The places that call the code stop about a quarter of
+the wrong ones. On four large code bases (DSpace in two releases, njs, and mruby,
+507 suspects) the last row kept 83% and let 38% through. The old checks, there in
+groups of up to 8 by file, kept 78% and let 48% through, for 1.7 times the cost
+(2.7 times without prompt caching).
 
 ### Multi-Domain Offline Digital Twin (`--twin-run`)
 
