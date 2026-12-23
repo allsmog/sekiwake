@@ -16,6 +16,7 @@ mod verifier;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -346,12 +347,33 @@ pub fn stop_run(
     Ok(run_id)
 }
 
+/// The options that shape a run, as typed. A run goes on only with the same ones, because its
+/// two parts would not add up to one review otherwise.
+fn method(cfg: &RunConfig, opts: &ReviewOptions) -> String {
+    let mut line = format!("--model {} ({})", cfg.model_id, cfg.provider_name);
+    if let Some(id) = cfg.planner_model.as_ref().map(|m| m.model_id()) {
+        let _ = write!(line, " --planner-model {}", id.unwrap_or_default());
+    }
+    let _ = write!(line, " --threat-model {}", cfg.threat_model.as_str());
+    for (left_out, flag) in [
+        (!cfg.enable_sweep, " --no-sweep"),
+        (!cfg.enable_variant_analysis, " --no-variant-analysis"),
+        (opts.diff_scope.is_some(), " with a diff"),
+    ] {
+        if left_out {
+            line.push_str(flag);
+        }
+    }
+    line
+}
+
 async fn review(
     store: &Store,
     mut cfg: RunConfig,
     opts: ReviewOptions,
     started: &mut Option<i64>,
 ) -> Result<RunSummary, String> {
+    let method = method(&cfg, &opts);
     let diff_scope = opts.diff_scope;
     let planner_id = match &cfg.planner_model {
         Some(planner) => planner.model_id().unwrap_or_else(|| "unknown".to_owned()),
@@ -374,7 +396,8 @@ async fn review(
     let indexed = index_repo(store, &cfg.repo_root)?;
     let normalized_diff_scope = normalize_diff_scope(diff_scope.as_deref().unwrap_or_default());
     let repo_rules = load_repo_rules(&cfg.repo_root);
-    let (run_id, goal_node_id) = init_run_graph(
+    let begin = serde_json::json!({ "method": method, "files": indexed.hashes }).to_string();
+    let start = init_run_graph(
         store,
         indexed.target_id,
         indexed.repo_asset_id,
@@ -382,7 +405,11 @@ async fn review(
         &cfg.model_id,
         &cfg.provider_name,
         cfg.limit_turns,
+        &begin,
     )?;
+    let (run_id, goal_node_id) = (start.run_id, start.goal_node_id);
+    // Dropped after the heartbeat, which settles the run, so nobody goes on with it before that.
+    let _lock = start.lock;
     let _heartbeat = RunHeartbeat::start(store, run_id, goal_node_id);
     budget.save_to(store, run_id);
     *started = Some(run_id);
@@ -627,6 +654,27 @@ async fn review(
         }
     }
 
+    // An outage or a limit can look like a round without progress or new checks.
+    let cut_off = match stop_reason.as_str() {
+        "budget_exhausted" | "stopped_by_user" | "planner_error_partial" | "no_progress" => true,
+        "no_new_intents" => budget.spend().stopped.is_some(),
+        _ => false,
+    };
+    if !cut_off {
+        let (worker, kind) = ("core", "planning_done");
+        let _ = log_activity(
+            store,
+            run_id,
+            goal_node_id,
+            worker,
+            kind,
+            "",
+            "",
+            false,
+            &stop_reason,
+        );
+    }
+
     if step_ok(cfg.enable_sweep, &budget, &cfg.live, &mut stop_reason, None).await {
         match run_extract_sweep(
             store,
@@ -648,30 +696,28 @@ async fn review(
                 update_live(&cfg.live, |s| {
                     s.status = format!(
                         "sweep finished {} files ({} candidates)",
-                        sw.files_swept,
-                        sw.candidates.len()
+                        sw.files_swept, sw.candidates
                     );
                 });
-                if !sw.candidates.is_empty() && wait_if_paused(&cfg.live, None).await {
-                    verify_candidates(
-                        store,
-                        &cfg.repo_root,
-                        worker_model.clone(),
-                        &files,
-                        symbols.clone(),
-                        &nonce,
-                        &cfg.live,
-                        run_id,
-                        indexed.target_id,
-                        goal_node_id,
-                        sw.candidates,
-                        max_workers,
-                        "sweep",
-                    )
-                    .await;
-                }
             }
             Err(err) => log_step_error(store, run_id, goal_node_id, "sweep", &err),
+        }
+        if wait_if_paused(&cfg.live, None).await {
+            verify_candidates(
+                store,
+                &cfg.repo_root,
+                worker_model.clone(),
+                &files,
+                symbols.clone(),
+                &nonce,
+                &cfg.live,
+                run_id,
+                indexed.target_id,
+                goal_node_id,
+                max_workers,
+                "sweep",
+            )
+            .await;
         }
     }
 

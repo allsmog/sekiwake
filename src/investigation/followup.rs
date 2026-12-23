@@ -75,6 +75,7 @@ pub struct RunRow {
     pub est_cost_usd: Option<f64>,
     pub created_at: String,
     pub finished_at: String,
+    /// Time at work. The pause before a run went on does not count.
     pub elapsed_secs: i64,
     pub findings_total: i64,
     pub findings_active: i64,
@@ -126,7 +127,9 @@ fn query_runs(store: &Store, only: Option<i64>, limit: i64) -> Result<Vec<RunRow
                         (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive'),
                         r.cost_usd,
                         (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.proof_level = 'executed'),
-                        COALESCE(CAST((julianday(COALESCE(r.finished_at, 'now')) - julianday(r.created_at)) * 86400 AS INTEGER), 0),
+                        COALESCE(CAST((julianday(COALESCE(r.finished_at, 'now')) - julianday(r.created_at)) * 86400 AS INTEGER), 0)
+                          - COALESCE((SELECT SUM(json_extract(a.metadata, '$.paused_secs')) FROM activity a
+                                      WHERE a.run_id = r.id AND a.kind = 'continued'), 0),
                         EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.run_id = r.id
                                AND n.kind = 'goal' AND n.last_heartbeat_at IS NOT NULL)
                  FROM runs r

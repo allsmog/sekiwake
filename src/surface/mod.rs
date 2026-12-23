@@ -4,7 +4,7 @@ mod indexer;
 mod repo;
 mod symbols;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::Serialize;
@@ -29,6 +29,8 @@ pub struct IndexedRepo {
     pub repo_asset_id: i64,
     pub files: Vec<String>,
     pub submodules: Vec<String>,
+    /// Fingerprint of each readable text file, to see later which ones changed.
+    pub hashes: BTreeMap<String, String>,
     /// One line per kind of file the index left out because of a cap.
     pub skipped: Vec<String>,
 }

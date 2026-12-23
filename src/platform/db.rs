@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -90,6 +90,17 @@ impl Store {
                 .map_err(|e| format!("commit transaction failed: {e}"))?;
             Ok(out)
         })
+    }
+
+    /// Holds a run while it goes. The system frees the lock when the process ends, however it
+    /// ends, so unlike the heartbeat this tells at once whether a run is still going.
+    pub(crate) fn lock_run(&self, run_id: i64) -> Result<File, TryLockError> {
+        let path = self.spill_root.join(format!("run_{run_id}.lock"));
+        let mut options = File::options();
+        let file = options.create(true).append(true).open(path);
+        let file = file.map_err(TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(file)
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<(String, i64), String> {
