@@ -523,13 +523,19 @@ pub(crate) async fn run_worker(
                 | StopReason::GuardrailIntervened => "blocked",
                 _ => "exhausted",
             };
+            // A worker that ended with the run did not finish its check.
+            let ended_by = match live.as_ref().map(|l| l.lock().is_ok_and(|s| s.cancel_run)) {
+                Some(true) => "run_stopped",
+                _ if meter.cut_off() && !cancelled => "run_limit",
+                _ => "",
+            };
             let _ = log_activity_with_usage(
                 store,
                 run_id,
                 intent.node_id,
                 worker_name,
                 "worker_stop",
-                "",
+                ended_by,
                 "",
                 final_state == "blocked",
                 &if cancelled {

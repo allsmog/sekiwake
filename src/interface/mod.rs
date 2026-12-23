@@ -237,7 +237,7 @@ struct ReviewArgs {
     )]
     threat_model: String,
 
-    /// Skip the single-shot file sweep, the missing-guard comparison, and the fresh verifier.
+    /// Skip the single-shot file sweep and the fresh verifier.
     #[arg(long, help_heading = "Model and method")]
     no_sweep: bool,
 

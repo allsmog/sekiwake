@@ -189,6 +189,7 @@ impl PlannerTools {
             "scope_paths": scope_clean,
             "rationale": rationale.trim(),
             "norm_key": norm_key,
+            "round": self.round,
         })
         .to_string();
 
@@ -538,9 +539,9 @@ pub(crate) async fn run_planner_round(
         };
         for (idx, chunk) in top.chunks(3).take(MAX_INTENTS_PER_ROUND).enumerate() {
             let scope_clean = chunk.join(", ");
+            let summary = format!("Audit top-ranked code slice #{}", idx + 1);
             let summary_clean = format!(
-                "Audit top-ranked code slice #{}: {}",
-                idx + 1,
+                "{summary}: {}",
                 chunk.first().map(String::as_str).unwrap_or("")
             );
             let rationale = "Deterministic structural-rank fallback after empty Round-1 planner output; inspect untrusted inputs, guards, state transitions, and dangerous sinks.";
@@ -550,10 +551,12 @@ pub(crate) async fn run_planner_round(
                 scope_clean.to_ascii_lowercase()
             );
             let payload = serde_json::json!({
-                "summary": summary_clean,
+                // Without the path, because this text goes into the prompt as it is.
+                "summary": summary,
                 "scope_paths": scope_clean,
                 "rationale": rationale,
                 "norm_key": norm_key,
+                "round": round,
             })
             .to_string();
             if let Ok(node_id) =
@@ -561,7 +564,7 @@ pub(crate) async fn run_planner_round(
             {
                 intents.push(IntentTask {
                     node_id,
-                    summary: format!("Audit top-ranked code slice #{}", idx + 1),
+                    summary,
                     scope_paths: scope_clean,
                     rationale: rationale.to_owned(),
                 });

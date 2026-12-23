@@ -8,12 +8,12 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
-use crate::finding::{NewFinding, class_key, list_findings, record_finding};
+use crate::finding::{NewFinding, list_findings, record_finding};
 use crate::governance::{confine_indexed, frame_untrusted, redact_secrets};
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{
-    insert_fact, insert_intent, log_activity_with_usage, log_skipped, log_step_error,
-    set_intent_state,
+    close_suspects, insert_fact, insert_intent, log_activity_with_usage, log_skipped,
+    log_step_error, set_intent_state, waiting_suspects,
 };
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::tools_common::ask_json;
@@ -80,10 +80,10 @@ struct Check {
     prompt: String,
 }
 
-/// Second look at the candidates of the sweep, the guard comparison, or the variant pass, by a
-/// model that is told to expect wrong ones. One call decides on a group of candidates without
-/// tools, because the prompt already holds their code and the places that call it. Real ones
-/// become findings. The others are kept as facts with the reason.
+/// Second look at the saved candidates of the sweep or the variant pass, by a model that is
+/// told to expect wrong ones. One call decides on a group of candidates without tools, because
+/// the prompt already holds their code and the places that call it. Real ones become findings.
+/// The others are kept as facts with the reason.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_candidates(
     store: &Store,
@@ -96,21 +96,17 @@ pub(crate) async fn verify_candidates(
     run_id: i64,
     target_id: i64,
     goal_node_id: i64,
-    candidates: Vec<CandidateBug>,
     max_workers: usize,
     batch_prefix: &str,
 ) {
-    // Drop repeats of the same class on the same line (neighboring lines can hold separate
-    // bugs, so they all reach a check), then sort by
-    // severity descending (critical > high > medium > low) so low-severity CI/config
+    let candidates = match waiting_suspects(store, run_id, batch_prefix) {
+        Ok(waiting) => waiting,
+        Err(err) => return log_step_error(store, run_id, goal_node_id, "verification", &err),
+    };
+    // Sort by severity descending (critical > high > medium > low) so low-severity CI/config
     // notes never crowd out critical/high code candidates.
-    let mut deduped: BTreeMap<(String, u32, String), CandidateBug> = BTreeMap::new();
-    for c in candidates {
-        let key = (c.file_path.clone(), c.line_start, class_key(&c.vuln_class));
-        deduped.entry(key).or_insert(c);
-    }
     let (mut ordered, unknown): (Vec<CandidateBug>, Vec<CandidateBug>) =
-        deduped.into_values().partition(|c| {
+        candidates.into_iter().partition(|c| {
             files.contains(&c.file_path) && confine_indexed(repo_root, &c.file_path).is_ok()
         });
     if !unknown.is_empty() {
@@ -151,7 +147,8 @@ pub(crate) async fn verify_candidates(
             .map(|c| c[0].file_path.as_str())
             .collect();
         let scope_paths = scopes.join(", ");
-        let norm_key = format!("verify:{batch_prefix}:{idx}:{scope_paths}");
+        let ids: Vec<String> = check.candidates.iter().map(|c| c.id.to_string()).collect();
+        let norm_key = format!("verify:{batch_prefix}:{}", ids.join(","));
         let payload = serde_json::json!({
             "summary": format!("Verify {} candidate(s) in {scope_paths}", check.candidates.len()),
             "scope_paths": scope_paths,
@@ -280,6 +277,8 @@ impl Checker {
         if verdicts.is_empty() {
             return Err("returned no verdicts".to_owned());
         }
+        // A candidate waits for a check until what was decided about it is saved.
+        let mut decided = Vec::new();
         // Candidates about one flaw make one finding, under the verdict of the first.
         let mut flaws: BTreeMap<usize, Vec<(&CandidateBug, &Verdict)>> = BTreeMap::new();
         for (id, c) in (1..).zip(candidates) {
@@ -294,19 +293,23 @@ impl Checker {
                     }
                     flaws.entry(first.id).or_default().push((c, v));
                 }
-                Some(v) => self.save_fact(c, v),
+                Some(v) if self.save_fact(c, v) => decided.push(c.id),
+                Some(_) => {}
                 None => {}
             }
         }
         let mut stored = Vec::new();
         for places in flaws.values() {
-            self.save_finding(places, &mut stored);
+            if self.save_finding(places, &mut stored) {
+                decided.extend(places.iter().map(|(c, _)| c.id));
+            }
         }
+        close_suspects(&self.store, &decided)?;
         let real = flaws.values().map(Vec::len).sum();
         Ok((real, stored.len(), candidates.len() - verdicts.len()))
     }
 
-    fn save_fact(&self, c: &CandidateBug, v: &Verdict) {
+    fn save_fact(&self, c: &CandidateBug, v: &Verdict) -> bool {
         let summary = format!("{} (line {}): {}", c.name, c.line_start, v.trace);
         let payload = serde_json::json!({
             "summary": redact_secrets(&summary),
@@ -316,14 +319,15 @@ impl Checker {
         .to_string();
         let (store, run, node) = (&self.store, self.run_id, self.node_id);
         let saved = insert_fact(store, run, node, &self.name, "dismissed", &payload);
-        if let Err(err) = saved {
-            log_step_error(store, run, node, "verification", &err);
+        if let Err(err) = &saved {
+            log_step_error(store, run, node, "verification", err);
         }
+        saved.is_ok()
     }
 
     /// `places` holds the candidate that stands for the flaw and then the others about it.
-    /// `stored` collects the findings of this check.
-    fn save_finding(&self, places: &[(&CandidateBug, &Verdict)], stored: &mut Vec<i64>) {
+    /// `stored` collects the findings of this check. Returns whether the flaw is on record.
+    fn save_finding(&self, places: &[(&CandidateBug, &Verdict)], stored: &mut Vec<i64>) -> bool {
         let (c, v) = places[0];
         let first_text = |texts: [&str; 3]| {
             let text = texts.into_iter().map(str::trim).find(|t| !t.is_empty());
@@ -369,17 +373,17 @@ impl Checker {
             // The check saw both and told them apart, so this is a second flaw in the same lines.
             saved = save(true);
         }
-        match saved {
-            Ok(s) if !s.duplicate => return stored.push(s.id),
-            Ok(_) => {}
-            Err(err) => {
-                log_step_error(&self.store, self.run_id, self.node_id, "verification", &err)
+        match &saved {
+            Ok(s) if !s.duplicate => {
+                stored.push(s.id);
+                return true;
             }
+            Ok(_) => {}
+            Err(err) => log_step_error(&self.store, self.run_id, self.node_id, "verification", err),
         }
         // This place is already a finding, or cannot be one. The others still count.
-        if places.len() > 1 {
-            self.save_finding(&places[1..], stored);
-        }
+        let others = places.len() > 1 && self.save_finding(&places[1..], stored);
+        saved.is_ok() || others
     }
 }
 
@@ -530,7 +534,7 @@ fn functions_at<'a>(defs: &'a [SymbolDef], spots: &[(usize, usize)]) -> Vec<&'a 
             .any(|&(from, to)| d.line_start <= to && d.line_end >= from)
     };
     defs.iter()
-        .filter(|d| matches!(d.kind.as_str(), "fn" | "method" | "export") && holds(d))
+        .filter(|d| d.is_function() && holds(d))
         .collect()
 }
 

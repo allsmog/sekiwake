@@ -636,7 +636,7 @@ pub(crate) async fn run_live_url_verification(
                 "live_verify_stop",
                 "",
                 "",
-                res.is_err(),
+                res.is_err() || meter.cut_off(),
                 &format!(
                     "finding={} proved={}",
                     f.id,

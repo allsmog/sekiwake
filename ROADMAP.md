@@ -99,26 +99,37 @@ default model uses, and without it in brackets.
 | `153c259` with 400 sweep slices, up to 160 suspects checked by agents, and a limit of 600 | 6 | 10.7 (`10`, `11`, `11`, `10`, `12`, `10`) | 86 (36) | 59 | 272 | 257 | $0.28 ($0.34) |
 | `6094f0e` with one-call checks and 64 sweep requests | 9 | 11.1 (`12`, `13`, `10`, `9`, `11`, `13`, `13`, `11`, `8`) | **93** (39) | 41 | 272 | 121 | $0.20 ($0.19) |
 | the same with `--limit 90` | 3 | 10.7 (`9`, `11`, `12`) | 84 (37) | 31 | 269 | 85 | $0.15 ($0.16) |
+| `6094f0e` with one-call checks and 64 sweep requests, without the guard comparison and its handler list | 3 | 10.3 (`8`, `12`, `11`) | 91 (39) | 43 | 272 | 115 | $0.16 ($0.17) |
+| the same with `--limit 90` | 3 | 9.3 (`9`, `9`, `10`) | 91 (39) | 41 | 272 | 84 | **$0.14** ($0.13) |
 
 | NextGen contracts, 79 code files | Runs | Audit issues of 14 | Real weaknesses (high impact) | Reported, not real | Files read in full | Turns | Cost a run |
 |---|---|---|---|---|---|---|---|
 | `153c259` (v0.3.0) | 3 | 4.3 | 16.7 (2.3) | 21 | 48 | 85 | $0.10 ($0.13) |
 | `153c259` with 400 sweep slices, up to 160 suspects checked by agents, and a limit of 600 | 3 | 4.7 | 20.3 (3.7) | 37 | 79 | 108 | $0.13 ($0.16) |
 | `6094f0e` with one-call checks and 64 sweep requests | 6 | 4.2 | 14.0 (2.5) | 22 | 79 | 73 | $0.11 ($0.12) |
+| the same without the guard comparison and its handler list | 3 | 3.7 | 17.3 (2.3) | 25 | 79 | 71 | $0.09 ($0.11) |
 
 - The row with 400 slices is the first form of this change. On Juice Shop the form with
   one-call checks finds at least as much, with about 30% fewer reports that are not real,
   for 70% of the cost. Its nine runs come from three builds with small changes to the
   check prompt (NextGen: two builds). The last build alone found 96 real ones.
-- On Juice Shop `--limit 90` finds the most real weaknesses for each dollar. It sends up to
-  twelve files in a request, leaves out some or all of the guard comparison and the search
-  for related findings, and ends as incomplete.
-- On NextGen the last row finds as many audit issues and fewer real weaknesses. The
-  checks drop one or two real ones a run there. The rest comes from the main review, which
-  found 9.5 here. It is the same in the first two rows and still found 11 and 15 there.
+- With `--limit 90` the sweep sends up to twelve files in a request. The search for related
+  findings comes last and runs only when turns are left.
+- The guard comparison looked for the one route handler of a folder that lacks a check, from
+  a list of handlers that every request of the sweep had to return. In 30 reviews of Juice
+  Shop with older builds it found four different real weaknesses that no other step had
+  suspected. Without it a review finds about as much there for 16% less, and no less on
+  NextGen.
+- Without the comparison `--limit 90` finds as much on Juice Shop as the default limit, for
+  another 17% less. These are the most real weaknesses for each dollar of all rows (671).
+- On NextGen the row with the comparison finds as many audit issues and fewer real
+  weaknesses. The checks drop one or two real ones a run there. The rest comes from the main
+  review, which found 9.5 here. It is the same in the first two rows and still found 11 and
+  15 there.
 - "Not real" is mostly a correct report without a real security effect. False reports a run
-  on Juice Shop: 1 with `153c259`, 2 with `6094f0e`, 4 in the first form and in the last. On
-  NextGen: 3 with `153c259`, then 8 and 10.
+  on Juice Shop: 1 with `153c259`, 2 with `6094f0e`, 4 in the first form and with
+  64 sweep requests, 3 without the guard comparison. On NextGen: 3 with `153c259`, then 8
+  and 10.
 - The default model was not run with these builds. It takes more turns than the test
   model: `bee84f1`, nearly the same code as `153c259`, cost $0.13 to $0.14 with it. An
   earlier form of this change did not pass its test with the default model, see below.
@@ -127,6 +138,48 @@ default model uses, and without it in brackets.
   estimated from a sample), but fewer with high impact (12 against 17).
 - In every Juice Shop run with one-call checks one to three workers of the main review
   failed in the bridge. The older rows had similar failures.
+
+#### Choosing what to read first on large projects, 2026-12-23
+
+When the unread code does not fit into the 64 requests of the sweep, the model rates files by
+path and function names, then the functions of the best files, and the sweep starts with the
+best rated code. Same model and prices as above. Blind graders, models too, counted the
+different real weaknesses. First, only the sweep and its checks on four large code bases:
+
+| Repository | Most functions and calls first | Not real | Cost | Best rated first | Not real | Cost |
+|---|---|---|---|---|---|---|
+| DSpace | 13 (1) | 34 | $0.14 | **42** (18) | 37 | $0.19 |
+| OpenClaw | 14 (2) | 45 | $0.13 | **22** (7) | 62 | $0.21 |
+| Airflow | 4 (0) | 11 | $0.10 | **14** (3) | 55 | $0.20 |
+| GPAC | 13 (6) | 69 | $0.17 | **82** (30) | 68 | $0.28 |
+| All four | 44 (9) | 159 | $0.54 | **160** (58) | 222 | $0.87 |
+
+Second, five mid-sized code bases (mruby, njs, Trivy, one module of DSpace, the extensions of
+OpenClaw) were read in full once, and graders found 226 real weaknesses. Then the order was
+replayed with fewer requests. A weakness counts when its lines would have been sent. Averages
+of two rounds of ratings, high impact in brackets:
+
+| Requests | Most functions and calls first | The same pieces of code without ratings | Best rated first |
+|---|---|---|---|
+| 64 | 117 (15) | 132 (15) | **175** (29) |
+| 34 | 63 (10) | 55 (8) | **116** (20) |
+| 12 | 14 (3) | 16 (3) | **58** (7) |
+
+- Pieces of code cut at functions fill a request better, which gives 13% more. The ratings give
+  another 33%.
+- By size, for four of the code bases replayed with fewer and fewer requests: with 1.2 times the
+  code that fits, 156 against 139 in the usual order, and the same pieces without ratings find
+  156 too. With 1.5 times 157 against 116 (137 without ratings), with 2 times 139 against 90
+  (102), with 4 times 86 against 40 (39). So the ratings add something from about 1.35 times on.
+- In the real runs rating first finds 3.6 times as many real weaknesses for 1.6 times the price,
+  so each one costs 44% of what it did. GPAC gives about half of the sum. Without it the three
+  others go from 31 to 78, and each one costs 62%. On OpenClaw the price for each stays the same.
+- A whole review also has the main review, which is the same for both, so its gain is smaller.
+- One run for each repository and order, with a test build from shortly before the last fixes.
+  They changed how failed ratings are reported and how ratings are planned under a cost limit.
+- An earlier grading of the same DSpace findings counted 18 real ones in the usual order, not 13.
+- Each of the four repositories has one published bug. Neither order named it, because its code
+  was almost never among the code that was sent.
 
 #### Reading every code file with the default model, 2026-12-21
 

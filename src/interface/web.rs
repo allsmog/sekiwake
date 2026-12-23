@@ -762,6 +762,7 @@ fn classify_lane(worker: &str, kind: &str) -> &'static str {
         "live_verify"
     } else if w.starts_with("verify") {
         "verifier"
+    // Runs saved by v0.4.0 and before also have a guard comparison, called "outlier".
     } else if w.starts_with("sweep") || w.starts_with("outlier") || kind == "sweep_batch" {
         "sweep"
     } else if w.starts_with("variant") || kind == "variant_plan" {
@@ -807,7 +808,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
             let (w, k, err, it, ot, crt, cwt) = row;
             let lane = classify_lane(&w, &k);
             let e = by_lane.entry(lane).or_default();
-            if k == "tool_use" || k == "sweep_batch" {
+            if matches!(k.as_str(), "tool_use" | "sweep_batch" | "rank_batch") {
                 e.tool_calls += 1;
             }
             if err != 0 {
@@ -926,7 +927,7 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                             COALESCE(json_extract(payload, '$.rationale'), ''),
                             created_at
                      FROM exploration_nodes
-                     WHERE run_id = ?1 AND kind = 'intent'
+                     WHERE run_id = ?1 AND kind = 'intent' AND state <> 'deleted'
                      ORDER BY id ASC",
                 )
                 .map_err(|e| format!("query intents failed: {e}"))?;

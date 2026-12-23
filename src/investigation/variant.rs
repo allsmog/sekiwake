@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::repo::{log_activity_with_usage, log_skipped};
+use crate::investigation::repo::{log_activity_with_usage, log_skipped, save_suspects};
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::tools_common::{ask_json, indexed_path};
 use crate::investigation::verifier::{severity_rank, verify_candidates};
@@ -204,6 +204,7 @@ pub(crate) async fn run_variant_analysis(
                     .map(|m| m.rationale.clone())
                     .unwrap_or_else(|| format!("CodeQL taint flow into {}", qh.sink_name));
                 candidates.push(CandidateBug {
+                    id: 0,
                     vuln_class: vc,
                     name: format!("CodeQL taint into {}: {rat}", qh.sink_name),
                     severity: "high".to_owned(),
@@ -254,6 +255,7 @@ pub(crate) async fn run_variant_analysis(
                 continue;
             }
             candidates.push(CandidateBug {
+                id: 0,
                 vuln_class: if pat.vuln_class.is_empty() {
                     "variant".to_owned()
                 } else {
@@ -280,24 +282,22 @@ pub(crate) async fn run_variant_analysis(
         }
     }
 
-    if !candidates.is_empty() {
-        verify_candidates(
-            store,
-            repo_root,
-            model,
-            files,
-            symbols,
-            nonce,
-            live,
-            run_id,
-            target_id,
-            goal_node_id,
-            candidates,
-            max_workers,
-            "variant",
-        )
-        .await;
-    }
+    save_suspects(store, run_id, "variant", &candidates)?;
+    verify_candidates(
+        store,
+        repo_root,
+        model,
+        files,
+        symbols,
+        nonce,
+        live,
+        run_id,
+        target_id,
+        goal_node_id,
+        max_workers,
+        "variant",
+    )
+    .await;
     Ok(())
 }
 
