@@ -80,10 +80,10 @@ struct Check {
     prompt: String,
 }
 
-/// Second look at the candidates of the sweep, the guard comparison, or the variant pass, by a
-/// model that is told to expect wrong ones. One call decides on a group of candidates without
-/// tools, because the prompt already holds their code and the places that call it. Real ones
-/// become findings. The others are kept as facts with the reason.
+/// Second look at the candidates of the sweep or the variant pass, by a model that is told to
+/// expect wrong ones. One call decides on a group of candidates without tools, because the
+/// prompt already holds their code and the places that call it. Real ones become findings. The
+/// others are kept as facts with the reason.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_candidates(
     store: &Store,

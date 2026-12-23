@@ -433,11 +433,10 @@ pub(crate) fn settle_run(
         let mut st = conn
             .prepare(
                 "SELECT DISTINCT CASE kind WHEN 'planner_error' THEN 'planning'
-                                           WHEN 'outlier_matrix' THEN 'guard comparison'
                                            ELSE tool END
                  FROM activity
                  WHERE run_id = ?1 AND is_error = 1
-                   AND kind IN ('step_error','planner_error','outlier_matrix')",
+                   AND kind IN ('step_error','planner_error')",
             )
             .map_err(|e| format!("query failed steps failed: {e}"))?;
         let steps = st
@@ -452,7 +451,7 @@ pub(crate) fn settle_run(
                 "SELECT detail FROM activity
                  WHERE run_id = ?1 AND is_error = 1
                    AND kind IN ('worker_error','worker_stop','sweep_batch','step_error',
-                                'planner_error','outlier_matrix')
+                                'planner_error')
                  ORDER BY id LIMIT 1",
                 [run_id],
                 |r| r.get(0),

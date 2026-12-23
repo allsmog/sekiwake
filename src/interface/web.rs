@@ -762,6 +762,7 @@ fn classify_lane(worker: &str, kind: &str) -> &'static str {
         "live_verify"
     } else if w.starts_with("verify") {
         "verifier"
+    // Runs saved by v0.4.0 and before also have a guard comparison, called "outlier".
     } else if w.starts_with("sweep") || w.starts_with("outlier") || kind == "sweep_batch" {
         "sweep"
     } else if w.starts_with("variant") || kind == "variant_plan" {
