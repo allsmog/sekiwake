@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 
 use crate::governance::{confine_indexed, frame_untrusted};
 use crate::investigation::budget::MeteredModel;
+use crate::investigation::ranking::{RATING_TOKENS, Rater, choose_unread_code};
 use crate::investigation::repo::{
     build_graph_overview, log_activity_with_usage, log_skipped, log_step_error,
 };
@@ -22,12 +23,15 @@ use crate::surface::{
 /// Sweep requests per run, each with up to 24 KB of code from a few files. Enough to read all
 /// 283 code files of a mid-sized app.
 const SWEEP_MAX_BATCHES: usize = 64;
+/// Choosing what to read takes requests too. With fewer than this left by the turn limit,
+/// every one reads.
+const MIN_CHOICE_REQUESTS: usize = 12;
 const MAX_BATCH_FILES: usize = 5;
 /// Files per request when the unread code does not fit into the run otherwise. The model finds
 /// a little less in each of them, but more than nothing in files that are never sent.
 const MAX_FULL_BATCH_FILES: usize = 12;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
-const MAX_FILE_SLICE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_FILE_SLICE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateBug {
@@ -148,11 +152,43 @@ pub(crate) async fn run_extract_sweep(
     let enough = 1.0 - (1.0 - model.budget().used().0) / 3.0;
     let requests = model.budget().turns_until(enough);
     let requests = requests.clamp(1, SWEEP_MAX_BATCHES);
-    let pack =
-        |max_files| pack_file_batches(repo_root, &unread, symbols, nonce, requests, max_files);
-    let (mut batches, mut unsent) = pack(MAX_BATCH_FILES);
+    let pack = |code: &[UnreadFile], requests, max_files| {
+        pack_file_batches(repo_root, code, symbols, nonce, requests, max_files)
+    };
+    let (mut batches, mut unsent) = pack(&unread, requests, MAX_BATCH_FILES);
     if !unsent.is_empty() {
-        (batches, unsent) = pack(MAX_FULL_BATCH_FILES);
+        (batches, unsent) = pack(&unread, requests, MAX_FULL_BATCH_FILES);
+    }
+    let mut chosen_from = String::new();
+    // At most five eighths of what any limit leaves for the sweep goes into ratings.
+    let affordable = model.budget().requests_until(enough, RATING_TOKENS);
+    let ratings = affordable.min(requests) * 5 / 8;
+    // A diff review keeps its order: changed files first, then their neighbors.
+    if !unsent.is_empty() && scope.is_none() && requests >= MIN_CHOICE_REQUESTS && ratings > 0 {
+        update_live(live, |s| {
+            s.status = format!("sweep: choosing what to read in {} files", unread.len());
+        });
+        let rater = Rater {
+            store,
+            live,
+            model: &model,
+            run_id,
+            goal_node_id,
+            nonce,
+            max_workers,
+        };
+        // Nor do they take more requests than the code that does not fit would need.
+        let (missing, _) = pack(unsent.make_contiguous(), ratings, MAX_FULL_BATCH_FILES);
+        let choice = choose_unread_code(&rater, repo_root, symbols, &unread, missing.len());
+        if let Some(choice) = choice.await {
+            let requests = requests - choice.requests;
+            (batches, unsent) = pack(&choice.code, requests, MAX_FULL_BATCH_FILES);
+            chosen_from = format!(
+                " (the model chose what to read first from the function names of {} of {} files)",
+                choice.rated_files,
+                unread.len()
+            );
+        }
     }
     let planned: HashSet<&String> = batches
         .iter()
@@ -196,8 +232,9 @@ pub(crate) async fn run_extract_sweep(
                     }
                 }
             }
-            let names: Vec<&str> = batch.files.iter().map(|(p, _)| p.as_str()).collect();
-            let names = names.join(", ");
+            // Pieces of one file can share a request.
+            let names: BTreeSet<&str> = batch.files.iter().map(|(p, _)| p.as_str()).collect();
+            let names = Vec::from_iter(names).join(", ");
             let detail = match &res {
                 Ok(_) => names,
                 Err(err) => format!("{err}; not swept: {names}"),
@@ -252,7 +289,7 @@ pub(crate) async fn run_extract_sweep(
             ", to keep part of the run limit for the checks".to_owned()
         };
         let what = format!(
-            "{} file(s) not sent and {in_part} sent in part{why}",
+            "{} file(s) not sent and {in_part} sent in part{why}{chosen_from}",
             left.len() - in_part
         );
         log_skipped(store, run_id, goal_node_id, &what);
@@ -348,11 +385,10 @@ fn slice_unread(
     file_bytes: usize,
     defs: &[SymbolDef],
 ) -> (String, Vec<usize>) {
-    let is_fn = |d: &&SymbolDef| matches!(d.kind.as_str(), "fn" | "method" | "export");
     // The first slice of a large file starts at its first function, skipping license and imports.
     let first_fn_line = defs
         .iter()
-        .find(is_fn)
+        .find(|d| d.is_function())
         // The file can have got shorter since it was indexed.
         .map_or(1, |d| {
             d.line_start.min(all_lines.len()).saturating_sub(2).max(1)
@@ -373,7 +409,7 @@ fn slice_unread(
         let mut prev = None;
         for &n in unread.iter().filter(|n| **n >= from) {
             if prev.is_some_and(|p| p + 1 != n) {
-                text.push_str("... [lines already reviewed] ...\n");
+                text.push_str("... [lines left out] ...\n");
             }
             prev = Some(n);
             let row = format!("{n}: {}\n", all_lines[n - 1]);
@@ -391,7 +427,9 @@ fn slice_unread(
     let last_line = sent.last().copied().unwrap_or(0);
     if last_line + 40 < all_lines.len()
         && let Some(later) = defs.iter().find(|d| {
-            is_fn(d) && d.line_start > last_line + 20 && unread.binary_search(&d.line_start).is_ok()
+            d.is_function()
+                && d.line_start > last_line + 20
+                && unread.binary_search(&d.line_start).is_ok()
         })
     {
         text.push_str("... [jumping to later functions] ...\n");
@@ -408,7 +446,7 @@ fn slice_unread(
 }
 
 /// Collapses ascending line numbers into inclusive ranges.
-fn to_ranges(lines: &[usize]) -> Vec<(i64, i64)> {
+pub(crate) fn to_ranges(lines: &[usize]) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = Vec::new();
     for &n in lines {
         let n = n as i64;

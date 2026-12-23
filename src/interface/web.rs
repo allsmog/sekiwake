@@ -808,7 +808,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
             let (w, k, err, it, ot, crt, cwt) = row;
             let lane = classify_lane(&w, &k);
             let e = by_lane.entry(lane).or_default();
-            if k == "tool_use" || k == "sweep_batch" {
+            if matches!(k.as_str(), "tool_use" | "sweep_batch" | "rank_batch") {
                 e.tool_calls += 1;
             }
             if err != 0 {

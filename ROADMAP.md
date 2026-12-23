@@ -139,6 +139,48 @@ default model uses, and without it in brackets.
 - In every Juice Shop run with one-call checks one to three workers of the main review
   failed in the bridge. The older rows had similar failures.
 
+#### Choosing what to read first on large projects, 2026-12-23
+
+When the unread code does not fit into the 64 requests of the sweep, the model rates files by
+path and function names, then the functions of the best files, and the sweep starts with the
+best rated code. Same model and prices as above. Blind graders, models too, counted the
+different real weaknesses. First, only the sweep and its checks on four large code bases:
+
+| Repository | Most functions and calls first | Not real | Cost | Best rated first | Not real | Cost |
+|---|---|---|---|---|---|---|
+| DSpace | 13 (1) | 34 | $0.14 | **42** (18) | 37 | $0.19 |
+| OpenClaw | 14 (2) | 45 | $0.13 | **22** (7) | 62 | $0.21 |
+| Airflow | 4 (0) | 11 | $0.10 | **14** (3) | 55 | $0.20 |
+| GPAC | 13 (6) | 69 | $0.17 | **82** (30) | 68 | $0.28 |
+| All four | 44 (9) | 159 | $0.54 | **160** (58) | 222 | $0.87 |
+
+Second, five mid-sized code bases (mruby, njs, Trivy, one module of DSpace, the extensions of
+OpenClaw) were read in full once, and graders found 226 real weaknesses. Then the order was
+replayed with fewer requests. A weakness counts when its lines would have been sent. Averages
+of two rounds of ratings, high impact in brackets:
+
+| Requests | Most functions and calls first | The same pieces of code without ratings | Best rated first |
+|---|---|---|---|
+| 64 | 117 (15) | 132 (15) | **175** (29) |
+| 34 | 63 (10) | 55 (8) | **116** (20) |
+| 12 | 14 (3) | 16 (3) | **58** (7) |
+
+- Pieces of code cut at functions fill a request better, which gives 13% more. The ratings give
+  another 33%.
+- By size, for four of the code bases replayed with fewer and fewer requests: with 1.2 times the
+  code that fits, 156 against 139 in the usual order, and the same pieces without ratings find
+  156 too. With 1.5 times 157 against 116 (137 without ratings), with 2 times 139 against 90
+  (102), with 4 times 86 against 40 (39). So the ratings add something from about 1.35 times on.
+- In the real runs rating first finds 3.6 times as many real weaknesses for 1.6 times the price,
+  so each one costs 44% of what it did. GPAC gives about half of the sum. Without it the three
+  others go from 31 to 78, and each one costs 62%. On OpenClaw the price for each stays the same.
+- A whole review also has the main review, which is the same for both, so its gain is smaller.
+- One run for each repository and order, with a test build from shortly before the last fixes.
+  They changed how failed ratings are reported and how ratings are planned under a cost limit.
+- An earlier grading of the same DSpace findings counted 18 real ones in the usual order, not 13.
+- Each of the four repositories has one published bug. Neither order named it, because its code
+  was almost never among the code that was sent.
+
 #### Reading every code file with the default model, 2026-12-21
 
 60 reviews with `claude-haiku-5-5` for $13.50, three of each project and build on

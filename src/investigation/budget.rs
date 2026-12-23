@@ -394,8 +394,8 @@ impl BudgetTracker {
         self.record_for(&self.model_id, usage);
     }
 
-    /// Records the usage of one model request priced for `model_id` (checking custom prices first).
-    pub fn record_for(&self, model_id: &str, usage: TokenUsage) {
+    /// The price of one model request, by the operator's own prices first.
+    fn price(&self, model_id: &str, usage: TokenUsage) -> Option<f64> {
         let custom = {
             let prices = self
                 .custom_prices
@@ -403,7 +403,7 @@ impl BudgetTracker {
                 .unwrap_or_else(PoisonError::into_inner);
             custom_price_for(&prices, model_id)
         };
-        let cost = match custom {
+        match custom {
             Some(p) => Some(compute_cost_usd(
                 p.input_per_mtok,
                 p.output_per_mtok,
@@ -411,7 +411,12 @@ impl BudgetTracker {
                 usage,
             )),
             None => request_cost_usd(model_id, usage),
-        };
+        }
+    }
+
+    /// Records the usage of one model request priced for `model_id` (checking custom prices first).
+    pub fn record_for(&self, model_id: &str, usage: TokenUsage) {
+        let cost = self.price(model_id, usage);
         {
             let mut ledger = self.ledger();
             ledger.usage.add(usage);
@@ -557,6 +562,27 @@ impl BudgetTracker {
             // Rounding must not add a turn that the share does not hold.
             (usable * enough - used - 1e-9).ceil() as usize
         })
+    }
+
+    /// Requests of `tokens` each that fit before `enough` of the token or cost limit is used.
+    pub(crate) fn requests_until(&self, enough: f64, tokens: u64) -> usize {
+        let usage = TokenUsage {
+            input_tokens: tokens,
+            ..Default::default()
+        };
+        let price = self.price(&self.model_id, usage).unwrap_or_default();
+        let ledger = self.ledger();
+        let left = |cap: Option<f64>, reserve: f64, used: f64, each: f64| {
+            cap.map_or(f64::INFINITY, |cap| {
+                ((cap - reserve) * enough - used) / each
+            })
+        };
+        let cap = self.budget.max_tokens.map(|n| n as f64);
+        let (reserve, used) = (self.wrapup_reserve_tokens(), ledger.usage.total());
+        let by_tokens = left(cap, reserve as f64, used as f64, tokens as f64);
+        let (cap, reserve) = (self.budget.max_cost_usd, self.wrapup_reserve_cost_usd());
+        let by_cost = left(cap, reserve, ledger.cost_usd, price);
+        by_tokens.min(by_cost) as usize
     }
 
     /// Refuses more work of the sweep once `enough` is used, so that the checks get the rest.
@@ -737,6 +763,31 @@ mod tests {
             assert!(tracker.can_dispatch_until(used + 0.01).is_ok());
             let refused = tracker.can_dispatch_until(used).unwrap_err();
             assert!(refused.contains(flag), "{refused}");
+        }
+    }
+
+    #[test]
+    fn planned_requests_fit_the_tighter_of_the_token_and_cost_limits() {
+        // 950,000 tokens and $0.03 of $0.06 are usable, and each request costs $0.002.
+        for (max_tokens, max_cost_usd, fit) in [
+            (Some(1_000_000), None, 23),
+            (Some(1_000_000), Some(0.06), 7),
+            (Some(1_000_000), Some(1.0), 23),
+            (None, None, usize::MAX),
+        ] {
+            let budget = RunBudget {
+                max_tokens,
+                max_cost_usd,
+                ..RunBudget::default()
+            };
+            let tracker = BudgetTracker::new("claude-haiku-5-5", budget);
+            assert_eq!(tracker.requests_until(0.5, 20_000), fit);
+            tracker.record(TokenUsage {
+                input_tokens: 1_000_000,
+                ..Default::default()
+            });
+            let none_left = max_tokens.is_some();
+            assert_eq!(tracker.requests_until(0.5, 20_000) == 0, none_left);
         }
     }
 

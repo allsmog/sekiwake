@@ -25,6 +25,12 @@ pub struct SymbolDef {
     pub line_end: usize,
 }
 
+impl SymbolDef {
+    pub(crate) fn is_function(&self) -> bool {
+        matches!(self.kind.as_str(), "fn" | "method" | "export")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SymbolCall {
     pub callee: String,
@@ -178,10 +184,7 @@ impl SymbolIndex {
                 continue;
             }
             let def_count = defs.len() as u64;
-            let fn_defs: Vec<&SymbolDef> = defs
-                .iter()
-                .filter(|d| matches!(d.kind.as_str(), "fn" | "method" | "export"))
-                .collect();
+            let fn_defs: Vec<&SymbolDef> = defs.iter().filter(|d| d.is_function()).collect();
             let raw_body_lines: usize = fn_defs
                 .iter()
                 .map(|d| d.line_end.saturating_sub(d.line_start) + 1)
@@ -347,6 +350,25 @@ impl SymbolIndex {
     pub(crate) fn calls_to(&self, name: &str) -> &[SymbolCall] {
         let calls = self.calls_by_name.get(&name.to_ascii_lowercase());
         calls.map_or(&[], Vec::as_slice)
+    }
+
+    /// Every file's calls as (line, name of the function called), in line order. `a.b()` is
+    /// indexed as both `b` and `a.b`; only the longer name is returned.
+    pub(crate) fn calls_by_file(&self) -> HashMap<&str, Vec<(usize, &str)>> {
+        let mut out: HashMap<&str, Vec<(usize, &str)>> = HashMap::new();
+        for call in self.calls_by_name.values().flatten() {
+            let calls = out.entry(&call.file_path).or_default();
+            calls.push((call.line, &call.callee));
+        }
+        for calls in out.values_mut() {
+            calls.sort_unstable();
+            let tails: HashSet<(usize, &str)> = calls
+                .iter()
+                .filter_map(|(line, name)| Some((*line, name.rsplit_once('.')?.1)))
+                .collect();
+            calls.retain(|call| !tails.contains(call));
+        }
+        out
     }
 
     pub fn find_definitions(
