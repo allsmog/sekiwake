@@ -161,15 +161,8 @@ pub(crate) fn format_repo_rules_block(nonce: &str, repo_rules: Option<&str>) -> 
     )
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 #[cfg(test)]

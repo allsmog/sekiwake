@@ -27,6 +27,12 @@ Each release gets an entry a user can read: what changed for them and why.
   of a single line. A project with more than about 750 code files or 1 MB of code is
   still read in part, and the run says how many files were left out. Tests and HTML
   templates are still not swept.
+- **On a larger project the model chooses what to read first.** It rates the files by path
+  and function names, then the functions of the best files, and the sweep starts with the
+  best rated code. Before, it started with the files that have the most functions and
+  calls. In tests with a small model that is not the default one, the sweep of four large
+  projects found 160 real weaknesses instead of 44, for about 1.6 times the price.
+  A review of changes keeps the usual order.
 - **Expect more findings and a higher cost on larger projects.** On that app, with
   another small model, a review found about 91 real weaknesses instead of 36, for about
   $0.16 instead of $0.10 at Claude Haiku 5.5 prices. The default model takes more turns
@@ -37,8 +43,7 @@ Each release gets an entry a user can read: what changed for them and why.
 - **`--limit 90` makes a cheaper review.** On the app with 283 code files it found about
   91 real weaknesses for about $0.14, as many as with the default limit. It read the same
   files, up to twelve in a request. It can end as incomplete, because the search for
-  related findings comes last. The sweep starts with the files that have the most
-  functions and calls.
+  related findings comes last.
 - **A small limit goes to what matters most.** The sweep leaves a third of what is left
   of the limit for the checks. When it has to hold files back, the run ends as
   incomplete and names the flag to raise.

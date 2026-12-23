@@ -76,7 +76,9 @@ named like a command, write it as a path: `sekiwake ./open`.
 
 Sekiwake uses **tree-sitter AST analysis across 15 languages** to index symbols,
 find callers, and rank files for review. A planner and parallel workers trace
-findings through the code. Optional CodeQL data flow queries look for related
+findings through the code. A sweep then reads the code they left. On a large
+project the model first rates files and functions by name, and the sweep starts
+with the best rated ones. Optional CodeQL data flow queries look for related
 paths when the CLI and matching language pack are available locally.
 
 <details>

@@ -5774,32 +5774,192 @@ async fn sweep_sends_a_large_file_in_slices_and_counts_only_sent_lines() {
 /// A file can get shorter while the review runs, by an edit or a branch switch.
 #[tokio::test]
 async fn sweep_survives_a_file_that_got_shorter_during_the_review() {
-    let root = temp_dir("sweep-shorter-file");
+    for file_count in [80, 1] {
+        let root = temp_dir("sweep-shorter-file");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_padded_files(&repo, file_count);
+        // Types first and functions from line 422 on, until the functions are moved out.
+        let types = "type Id = string; // identifies one record\n".repeat(405);
+        let functions = "\nfunction run(q) {\n  return q;\n}\n".repeat(8);
+        let path = repo.join("src/types.ts");
+        fs::write(&path, format!("{types}{}{functions}", "\n".repeat(15))).unwrap();
+        let store = Store::open(&root.join("data")).unwrap();
+
+        let mut turns = intent_turns("src").to_vec();
+        turns.push(MockTurn::error(move || {
+            fs::write(&path, &types).unwrap();
+            strands::Error::other("the worker failed")
+        }));
+        if file_count > 1 {
+            // More code than one sweep reads, so one request rates files and four functions.
+            turns.extend([r#"{"0": 5}"#, r#"{"0": 5}"#, "{}", "{}", "{}"].map(MockTurn::text));
+        }
+        turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 80));
+        let model = fake_model(turns);
+        let mut cfg = coverage_config(&repo, model.clone());
+        cfg.enable_sweep = true;
+        cfg.limit_turns = 300;
+        let summary = run_review(&store, cfg).await.unwrap();
+
+        assert!(summary.warning.unwrap().contains("the worker failed"));
+        let sent = format!("{:?}", &model.requests()[3..]);
+        assert!(sent.contains("405: type Id = string"), "{file_count} files");
+        assert!(model.requests().len() < 70, "nothing is sent over and over");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// `count` files of 30 functions with a blank line after each, about 21 KB per file.
+fn write_padded_files(repo: &std::path::Path, count: usize) {
+    let padding = format!("  // {}\n", "padding ".repeat(11)).repeat(7);
+    for f in 0..count {
+        let body: String = (0..30)
+            .map(|i| format!("function f{f}_{i}(q) {{\n  return q;\n{padding}}}\n\n"))
+            .collect();
+        fs::write(repo.join(format!("src/f{f}.js")), body).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sweep_of_a_large_repository_reads_the_best_rated_functions_first() {
+    let root = temp_dir("sweep-choice");
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
-    // Types first and functions from line 422 on, until the functions are moved out.
-    let types = "type Id = string; // identifies one record\n".repeat(405);
-    let functions = "\nfunction run(q) {\n  return q;\n}\n".repeat(8);
-    let path = repo.join("src/types.ts");
-    fs::write(&path, format!("{types}{}{functions}", "\n".repeat(15))).unwrap();
+    write_padded_files(&repo, 80);
+    // The route that matters sits in the middle of a large file, below its decorators. The long
+    // function before it is split in two.
+    let filler = |name: &str| {
+        let padding = "    # padding\n".repeat(400);
+        format!("def {name}(q):\n{padding}    return q\n\n")
+    };
+    let route = "@app.route('/users/<id>', methods=['DELETE'])\n@login_required\ndef delete_user(id):\n    return db.run(body_marker + id)\n\n";
+    let admin = [&filler("first_helper"), route, &filler("last_helper")].concat();
+    fs::write(repo.join("src/admin.py"), admin).unwrap();
+    // The long lines right above this function already fill one piece of code.
+    let icons = format!("  home: '{}',\n", "x".repeat(1500)).repeat(6);
+    let notes = "// note\n".repeat(60);
+    let icons = format!(
+        "const icons = {{\n{icons}}};\nfunction icon(name) {{\n  return icons[name];\n}}\n{notes}"
+    );
+    fs::write(repo.join("src/icons.js"), icons).unwrap();
+    let small = "function quiet(q) {\n  return q;\n}\n\nfunction risky(q) {\n  return run(q);\n}\n";
+    fs::write(repo.join("src/small.js"), small).unwrap();
     let store = Store::open(&root.join("data")).unwrap();
 
-    let mut turns = intent_turns("src").to_vec();
-    turns.push(MockTurn::error(move || {
-        fs::write(&path, &types).unwrap();
-        strands::Error::other("the worker failed")
-    }));
-    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 80));
-    let model = fake_model(turns);
-    let mut cfg = coverage_config(&repo, model.clone());
-    cfg.enable_sweep = true;
-    cfg.limit_turns = 300;
-    let summary = run_review(&store, cfg).await.unwrap();
+    // Reviews with these replies first, each worth 20,000 tokens when there is a token limit.
+    // Returns the requests for ratings, those that read code, and what the user sees.
+    let review =
+        async |limit, max_tokens: Option<u64>, replies: &[&str], diff| {
+            let tokens = max_tokens.map_or(0, |_| 20_000);
+            let mut turns = finish_turns();
+            let rest = std::iter::repeat_n(EMPTY_EXTRACT, 80);
+            turns.extend(replies.iter().copied().chain(rest).map(|reply| {
+                MockTurn::text(reply).with_usage(strands::Usage::new(tokens, 0, tokens))
+            }));
+            let model = fake_model(turns);
+            let mut cfg = coverage_config(&repo, model.clone());
+            cfg.enable_sweep = true;
+            cfg.limit_turns = limit;
+            cfg.budget.max_tokens = max_tokens;
+            let summary = run_review_with_diff(&store, cfg, diff).await.unwrap();
+            let requests: Vec<String> = model.requests().iter().map(|r| format!("{r:?}")).collect();
+            let with = |text: &str| -> Vec<String> {
+                let requests = requests.iter().filter(|r| r.contains(text));
+                requests.cloned().collect()
+            };
+            let (ratings, sweep) = (with("Rate these entries"), with("Extract candidate"));
+            let (left_out, warning) = (summary.skipped.join("; "), summary.warning);
+            (ratings, sweep, left_out, warning.unwrap_or_default())
+        };
 
-    assert!(summary.warning.unwrap().contains("the worker failed"));
-    let sent = format!("{:?}", &model.requests()[3..]);
-    assert!(sent.contains("405: type Id = string"));
-    assert!(model.requests().len() < 10, "nothing is sent over and over");
+    // One request rates files, then four rate functions, those of the best file first. One
+    // unusable reply of several does not make the run incomplete.
+    let files = r#"{"80": 4}"#;
+    let functions = r##"{"#2402": "5", "5": 5, "2400": 3, "2401": 3, "2403": 3, "2404": 3}"##;
+    let rated = [files, functions, "{}", "no", r#"{"2406": 5}"#];
+    let chosen = " (the model chose what to read first from the function names of 83 of 83 files)";
+    for (case, limit, reads, replies) in [
+        ("files and functions", 300, 59, rated),
+        (
+            "functions only",
+            300,
+            59,
+            ["{}", "{}", "{}", "{}", r#"{"2402": 5}"#],
+        ),
+        (
+            "files only",
+            300,
+            59,
+            [files, "[1]", r#"{"99999": 5}"#, r#"{"a": {}}"#, "no"],
+        ),
+        ("small limit", 90, 49, rated),
+    ] {
+        let (ratings, sweep, left_out, warning) = review(limit, None, &replies, None).await;
+        assert_eq!((ratings.len(), sweep.len()), (5, reads), "{case}");
+        assert!(ratings[0].contains("#80 src/admin.py: first_helper, delete_user, last_helper"));
+        let entry = "#2402 src/admin.py:404 @app.route('/users/<id>', methods=['DELETE']) @login_required def delete_user(id): | calls: app.route, db.run";
+        assert!(ratings[1..].iter().any(|r| r.contains(entry)), "{case}");
+        assert!(!ratings.iter().any(|r| r.contains("body_marker")));
+        // The route goes first, with its decorators.
+        for row in [
+            "404: @app.route",
+            "405: @login_required",
+            "406: def delete_user",
+            "407: ",
+        ] {
+            assert!(sweep[0].contains(row), "{case}: {row}");
+        }
+        let why = match limit {
+            300 => " at the 64-request sweep limit",
+            _ => ", to keep part of the run limit for the checks",
+        };
+        assert!(
+            left_out.contains(&format!("{why}{chosen}")),
+            "{case}: {left_out}"
+        );
+        assert_eq!(
+            warning.contains("raise --limit"),
+            limit < 300,
+            "{case}: {warning}"
+        );
+        let failed = warning.contains("choosing what to read failed");
+        assert_eq!(failed, case == "files only", "{case}: {warning}");
+        if replies == rated {
+            // Code rated 5 goes before code rated 3, whatever file it is in. A small file stays
+            // whole.
+            let at = |text| sweep[0].find(text).expect(text);
+            assert!(at("def delete_user") < at("function f0_5("));
+            assert!(at("function f0_5(") < at("function quiet("));
+            assert!(at("function risky(") < at("def first_helper"));
+        }
+    }
+
+    // Without a usable rating the sweep keeps its usual order.
+    let (ratings, sweep, left_out, warning) = review(300, None, &["not json"], None).await;
+    assert_eq!((ratings.len(), sweep.len()), (1, 64));
+    assert!(sweep[0].contains("function f0_0(") && !left_out.contains("chose"));
+    assert!(
+        warning.contains("choosing what to read failed"),
+        "{warning}"
+    );
+
+    // So it does with few requests and in a diff review.
+    let changed: Vec<String> = (0..80).map(|f| format!("src/f{f}.js")).collect();
+    for (limit, reads, diff) in [(20, 9, None), (300, 64, Some(changed))] {
+        let (ratings, sweep, left_out, _) = review(limit, None, &[], diff).await;
+        assert_eq!((ratings.len(), sweep.len()), (0, reads));
+        assert!(!left_out.contains("chose"), "{left_out}");
+    }
+
+    // A token limit that is good for 6 requests of the sweep pays for few ratings.
+    let (ratings, sweep, left_out, warning) = review(300, Some(200_000), &rated[..2], None).await;
+    assert_eq!((ratings.len(), sweep.len()), (2, 5));
+    assert!(left_out.contains(&format!(
+        "to keep part of the run limit for the checks{chosen}"
+    )));
+    assert!(warning.contains("raise --max-tokens"), "{warning}");
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -5840,8 +6000,9 @@ async fn sweep_sends_every_code_file_of_a_mid_sized_repo() {
         let code = format!("function f{i}(q) {{\n  return q + {i};\n}}\n");
         fs::write(repo.join(format!("src/f{i}.js")), code).unwrap();
     }
-    let review = async |limit| {
+    let review = async |limit, ratings| {
         let mut turns = finish_turns();
+        turns.extend(std::iter::repeat_n(MockTurn::text("{}"), ratings));
         turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 60));
         let store = Store::open(&root.join(format!("data-{limit}"))).unwrap();
         let mut cfg = coverage_config(&repo, fake_model(turns));
@@ -5849,13 +6010,17 @@ async fn sweep_sends_every_code_file_of_a_mid_sized_repo() {
         cfg.limit_turns = limit;
         serde_json::to_value(run_review(&store, cfg).await.unwrap()).unwrap()
     };
-    let summary = review(300).await;
+    let summary = review(300, 0).await;
     assert_eq!(summary["coverage"]["modules_audited"], 300);
     assert_eq!(summary["skipped"], json!([]));
-    // A small limit leaves 21 requests. They take up to 12 files each instead of 5, and the
-    // run says that the sweep stopped early, although no cap was reached.
-    let summary = review(40).await;
-    assert_eq!(summary["coverage"]["modules_audited"], 21 * 12);
+    // A small limit leaves 21 requests. Two of them rate the code, which is all alike. The
+    // others take up to 12 files each instead of 5, and the run says that the sweep stopped
+    // early, although no cap was reached.
+    let summary = review(40, 2).await;
+    assert_eq!(summary["coverage"]["modules_audited"], 19 * 12);
+    // With 24 requests only the code for one more is left, so one request rates.
+    let summary = review(45, 1).await;
+    assert_eq!(summary["coverage"]["modules_audited"], 23 * 12);
     let warning = summary["warning"].to_string();
     assert!(
         warning.contains("is incomplete: the sweep ended early to keep part of the limit"),
@@ -6167,6 +6332,8 @@ async fn a_small_limit_goes_to_the_most_severe_candidates() {
     candidates.push(eval_candidate("src/f99.js", 3));
     candidates.last_mut().unwrap()["severity"] = json!("critical");
     let mut turns = finish_turns();
+    // Two requests rate the code, which is all alike, so the usual order stays.
+    turns.extend(["{}"; 2].map(MockTurn::text));
     turns.push(MockTurn::text(
         json!({"candidates": candidates}).to_string(),
     ));
@@ -6181,14 +6348,14 @@ async fn a_small_limit_goes_to_the_most_severe_candidates() {
     let summary = run_review(&store, cfg).await.unwrap();
 
     // Planning took 5 of the 36 turns that new work may use. Two thirds of the other 31 are
-    // for the sweep, so 21 of its 30 requests go out.
+    // for the sweep: 2 requests that rate the code and 19 of the 30 that would read it all.
     let requests = model.requests();
     let texts: Vec<_> = requests.iter().map(|r| r.messages[0].text()).collect();
     let sweep = |t: &&String| t.contains("Extract candidate");
-    assert_eq!(texts.iter().filter(sweep).count(), 21);
+    assert_eq!(texts.iter().filter(sweep).count(), 19);
     let skipped = serde_json::to_value(&summary).unwrap()["skipped"].to_string();
     let line =
-        "108 file(s) not sent and 0 sent in part, to keep part of the run limit for the checks";
+        "132 file(s) not sent and 0 sent in part, to keep part of the run limit for the checks";
     assert!(skipped.contains(line), "{skipped}");
     assert!(texts[26].contains("src/f99.js:3-3"), "{}", texts[26]);
     let warning = summary.warning.unwrap();
@@ -6220,6 +6387,8 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
         .map(|i| eval_candidate(&format!("src/f{i}.js"), 2))
         .collect();
     let mut turns = finish_turns();
+    // One request rates the files, which are all alike, so the usual order stays.
+    turns.push(MockTurn::text("{}"));
     turns.push(MockTurn::text(
         json!({"candidates": candidates}).to_string(),
     ));

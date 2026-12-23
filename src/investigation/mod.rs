@@ -5,6 +5,7 @@ mod planner;
 pub mod playbooks;
 pub mod prompts;
 mod proof_router;
+mod ranking;
 mod repo;
 mod sweep;
 mod threat_model;

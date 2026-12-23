@@ -530,7 +530,7 @@ fn functions_at<'a>(defs: &'a [SymbolDef], spots: &[(usize, usize)]) -> Vec<&'a 
             .any(|&(from, to)| d.line_start <= to && d.line_end >= from)
     };
     defs.iter()
-        .filter(|d| matches!(d.kind.as_str(), "fn" | "method" | "export") && holds(d))
+        .filter(|d| d.is_function() && holds(d))
         .collect()
 }
 
