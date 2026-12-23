@@ -12,9 +12,9 @@ use strands::{ContentBlock, Usage};
 use sekiwake::finding::to_judge_findings;
 use sekiwake::governance::confine_path;
 use sekiwake::investigation::{
-    BudgetTracker, DEFAULT_PARALLEL_WORKERS, ReviewOptions, RunBudget, RunConfig, ThreatModelMode,
-    TokenUsage, find_semantic_duplicate_intent, run_review, run_review_with_diff,
-    run_review_with_options,
+    BudgetTracker, DEFAULT_PARALLEL_WORKERS, ReviewOptions, RunBudget, RunConfig, RunSummary,
+    ThreatModelMode, TokenUsage, cancel_live_worker, find_semantic_duplicate_intent, run_review,
+    run_review_with_diff, run_review_with_options, run_to_continue,
 };
 use sekiwake::platform::Store;
 use sekiwake::runtime::{ProviderKind, fake_model, provider_for_model};
@@ -4568,6 +4568,20 @@ fn durability_sql(store: &Store, sql: &str) -> String {
         .unwrap()
 }
 
+/// What `--continue` without a number asks for.
+const GO_ON: ReviewOptions = ReviewOptions {
+    continue_run: Some(None),
+    diff_scope: None,
+    diff_name: None,
+    initial_vault: None,
+    custom_prices: std::collections::BTreeMap::new(),
+};
+
+/// Goes on with the newest run, as the same command with `--continue` does.
+async fn go_on(store: &Store, cfg: RunConfig) -> Result<RunSummary, String> {
+    run_review_with_options(store, cfg, GO_ON).await
+}
+
 /// Runs a review and drops it, as closing the terminal does, once the model got `requests`.
 async fn stop_after(
     store: &Store,
@@ -4590,6 +4604,11 @@ async fn stop_after(
 /// A reply that does not come before the test stops the review.
 fn no_reply() -> MockTurn {
     MockTurn::text("Late.").with_delay(Duration::from_secs(600))
+}
+
+fn sent_texts(model: &MockModel) -> Vec<String> {
+    let requests = model.requests();
+    requests.iter().map(|r| r.messages[0].text()).collect()
 }
 
 const WAITING: &str =
@@ -4635,8 +4654,14 @@ fn killed_run_keeps_its_usage_and_is_settled_once_its_heartbeat_is_stale() {
     assert_eq!(durability_sql(&live, RUN_ROW), "running|1500|120|0");
     assert_eq!(durability_sql(&live, INTENT_STATE), "running");
 
+    let cfg = |model| durability_review_config(root.join("repo"), model);
+    let ask = || run_to_continue(&store, &cfg(fake_model([])), &GO_ON);
+    let err = ask().unwrap_err();
+    assert!(err.contains("run #1 is still going"), "{err}");
     child.kill().unwrap();
     child.wait().unwrap();
+    // Going on does not wait for the heartbeat to get old.
+    assert_eq!(ask(), Ok(1));
     store
         .with_conn(|c| {
             c.execute_batch("UPDATE exploration_nodes SET last_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes') WHERE kind = 'goal'")
@@ -4652,6 +4677,15 @@ fn killed_run_keeps_its_usage_and_is_settled_once_its_heartbeat_is_stale() {
         sekiwake::finding::list_findings(&settled, 1).unwrap().len(),
         1
     );
+
+    // The check of the killed worker starts over.
+    let done = MockTurn::text("Done.").with_usage(Usage::new(40, 5, 45));
+    let model = fake_model([done]);
+    let summary = runtime.block_on(go_on(&store, cfg(model.clone()))).unwrap();
+    assert_eq!((summary.run_id, summary.findings.len()), (1, 1));
+    assert_eq!((model.requests().len(), summary.spend.turns), (1, 1));
+    assert_eq!(durability_sql(&store, RUN_ROW), "completed|1540|125|1");
+    assert_eq!(durability_sql(&store, INTENT_STATE), "done");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -4946,7 +4980,10 @@ async fn run_status_is_partial_or_failed_when_work_is_lost() {
     assert!(reason.contains("provider is down"), "{reason}");
     let warning = summary.warning.unwrap();
     assert!(warning.contains("1 of 2 checks failed"), "{warning}");
-    assert!(warning.contains("Run the same command again"), "{warning}");
+    assert!(
+        warning.contains("same command with --continue"),
+        "{warning}"
+    );
 
     // The planner fails in round 2: partial.
     let model = fake_model([
@@ -5947,7 +5984,7 @@ async fn sweep_of_a_large_repository_reads_the_best_rated_functions_first() {
             "{case}: {left_out}"
         );
         assert_eq!(
-            warning.contains("raise --limit"),
+            warning.contains("part of --limit"),
             limit < 300,
             "{case}: {warning}"
         );
@@ -5986,7 +6023,7 @@ async fn sweep_of_a_large_repository_reads_the_best_rated_functions_first() {
     assert!(left_out.contains(&format!(
         "to keep part of the run limit for the checks{chosen}"
     )));
-    assert!(warning.contains("raise --max-tokens"), "{warning}");
+    assert!(warning.contains("part of --max-tokens"), "{warning}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -6051,7 +6088,7 @@ async fn sweep_sends_every_code_file_of_a_mid_sized_repo() {
     assert_eq!(summary["coverage"]["modules_audited"], 23 * 12);
     let warning = summary["warning"].to_string();
     assert!(
-        warning.contains("is incomplete: the sweep ended early to keep part of the limit"),
+        warning.contains("is incomplete: the sweep ended early to keep part of --limit"),
         "{warning}"
     );
 
@@ -6390,10 +6427,27 @@ async fn a_small_limit_goes_to_the_most_severe_candidates() {
     for what in [
         "planned checks never started",
         "turn limit reached",
-        "raise --limit to review more",
+        "Run the same command with --continue to go on",
     ] {
         assert!(warning.contains(what), "{warning}");
     }
+
+    // The same command goes on with the files and candidates that are left, and no others.
+    let checks = (1..=8).map(|id| json!({"id": id, "real": false, "trace": "q is a constant"}));
+    let either = json!({"candidates": [], "checks": checks.collect::<Vec<_>>()}).to_string();
+    let model = fake_model(std::iter::repeat_n(MockTurn::text(either), 80));
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let summary = go_on(&store, cfg).await.unwrap();
+    assert_eq!((summary.run_id, summary.status.as_str()), (1, "completed"));
+    assert_eq!(summary.skipped, Vec::<String>::new());
+    let texts = sent_texts(&model);
+    let sweep = |t: &&String| t.contains("Extract candidate");
+    assert_eq!(texts.iter().filter(sweep).count(), 132_usize.div_ceil(5));
+    assert_eq!(durability_sql(&store, WAITING), "0");
+    let decided = "SELECT CAST(COUNT(*) AS TEXT) FROM exploration_nodes WHERE kind = 'fact'";
+    assert_eq!(durability_sql(&store, decided), "201");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -11248,8 +11302,8 @@ fn evidence_folders_are_private() {
 }
 
 #[tokio::test]
-async fn a_review_stopped_in_the_sweep_keeps_its_candidates() {
-    let root = temp_dir("stopped-sweep");
+async fn a_review_stopped_in_the_sweep_keeps_its_candidates_and_goes_on() {
+    let root = temp_dir("continue-sweep");
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     for i in 0..6 {
@@ -11267,34 +11321,359 @@ async fn a_review_stopped_in_the_sweep_keeps_its_candidates() {
     // The first of two sweep requests finds something, and the second never gets its answer.
     let mut turns = finish_turns();
     let found = json!({"candidates": [eval_candidate("src/f0.js", 2)]}).to_string();
-    turns.extend([MockTurn::text(found.clone()), no_reply()]);
+    turns.extend([
+        MockTurn::text(found).with_usage(Usage::new(1000, 10, 1010)),
+        no_reply(),
+    ]);
     let model = fake_model(turns);
     stop_after(&store, cfg(&model), ReviewOptions::default(), &model, 7).await;
     assert_eq!(durability_sql(&store, WAITING), "1");
     let read = "SELECT CAST(COUNT(DISTINCT asset_id) AS TEXT) FROM lines_read";
     assert_eq!(durability_sql(&store, read), "5");
 
-    // It also keeps what a later command needs to go on with it.
-    let begin = |field: &str| {
-        let sql = "SELECT CAST(json_extract(payload, '$.FIELD') AS TEXT) FROM exploration_nodes WHERE kind = 'begin'";
-        durability_sql(&store, &sql.replace("FIELD", field))
-    };
-    let method = "--model claude-haiku-5-5 (anthropic) --threat-model none --no-variant-analysis";
-    assert_eq!(begin("method"), method);
-    assert!(begin("files").contains("\"src/f5.js\":\""));
-    let planned = "SELECT group_concat(json_extract(payload, '$.round')) || (SELECT COUNT(*) FROM activity WHERE kind = 'planning_done') FROM exploration_nodes WHERE kind = 'intent'";
-    assert_eq!(durability_sql(&store, planned), "11");
+    // Going on plans nothing again, sends only the file that is left, and checks the candidate.
+    let model = fake_model([
+        MockTurn::text(EMPTY_EXTRACT).with_usage(Usage::new(200, 5, 205)),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
+    ]);
+    let summary = go_on(&store, cfg(&model)).await.unwrap();
+    let texts = sent_texts(&model);
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].contains("src/f5.js") && !texts[0].contains("src/f0.js"));
+    assert!(texts[1].contains("src/f0.js:2-2"), "{}", texts[1]);
+    assert_eq!((summary.run_id, summary.status.as_str()), (1, "completed"));
+    assert_eq!(summary.findings.len(), 1);
+    assert_eq!(durability_sql(&store, WAITING), "0");
+    // Turns count from here, tokens and cost over the whole run.
+    assert_eq!((summary.spend.turns, summary.usage.input_tokens), (2, 1200));
+    let cost = summary.spend.cost_usd.unwrap();
+    assert!(
+        (cost - (1200.0 * 0.1 + 15.0 * 0.5) / 1e6).abs() < 1e-9,
+        "{cost}"
+    );
 
-    // A run that goes to its end leaves none of its own waiting.
-    let mut turns = finish_turns();
-    turns.extend([
-        MockTurn::text(found),
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn going_on_repeats_lost_work_and_nothing_else() {
+    let (root, repo, store) = outcome_repo("continue-lost");
+    let live = sekiwake::investigation::LiveHandle::default();
+    let cfg = |model: &std::sync::Arc<MockModel>| {
+        let mut cfg = outcome_config(repo.clone(), model.clone());
+        cfg.enable_sweep = true;
+        cfg.limit_turns = 60;
+        cfg
+    };
+
+    // The user skips the first worker. The third and the sweep lose their provider.
+    cancel_live_worker(&live, "worker-r1-1");
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        intent_turn("p2", "Trace b", "src/b.js"),
+        intent_turn("p3", "Compare both", "src"),
+        MockTurn::text("Dispatched."),
+        MockTurn::text("Nothing found."),
+        outage(),
+        tool_turn("finish_review", "p4", json!({"reason": "done"})),
+        MockTurn::text("Done planning."),
+        outage(),
+    ]);
+    let mut first = cfg(&model);
+    first.live = Some(live);
+    let summary = run_review(&store, first).await.unwrap();
+    assert_eq!(newest_run_outcome(&store).3, "stopped,done,blocked");
+    let warning = summary.warning.unwrap();
+    assert!(warning.contains("provider is down"), "{warning}");
+
+    // The next part loses the provider again, and the one after that gets through.
+    let down = fake_model([outage(), outage()]);
+    let summary = go_on(&store, cfg(&down)).await.unwrap();
+    assert_eq!(
+        (down.requests().len(), summary.status.as_str()),
+        (2, "partial")
+    );
+    let model = fake_model([MockTurn::text("Nothing."), MockTurn::text(EMPTY_EXTRACT)]);
+    let summary = go_on(&store, cfg(&model)).await.unwrap();
+    let texts = sent_texts(&model);
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].contains("Compare both"), "{}", texts[0]);
+    assert!(texts[1].contains("Extract candidate"), "{}", texts[1]);
+    assert_eq!(
+        (summary.status.as_str(), summary.warning),
+        ("completed", None)
+    );
+    assert_eq!(newest_run_outcome(&store).3, "stopped,done,done");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn the_limits_count_from_where_the_run_goes_on() {
+    let (root, repo, store) = outcome_repo("continue-limit");
+    let cfg = |model: &std::sync::Arc<MockModel>| {
+        let mut cfg = outcome_config(repo.clone(), model.clone());
+        cfg.budget.max_tokens = Some(100_000);
+        cfg
+    };
+    // The limit ends the only worker in the middle of its check.
+    let read = || tool_turn("read_file", "w1", json!({"file_path": "src/a.js"}));
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::text("Dispatched."),
+        read(),
+        read().with_usage(Usage::new(90_000, 15_000, 105_000)),
+    ]);
+    let summary = run_review(&store, cfg(&model)).await.unwrap();
+    let warning = summary.warning.unwrap();
+    assert!(warning.contains("token limit reached"), "{warning}");
+    assert_eq!(warning.matches("--continue").count(), 1, "{warning}");
+    assert_eq!(summary.coverage.lines_read, 3);
+
+    // What it read counts as unread again until another worker finished the check.
+    let model = fake_model([no_reply()]);
+    stop_after(&store, cfg(&model), GO_ON, &model, 1).await;
+    let read = "SELECT CAST(COUNT(*) AS TEXT) FROM lines_read";
+    assert_eq!(durability_sql(&store, read), "0");
+    let done = MockTurn::text("Nothing found.").with_usage(Usage::new(50_000, 0, 50_000));
+    let summary = go_on(&store, cfg(&fake_model([done]))).await.unwrap();
+    assert_eq!(
+        (summary.status.as_str(), summary.warning),
+        ("completed", None)
+    );
+    assert_eq!(summary.usage.total(), 155_000);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn planning_goes_on_with_the_next_round() {
+    let (root, repo, store) = outcome_repo("continue-planning");
+    let cfg = |model: &std::sync::Arc<MockModel>| {
+        let mut cfg = outcome_config(repo.clone(), model.clone());
+        cfg.threat_model = ThreatModelMode::Pasta;
+        cfg.limit_turns = 45;
+        cfg
+    };
+    let model = fake_model([
+        MockTurn::text("# Threat model\nQuery strings reach eval in every handler."),
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::text("Dispatched."),
+        no_reply(),
+    ]);
+    stop_after(&store, cfg(&model), ReviewOptions::default(), &model, 4).await;
+
+    let model = fake_model([
+        MockTurn::text("Nothing found."),
+        tool_turn("finish_review", "p2", json!({"reason": "done"})),
+        MockTurn::text("Done planning."),
+    ]);
+    let summary = go_on(&store, cfg(&model)).await.unwrap();
+    assert_eq!(summary.status, "completed");
+    let texts = sent_texts(&model);
+    assert_eq!(texts.len(), 3);
+    assert!(texts[0].contains("Audit a"), "{}", texts[0]);
+    assert!(texts[1].contains("Planning round 2 of 2"), "{}", texts[1]);
+
+    // An outage in round 1 makes no progress, and does not end the planning either.
+    let model = fake_model([
+        MockTurn::text("# Threat model\nQuery strings reach eval in every handler."),
+        intent_turn("p1", "Audit b", "src/b.js"),
+        MockTurn::text("Dispatched."),
+        outage(),
+    ]);
+    let err = run_review(&store, cfg(&model)).await.unwrap_err();
+    assert!(err.contains("provider is down"), "{err}");
+    let model = fake_model([
+        MockTurn::text("Nothing found."),
+        tool_turn("finish_review", "p2", json!({"reason": "done"})),
+        MockTurn::text("Done planning."),
+    ]);
+    let summary = go_on(&store, cfg(&model)).await.unwrap();
+    assert_eq!((summary.run_id, model.requests().len()), (2, 3));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn files_that_changed_are_read_again_and_others_are_not() {
+    let (root, repo, store) = outcome_repo("continue-changed");
+    let file = |name: &str| repo.join(format!("src/{name}.js"));
+    fs::write(file("c"), "function c() {}\n").unwrap();
+    let cfg = |model: &std::sync::Arc<MockModel>| {
+        let mut cfg = outcome_config(repo.clone(), model.clone());
+        cfg.enable_sweep = true;
+        cfg.limit_turns = 60;
+        cfg
+    };
+    let guard = |name: &str| {
+        let file_path = format!("src/{name}.js");
+        json!({"summary": "input is checked", "file_path": file_path, "guard_verified": true})
+    };
+    let model = fake_model([
+        intent_turn("p1", "Audit all", "src"),
+        MockTurn::text("Dispatched."),
+        tools_turn([("record_fact", guard("a")), ("record_fact", guard("b"))]),
+        MockTurn::text("Done."),
+        tool_turn("finish_review", "p2", json!({"reason": "done"})),
+        MockTurn::text("Done planning."),
+        MockTurn::text(json!({"candidates": [eval_candidate("src/b.js", 2)]}).to_string()),
+        no_reply(),
+    ]);
+    stop_after(&store, cfg(&model), ReviewOptions::default(), &model, 8).await;
+
+    // An edit that keeps the old time, a deleted file, and one that was not there before.
+    let time = fs::metadata(file("a")).unwrap().modified().unwrap();
+    fs::write(file("a"), "function a(q) {\n  return edited(q);\n}\n").unwrap();
+    let edited = fs::File::options().append(true).open(file("a")).unwrap();
+    edited.set_modified(time).unwrap();
+    fs::remove_file(file("c")).unwrap();
+    fs::write(file("d"), "function d() {}\n").unwrap();
+
+    let model = fake_model([
         MockTurn::text(EMPTY_EXTRACT),
         MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
     ]);
-    let summary = run_review(&store, cfg(&fake_model(turns))).await.unwrap();
-    assert_eq!(summary.findings.len(), 1);
-    assert_eq!(durability_sql(&store, WAITING), "1");
+    let summary = go_on(&store, cfg(&model)).await.unwrap();
+    let texts = sent_texts(&model);
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].contains("return edited(q)") && texts[0].contains("src/d.js"));
+    assert!(!texts[0].contains("function b("), "{}", texts[0]);
+    assert!(!texts[0].contains("[deleted]"), "{}", texts[0]);
+    assert_eq!(summary.findings[0].file_path, "src/b.js");
+    let facts = "SELECT group_concat(json_extract(payload, '$.file_path')) FROM exploration_nodes WHERE kind = 'fact'";
+    assert_eq!(durability_sql(&store, facts), "src/b.js");
+    let noted = "SELECT summary FROM activity WHERE kind = 'continued'";
+    let noted = durability_sql(&store, noted);
+    assert!(noted.starts_with("2 file(s) changed"), "{noted}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_go_on_says_why_and_costs_nothing() {
+    let (root, repo, store) = outcome_repo("continue-refused");
+    let unused = fake_model([]);
+    let cfg = || outcome_config(repo.clone(), unused.clone());
+    let refused = |cfg: RunConfig, opts: ReviewOptions, why: &'static str| {
+        let store = store.clone();
+        async move {
+            let err = run_review_with_options(&store, cfg, opts)
+                .await
+                .unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+            err
+        }
+    };
+    let named = |id| ReviewOptions {
+        continue_run: Some(Some(id)),
+        ..Default::default()
+    };
+    refused(cfg(), GO_ON, "there is no saved run of").await;
+    refused(cfg(), named(9), "run #9 not found").await;
+
+    let model = fake_model([
+        intent_turn("p1", "Audit a", "src/a.js"),
+        MockTurn::text("Dispatched."),
+        no_reply(),
+    ]);
+    stop_after(
+        &store,
+        outcome_config(repo.clone(), model.clone()),
+        ReviewOptions::default(),
+        &model,
+        3,
+    )
+    .await;
+    let row = "SELECT status || stop_reason || limit_turns || finished_at FROM runs WHERE id = 1";
+    let before = durability_sql(&store, row);
+    let mut other = cfg();
+    other.repo_root = root.join("data");
+    refused(other, named(1), "run #1 reviewed").await;
+    let mut other = cfg();
+    other.model_id = "claude-opus-5-6".to_owned();
+    refused(other, GO_ON, "--model claude-opus-5-6 (anthropic)").await;
+    let mut other = cfg();
+    other.enable_sweep = true;
+    let err = refused(other, GO_ON, "Use the same options").await;
+    assert!(
+        err.contains("--no-sweep --no-variant-analysis`, and"),
+        "{err}"
+    );
+    let mut other = cfg();
+    other.goal = "Look for something else".to_owned();
+    refused(other, GO_ON, "another goal: \"Report honest outcomes\"").await;
+    let mut diff = GO_ON;
+    diff.diff_scope = Some(vec!["src/a.js".to_owned()]);
+    diff.diff_name = Some("--diff main".to_owned());
+    refused(cfg(), diff, "--no-variant-analysis --diff main`").await;
+    assert_eq!(durability_sql(&store, row), before);
+    assert_eq!(unused.requests().len(), 0);
+
+    // The default goal is no goal of its own. A run that went to its end stays as it is.
+    let mut same = outcome_config(repo.clone(), fake_model([MockTurn::text("Nothing found.")]));
+    same.goal = sekiwake::investigation::default_goal(&repo);
+    let summary = go_on(&store, same).await.unwrap();
+    assert_eq!(summary.status, "completed");
+    let goal = "SELECT goal FROM runs WHERE id = 1";
+    assert_eq!(durability_sql(&store, goal), "Report honest outcomes");
+    refused(cfg(), GO_ON, "run #1 is complete").await;
+    // A typed goal finds its own run first, although a newer one has another goal.
+    let mut newer = outcome_config(repo.clone(), fake_model(finish_turns()));
+    newer.goal = "Look for something else".to_owned();
+    run_review(&store, newer).await.unwrap();
+    refused(cfg(), GO_ON, "run #1 is complete").await;
+
+    // A run of an earlier release has no list of what it was started with.
+    store
+        .with_conn(|c| {
+            c.execute_batch("DELETE FROM runs WHERE id = 2; UPDATE runs SET status = 'partial'; UPDATE exploration_nodes SET payload = '{}' WHERE kind = 'begin'")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    refused(cfg(), GO_ON, "run #1 is from an older sekiwake").await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_finished_proof_attempt_is_not_made_twice() {
+    let (root, repo, store) = outcome_repo("continue-proof");
+    let cfg = |model: &std::sync::Arc<MockModel>| {
+        let mut cfg = outcome_config(repo.clone(), model.clone());
+        let url = sekiwake::governance::admit_url("http://127.0.0.1:9", &[]).unwrap();
+        cfg.live_url = Some(url);
+        cfg
+    };
+    let finding = |file: &str| {
+        json!({
+            "vuln_class": "sql_injection", "name": format!("query in {file}"), "severity": "high",
+            "file_path": file, "line_start": 2, "line_end": 2, "counterevidence": "No guard.",
+            "summary": "input reaches a query", "report_md": "input reaches a query"
+        })
+    };
+    let give_up = || tool_turn("stop", "v1", json!({"reason": "no route"}));
+    let model = fake_model([
+        intent_turn("p1", "Audit all", "src"),
+        MockTurn::text("Dispatched."),
+        tools_turn(["src/a.js", "src/b.js"].map(|file| ("record_finding", finding(file)))),
+        MockTurn::text("Done."),
+        give_up(),
+        MockTurn::text("Not provable."),
+        outage(),
+    ]);
+    let summary = run_review(&store, cfg(&model)).await.unwrap();
+    assert_eq!(
+        (summary.findings.len(), summary.status.as_str()),
+        (2, "partial")
+    );
+
+    let model = fake_model([give_up(), MockTurn::text("Not provable.")]);
+    let summary = go_on(&store, cfg(&model)).await.unwrap();
+    assert_eq!(summary.status, "completed");
+    let texts = sent_texts(&model);
+    assert!(texts[0].contains("query in src/b.js"), "{}", texts[0]);
+    assert!(!texts[0].contains("query in src/a.js"), "{}", texts[0]);
 
     let _ = fs::remove_dir_all(&root);
 }

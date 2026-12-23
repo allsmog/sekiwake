@@ -30,8 +30,9 @@ use crate::investigation::{
     DEFAULT_LIMIT_TURNS, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
     LOCAL_TWIN_C_IMAGE, LOCAL_TWIN_FOUNDRY_IMAGE, LiveHandle, LiveState, ReviewOptions, RunBudget,
     RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig, assert_fixed_twins,
-    commit_twin_proof, default_goal, replay_run_twins, resolve_twin_image, run_review_with_options,
-    stop_run, verify_existing_run_live_with_options, verify_existing_run_twin,
+    commit_twin_proof, default_goal, load_run, replay_run_twins, resolve_twin_image,
+    run_review_with_options, run_to_continue, stop_run, verify_existing_run_live_with_options,
+    verify_existing_run_twin,
 };
 use crate::platform::{Store, default_data_dir};
 use crate::runtime::{
@@ -209,6 +210,17 @@ struct ReviewArgs {
     /// Focus on staged git changes, while keeping full-repo symbol resolution.
     #[arg(long, help_heading = "What to review")]
     staged: bool,
+
+    /// Go on with the last run of this command if it did not finish, or with the run of that
+    /// number. Use the same options as before. --limit, --max-cost and --max-tokens count from here.
+    #[arg(
+        long = "continue",
+        value_name = "RUN",
+        num_args = 0..=1,
+        require_equals = true,
+        help_heading = "What to review"
+    )]
+    continue_run: Option<Option<i64>>,
 
     #[command(flatten)]
     limits: LimitArgs,
@@ -1107,8 +1119,13 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
         None
     };
 
-    let opts = ReviewOptions {
+    let mut opts = ReviewOptions {
+        continue_run: cli.continue_run,
         diff_scope,
+        diff_name: Some(match &cli.diff {
+            Some(range) => format!("--diff {range}"),
+            None => "--staged".to_owned(),
+        }),
         initial_vault,
         custom_prices: resolved.custom_prices,
     };
@@ -1137,6 +1154,22 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
         twin,
         live: None,
     };
+    let unfinished = run_to_continue(&store, &cfg, &opts);
+    if opts.continue_run.is_some() {
+        let id = unfinished?;
+        opts.continue_run = Some(Some(id));
+        let run = load_run(&store, id)?;
+        let cost = run.est_cost_usd.map(|usd| format!(" and ${usd:.2}"));
+        eprintln!(
+            "continuing run #{id}: {} finding(s){} so far. --limit, --max-cost and --max-tokens count from here",
+            run.findings_total,
+            cost.unwrap_or_default()
+        );
+    } else if let Ok(id) = unfinished {
+        eprintln!(
+            "note: run #{id} of this command did not finish. Add --continue to go on with it instead of starting over"
+        );
+    }
     let use_tui =
         !cli.output.json && !cli.output.sarif && !cli.plain && std::io::stdout().is_terminal();
 
@@ -1232,7 +1265,7 @@ async fn run_until_ctrl_c_with_options(
     tokio::select! {
         res = run_review_with_options(store, cfg, opts) => res,
         Ok(()) = tokio::signal::ctrl_c() => Err(
-            "stopped by Ctrl-C. Findings recorded so far are kept; open them with `sekiwake open`".to_owned(),
+            "stopped by Ctrl-C. Findings recorded so far are kept. See them with `sekiwake open`, or run the same command with --continue to go on".to_owned(),
         ),
     }
 }
@@ -1259,7 +1292,9 @@ pub async fn close_tui_run(
         }
         Err(join) => {
             if join.is_panic() {
-                let msg = format!("the review crashed: {join}. Run the same command again.");
+                let msg = format!(
+                    "the review crashed: {join}. Run the same command with --continue to go on."
+                );
                 stop_run(store, live, Some(&msg))?;
                 return Err(msg);
             }
@@ -1270,13 +1305,16 @@ pub async fn close_tui_run(
         }
     };
     let mut out = String::new();
+    let mut next = "";
     if let Some(warning) = warning {
         let _ = writeln!(out, "warning: {warning}");
+    } else if ending == "stopped" {
+        next = "\nTo go on, run the same command with --continue.";
     }
     let count = list_findings(store, run_id)?.len();
     let _ = write!(
         out,
-        "Run #{run_id} {ending}, {count} finding(s) recorded. View them with:\n  sekiwake open {run_id}{}",
+        "Run #{run_id} {ending}, {count} finding(s) recorded. View them with:\n  sekiwake open {run_id}{}{next}",
         data_dir_flag(data_dir)
     );
     Ok(out)

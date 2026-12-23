@@ -593,3 +593,32 @@ fn docs_and_cli_have_no_em_dashes_or_offensive_wording() {
         );
     }
 }
+
+#[test]
+fn continue_checks_the_key_first_and_then_says_which_run_it_misses() {
+    let root = temp_dir("continue");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("app.js"), "eval(process.argv[2]);\n").unwrap();
+    let run = |flag: &str, key: Option<&str>| {
+        let mut cmd = cli_cmd();
+        cmd.arg(flag).arg(&repo).arg("--json");
+        cmd.arg("--data-dir").arg(root.join("data"));
+        if let Some(key) = key {
+            cmd.env("ANTHROPIC_API_KEY", key);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let err = run("--continue", None);
+    assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+    assert!(!root.join("data").exists());
+    let err = run("--continue", Some("not-a-real-key"));
+    assert!(err.contains("there is no saved run of"), "{err}");
+    let err = run("--continue=99", Some("not-a-real-key"));
+    assert!(err.contains("run #99 not found"), "{err}");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -53,6 +53,9 @@ view where you can inspect active workers, pause (`p`), send steering guidance
 file paths, line numbers, and proof status. The default limit is 300 model turns
 for the whole run.
 
+If a review stops early, at its limit, with Ctrl-C, or because the computer shut
+down, run the same command with `--continue`. It keeps what is done and does the rest.
+
 ## Commands
 
 | Command | What it does |
@@ -313,6 +316,7 @@ These belong to a review, `sekiwake <repo>`:
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
 | `--allow-host <HOST>` | Allowlist an exact non-loopback or HTTPS target host for `--url` (repeatable; no wildcards). |
 | `--auth-profile <NAME>` | Load encrypted role credentials from `sekiwake auth-profile` into the verification vault. |
+| `--continue[=RUN]` | Go on with the last run of this command if it did not finish, or with the run of that number. Use the same options as before. The limits count from here, so each `--continue` can spend up to them again. Files that changed since are read again. |
 | `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. When the sweep starts, it leaves a third of what is left for the checks, also under `--max-cost` and `--max-tokens`. |
 | `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
 | `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` works with priced Anthropic/OpenAI models and profiles with custom per-million-token prices; use `--max-tokens` for unpriced models. |
