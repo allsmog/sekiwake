@@ -685,6 +685,48 @@ async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
 }
 
 #[tokio::test]
+async fn variant_patterns_come_from_the_most_severe_findings() {
+    let root = temp_dir("variant-sources");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 10..34 {
+        let body = format!("function f{i}(q) {{\n  eval(q);\n}}\n");
+        fs::write(repo.join(format!("src/f{i}.js")), body).unwrap();
+    }
+    let mut candidates: Vec<_> = (10..34)
+        .map(|i| eval_candidate(&format!("src/f{i}.js"), 2))
+        .collect();
+    candidates[23]["severity"] = json!("critical");
+    let real = MockTurn::text(verdicts((1..=8).map(|id| json!({"id": id, "real": true}))));
+    let mut turns = finish_turns();
+    turns.push(MockTurn::text(
+        json!({"handlers": [], "candidates": candidates}).to_string(),
+    ));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 4));
+    turns.extend([real.clone(), real.clone(), real]);
+    turns.push(MockTurn::text(r#"{"patterns": []}"#));
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    (cfg.enable_sweep, cfg.enable_variant_analysis) = (true, true);
+    cfg.limit_turns = 300;
+    let store = Store::open(&root.join("data")).unwrap();
+    let summary = run_review(&store, cfg).await.unwrap();
+
+    assert_eq!(summary.findings.len(), 24);
+    let plan = model.requests().last().unwrap().messages[0].text();
+    assert_eq!(plan.matches("- Finding #").count(), 20);
+    let first = plan.split("- Finding #").nth(1).unwrap();
+    assert!(first.contains("src/f33.js"), "{plan}");
+    let skipped = serde_json::to_value(&summary).unwrap()["skipped"].to_string();
+    assert!(
+        skipped.contains("search for flaws related to 4 finding(s)"),
+        "{skipped}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn fail_loop_guard_blocks_repeated_errors_and_tracks_blindspots() {
     let root = temp_dir("fail-loop");
     let repo = root.join("repo");
@@ -4915,7 +4957,7 @@ async fn run_status_is_partial_or_failed_when_work_is_lost() {
     cfg.budget.max_tokens = Some(50_000);
     let summary = run_review(&store, cfg).await.unwrap();
     assert_eq!(summary.status, "partial");
-    assert!(summary.warning.unwrap().contains("the limit was reached"));
+    assert!(summary.warning.unwrap().contains("token limit reached"));
 
     // An outage kills the worker and every sweep batch: the run is an error.
     let model = fake_model([
@@ -5728,6 +5770,38 @@ async fn sweep_sends_a_large_file_in_slices_and_counts_only_sent_lines() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A file can get shorter while the review runs, by an edit or a branch switch.
+#[tokio::test]
+async fn sweep_survives_a_file_that_got_shorter_during_the_review() {
+    let root = temp_dir("sweep-shorter-file");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    // Types first and functions from line 422 on, until the functions are moved out.
+    let types = "type Id = string; // identifies one record\n".repeat(405);
+    let functions = "\nfunction run(q) {\n  return q;\n}\n".repeat(8);
+    let path = repo.join("src/types.ts");
+    fs::write(&path, format!("{types}{}{functions}", "\n".repeat(15))).unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+
+    let mut turns = intent_turns("src").to_vec();
+    turns.push(MockTurn::error(move || {
+        fs::write(&path, &types).unwrap();
+        strands::Error::other("the worker failed")
+    }));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 80));
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let summary = run_review(&store, cfg).await.unwrap();
+
+    assert!(summary.warning.unwrap().contains("the worker failed"));
+    let sent = format!("{:?}", &model.requests()[3..]);
+    assert!(sent.contains("405: type Id = string"));
+    assert!(model.requests().len() < 10, "nothing is sent over and over");
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn refused_reads_and_gaps_are_not_reported_as_read() {
     let root = temp_dir("refused-read");
@@ -5751,6 +5825,40 @@ async fn refused_reads_and_gaps_are_not_reported_as_read() {
     assert!(
         hubs.contains("read 1-200, 301-700; unread 201-300, 701-800"),
         "got: {hubs}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn sweep_sends_every_code_file_of_a_mid_sized_repo() {
+    let root = temp_dir("sweep-all");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 0..300 {
+        let code = format!("function f{i}(q) {{\n  return q + {i};\n}}\n");
+        fs::write(repo.join(format!("src/f{i}.js")), code).unwrap();
+    }
+    let review = async |limit| {
+        let mut turns = finish_turns();
+        turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 60));
+        let store = Store::open(&root.join(format!("data-{limit}"))).unwrap();
+        let mut cfg = coverage_config(&repo, fake_model(turns));
+        cfg.enable_sweep = true;
+        cfg.limit_turns = limit;
+        serde_json::to_value(run_review(&store, cfg).await.unwrap()).unwrap()
+    };
+    let summary = review(300).await;
+    assert_eq!(summary["coverage"]["modules_audited"], 300);
+    assert_eq!(summary["skipped"], json!([]));
+    // A small limit leaves 21 requests. They take up to 12 files each instead of 5, and the
+    // run says that the sweep stopped early, although no cap was reached.
+    let summary = review(40).await;
+    assert_eq!(summary["coverage"]["modules_audited"], 21 * 12);
+    let warning = summary["warning"].to_string();
+    assert!(
+        warning.contains("is incomplete: the sweep ended early to keep part of the limit"),
+        "{warning}"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -6046,7 +6154,7 @@ async fn a_small_limit_goes_to_the_most_severe_candidates() {
     let root = temp_dir("small-limit");
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
-    for i in 0..150 {
+    for i in 0..360 {
         let body = format!("function f{i}(q) {{\n  return eval(q);\n}}\n");
         fs::write(repo.join(format!("src/f{i}.js")), body).unwrap();
     }
@@ -6057,13 +6165,14 @@ async fn a_small_limit_goes_to_the_most_severe_candidates() {
     candidates.truncate(200);
     candidates.push(eval_candidate("src/f99.js", 3));
     candidates.last_mut().unwrap()["severity"] = json!("critical");
+    let handlers = [0, 1, 2, 3].map(|i| json!({"file": format!("src/f{i}.js"), "name": "f"}));
     let mut turns = finish_turns();
     turns.push(MockTurn::text(
-        json!({"handlers": [], "candidates": candidates}).to_string(),
+        json!({"handlers": handlers, "candidates": candidates}).to_string(),
     ));
-    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 9));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 20));
     let first = json!({"id": 1, "real": false, "trace": "q is a constant"});
-    turns.extend(std::iter::repeat_n(MockTurn::text(verdicts([first])), 25));
+    turns.extend(std::iter::repeat_n(MockTurn::text(verdicts([first])), 20));
     let model = fake_model(turns);
     let mut cfg = coverage_config(&repo, model.clone());
     cfg.enable_sweep = true;
@@ -6071,17 +6180,29 @@ async fn a_small_limit_goes_to_the_most_severe_candidates() {
     let store = Store::open(&root.join("data")).unwrap();
     let summary = run_review(&store, cfg).await.unwrap();
 
-    // Planning took 5 turns and the sweep 10, so the next request is the first check.
+    // Planning took 5 of the 36 turns that new work may use. Two thirds of the other 31 are
+    // for the sweep, so 21 of its 30 requests go out.
     let requests = model.requests();
     let texts: Vec<_> = requests.iter().map(|r| r.messages[0].text()).collect();
     let sweep = |t: &&String| t.contains("Extract handlers");
-    assert_eq!(texts.iter().filter(sweep).count(), 10);
-    assert!(texts[15].contains("src/f99.js:3-3"), "{}", texts[15]);
+    assert_eq!(texts.iter().filter(sweep).count(), 21);
+    let skipped = serde_json::to_value(&summary).unwrap()["skipped"].to_string();
+    for what in [
+        "108 file(s) not sent and 0 sent in part",
+        "guard comparison of 1 folder(s)",
+    ] {
+        let line = format!("{what}, to keep part of the run limit for the checks");
+        assert!(skipped.contains(&line), "{skipped}");
+    }
+    assert!(texts[26].contains("src/f99.js:3-3"), "{}", texts[26]);
     let warning = summary.warning.unwrap();
-    assert!(
-        warning.contains("planned checks never started"),
-        "{warning}"
-    );
+    for what in [
+        "planned checks never started",
+        "turn limit reached",
+        "raise --limit to review more",
+    ] {
+        assert!(warning.contains(what), "{warning}");
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -6091,7 +6212,7 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
     let root = temp_dir("skipped-work");
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
-    for i in 0..50 {
+    for i in 0..770 {
         fs::write(
             repo.join(format!("src/f{i}.js")),
             format!("function f{i}(q) {{\n  return eval(q);\n}}\n"),
@@ -6100,11 +6221,14 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
     }
     fs::write(repo.join("src/huge.js"), "let a = 1;\n".repeat(50_000)).unwrap();
     let candidates: Vec<_> = (0..204)
-        .map(|i| eval_candidate(&format!("src/f{}.js", i % 50), i / 50 + 1))
+        .map(|i| eval_candidate(&format!("src/f{i}.js"), 2))
+        .collect();
+    let handlers: Vec<_> = (0..64)
+        .map(|i| json!({"file": format!("src/f{i}.js"), "name": "f"}))
         .collect();
     let mut turns = finish_turns();
     turns.push(MockTurn::text(
-        json!({"handlers": [], "candidates": candidates}).to_string(),
+        json!({"handlers": handlers, "candidates": candidates}).to_string(),
     ));
     // The answer to every other sweep request and to every check.
     let ruled_out = (1..=8).map(|id| json!({"id": id, "real": false, "trace": "q is a constant"}));
@@ -6125,10 +6249,11 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
             Ok(rows.flatten().collect())
         })
         .unwrap();
-    assert_eq!(stored.len(), 3, "got: {stored:?}");
+    assert_eq!(stored.len(), 4, "got: {stored:?}");
     assert!(stored[0].contains("1 code file(s) over 512 KB"));
     assert!(stored[1].contains("2 file(s) not sent"));
-    assert!(stored[2].contains("4 candidate(s)"));
+    assert!(stored[2].contains("4 function(s) under src/ left out"));
+    assert!(stored[3].contains("4 candidate(s)"));
     assert_eq!(
         serde_json::to_value(&summary).unwrap()["skipped"],
         json!(stored)
@@ -7941,6 +8066,12 @@ async fn webui_side_question_accepts_non_ascii_snapshots() {
         .await;
         assert_eq!(resp.status, 200);
     }
+    // The first finding alone fills the text for the model. One that the question names is in it.
+    let ask = format!(r##"{{"question":"Explain @#{}"}}"##, ids[2]);
+    let path = format!("/api/runs/{run_id}/side-question");
+    let answer = handle_api_request(&store, "POST", &path, &ask).await.body;
+    assert!(answer.contains(&format!("- #{} [", ids[2])), "{answer}");
+    assert!(!answer.contains(&format!("- #{} [", ids[1])), "{answer}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -10028,6 +10159,59 @@ async fn findings_without_a_matching_check_stay_unproven_and_say_why() {
         said.contains("needs a running copy of the app (--url)"),
         "{said}"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A run can hold more findings than one proof step tries. It starts with the most severe
+/// ones and says how many it left out.
+#[tokio::test]
+async fn proof_steps_try_the_most_severe_findings_first() {
+    use sekiwake::investigation::{
+        TwinVerifyConfig, verify_existing_run_live, verify_existing_run_twin,
+    };
+    let root = temp_dir("proof-order");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::write(repo.join("routes/a.js"), "eval(q);\n".repeat(22)).unwrap();
+    let store = Store::open(&root.join("data")).unwrap();
+    let run = start_run(&store, &repo);
+    for line in 1..=22 {
+        let name = format!("eval number {line}");
+        let class = ("code_injection", name.as_str());
+        report_finding(&store, &repo, run, class, "routes/a.js", (line, line));
+    }
+    let last = "UPDATE findings SET severity = 'critical' WHERE name = 'eval number 22'";
+    let done = store.with_conn(|c| c.execute(last, []).map_err(|e| e.to_string()));
+    assert_eq!(done.unwrap(), 1);
+
+    let (id, limit) = ("claude-haiku-5-5", RunBudget::default());
+    let model = fake_model((0..20).map(|_| MockTurn::text("No proof.")));
+    let url = sekiwake::governance::admit_url("http://127.0.0.1:9", &[]).unwrap();
+    let live = verify_existing_run_live(&store, run.0, &repo, id, model.clone(), &url, limit);
+    let live = live.await.unwrap();
+    assert_eq!((live.attempted, live.eligible), (20, 22));
+    let first = format!("{:?}", model.requests()[0]);
+    assert!(first.contains("eval number 22"), "{first}");
+
+    let twin = TwinVerifyConfig {
+        node_image: "sekiwake-nonexistent-node:missing".to_owned(),
+        ..Default::default()
+    };
+    let twin = verify_existing_run_twin(&store, run.0, &repo, id, fake_model([]), &twin, limit);
+    let twin = twin.await.unwrap();
+    assert_eq!((twin.blocked, twin.eligible), (15, 22));
+    let tried =
+        "SELECT COUNT(*) FROM finding_verifications v JOIN findings f ON f.id = v.finding_id
+                 WHERE f.run_id = ?1 AND v.mode = 'digital_twin' AND f.name = 'eval number 22'";
+    assert_eq!(count_rows(&store, tried, run.0), 1);
+    let left_out = |what: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'skipped' AND detail LIKE '{what}%'"
+        );
+        count_rows(&store, &sql, run.0)
+    };
+    assert_eq!(left_out("proof over HTTP of 2 finding(s)"), 1);
+    assert_eq!(left_out("offline proof of 7 finding(s)"), 1);
     let _ = fs::remove_dir_all(&root);
 }
 

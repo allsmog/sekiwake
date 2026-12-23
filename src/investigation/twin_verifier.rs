@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,11 +23,12 @@ use crate::governance::{
 };
 use crate::investigation::budget::{BudgetTracker, MeteredModel, RunBudget};
 use crate::investigation::proof_router::{ProofLane, classify_finding_lane};
-use crate::investigation::repo::{log_activity_with_usage, log_step_error};
+use crate::investigation::repo::{log_activity_with_usage, log_skipped, log_step_error};
 use crate::investigation::tools_common::{
     attach_activity_hooks, attach_fail_loop_guard, frame_finding, indexed_path, read_repo_slice,
     run_text_search,
 };
+use crate::investigation::verifier::severity_rank;
 use crate::investigation::{LiveHandle, TokenUsage, tell_user, update_live};
 use crate::platform::{Store, hex_sha256};
 use crate::surface::{SymbolIndex, index_repo};
@@ -167,6 +169,8 @@ impl Default for TwinVerifyConfig {
 
 #[derive(Debug, Default)]
 pub struct TwinVerifySummary {
+    /// Findings that this kind of proof fits. A cap can keep some of them back.
+    pub eligible: usize,
     pub attempted: usize,
     pub executed_proofs: usize,
     pub blocked: usize,
@@ -1083,6 +1087,15 @@ pub(crate) async fn run_digital_twin_verification(
         return Ok(summary);
     }
 
+    summary.eligible = eligible.len();
+    eligible.sort_by_key(|(f, _)| Reverse(severity_rank(&f.severity)));
+    if eligible.len() > MAX_TWIN_FINDINGS_PER_RUN {
+        let what = format!(
+            "offline proof of {} finding(s) past the {MAX_TWIN_FINDINGS_PER_RUN}-finding limit, lowest severity first",
+            eligible.len() - MAX_TWIN_FINDINGS_PER_RUN
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
+    }
     let eligible_capped: Vec<(&FindingRecord, TwinRecipe)> = eligible
         .into_iter()
         .take(MAX_TWIN_FINDINGS_PER_RUN)

@@ -311,7 +311,7 @@ These belong to a review, `sekiwake <repo>`:
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
 | `--allow-host <HOST>` | Allowlist an exact non-loopback or HTTPS target host for `--url` (repeatable; no wildcards). |
 | `--auth-profile <NAME>` | Load encrypted role credentials from `sekiwake auth-profile` into the verification vault. |
-| `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. |
+| `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. When the sweep starts, it leaves a third of what is left for the checks, also under `--max-cost` and `--max-tokens`. |
 | `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
 | `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` works with priced Anthropic/OpenAI models and profiles with custom per-million-token prices; use `--max-tokens` for unpriced models. |
 | `--fail-on <SEVERITY>` | Exit non-zero after printing output/SARIF when any finding meets or exceeds `critical`, `high`, `medium`, `low`, or `info` (also supported on `sekiwake verify`). |
