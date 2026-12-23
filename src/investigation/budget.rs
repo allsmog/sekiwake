@@ -503,7 +503,8 @@ impl BudgetTracker {
     fn check(&self, ledger: &mut Ledger, reserves: u64) -> Result<(), String> {
         match self.reached(ledger, reserves) {
             Some(reason) => {
-                ledger.stopped.get_or_insert_with(|| reason.clone());
+                // This also replaces the note that the sweep ended early.
+                ledger.stopped = Some(reason.clone());
                 Err(reason)
             }
             None => Ok(()),
@@ -514,6 +515,63 @@ impl BudgetTracker {
     /// round, worker, sweep batch, and verifier.
     pub fn can_dispatch_work(&self) -> Result<(), String> {
         self.check(&mut self.ledger(), 1)
+    }
+
+    /// How much of what new work may use is used, where 1 means that none is left, and the flag
+    /// that sets the cap. The fullest cap counts.
+    pub(crate) fn used(&self) -> (f64, &'static str) {
+        let ledger = self.ledger();
+        let share = |used: f64, cap: Option<f64>, reserve: f64| {
+            cap.map_or(0.0, |cap| used / (cap - reserve))
+        };
+        let caps = &self.budget;
+        let (turns, tokens) = (self.wrapup_reserve_turns(), self.wrapup_reserve_tokens());
+        let turns = share(
+            ledger.turns as f64,
+            caps.max_turns.map(|n| n as f64),
+            turns as f64,
+        );
+        let used = ledger.usage.total() as f64;
+        let tokens = share(used, caps.max_tokens.map(|n| n as f64), tokens as f64);
+        let cost = share(
+            ledger.cost_usd,
+            caps.max_cost_usd,
+            self.wrapup_reserve_cost_usd(),
+        );
+        let used = [
+            (turns, "--limit"),
+            (tokens, "--max-tokens"),
+            (cost, "--max-cost"),
+        ];
+        used.into_iter()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or_default()
+    }
+
+    /// Turns until `enough` of the turn limit is used, to plan with. A cost or token limit
+    /// can end the work earlier.
+    pub(crate) fn turns_until(&self, enough: f64) -> usize {
+        let used = self.ledger().turns as f64;
+        self.budget.max_turns.map_or(usize::MAX, |cap| {
+            let usable = (cap - self.wrapup_reserve_turns()) as f64;
+            // Rounding must not add a turn that the share does not hold.
+            (usable * enough - used - 1e-9).ceil() as usize
+        })
+    }
+
+    /// Refuses more work of the sweep once `enough` is used, so that the checks get the rest.
+    /// The run then ends as incomplete and names the flag that lets it read more.
+    pub(crate) fn can_dispatch_until(&self, enough: f64) -> Result<(), String> {
+        let (used, flag) = self.used();
+        // Both are rounded fractions, so a share that is just used up can look a hair short.
+        if used + 1e-9 >= enough {
+            let reason = format!(
+                "the sweep ended early to keep part of the limit for the checks; raise {flag} to review more"
+            );
+            self.ledger().stopped.get_or_insert_with(|| reason.clone());
+            return Err(reason);
+        }
+        self.can_dispatch_work()
     }
 
     /// Takes one turn for a model call, or refuses it once a cap is used up. Overshoot is
@@ -646,5 +704,63 @@ impl MeteredModel {
         });
 
         meter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fullest_cap_ends_the_sweep_and_is_named() {
+        let caps = [
+            (Some(100), None, None, "--limit"),
+            (Some(1000), Some(100_000), None, "--max-tokens"),
+            (Some(1000), Some(9_000_000), Some(0.1), "--max-cost"),
+        ];
+        for (max_turns, max_tokens, max_cost_usd, flag) in caps {
+            let budget = RunBudget {
+                max_turns,
+                max_tokens,
+                max_cost_usd,
+            };
+            let tracker = BudgetTracker::new("claude-haiku-5-5", budget);
+            tracker.ledger().turns = 80;
+            tracker.record(TokenUsage {
+                input_tokens: 40_000,
+                output_tokens: 10_000,
+                ..Default::default()
+            });
+            let (used, fullest) = tracker.used();
+            assert_eq!(fullest, flag);
+            assert!((0.1..1.0).contains(&used), "{flag} {used}");
+            assert!(tracker.can_dispatch_until(used + 0.01).is_ok());
+            let refused = tracker.can_dispatch_until(used).unwrap_err();
+            assert!(refused.contains(flag), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_share_of_the_sweep_is_used_up_after_the_planned_turns() {
+        for limit in 10..=300 {
+            let budget = RunBudget {
+                max_turns: Some(limit),
+                ..RunBudget::default()
+            };
+            let tracker = BudgetTracker::new("claude-haiku-5-5", budget);
+            for turns in 0..limit - tracker.wrapup_reserve_turns() {
+                tracker.ledger().turns = turns;
+                let enough = 1.0 - (1.0 - tracker.used().0) / 3.0;
+                let planned = tracker.turns_until(enough) as u64;
+                assert!(tracker.can_dispatch_until(enough).is_ok());
+                tracker.ledger().turns = turns + planned - 1;
+                assert!(tracker.can_dispatch_until(enough).is_ok());
+                tracker.ledger().turns = turns + planned;
+                assert!(
+                    tracker.can_dispatch_until(enough).is_err(),
+                    "--limit {limit}, {turns} turns used, {planned} planned"
+                );
+            }
+        }
     }
 }

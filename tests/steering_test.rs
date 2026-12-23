@@ -380,8 +380,8 @@ async fn cancel_live_run_stops_cleanly_and_preserves_saved_findings() {
 }
 
 /// Reviews small files one request at a time and stops the run at the request after `sweep`.
-/// Returns how many requests went out.
-async fn review_until_stop(tag: &str, files: usize, sweep: Vec<MockTurn>) -> usize {
+/// Returns how many requests went out and what the summary lists as skipped.
+async fn review_until_stop(tag: &str, files: usize, sweep: Vec<MockTurn>) -> (usize, String) {
     let root = temp_dir(tag);
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -426,7 +426,7 @@ async fn review_until_stop(tag: &str, files: usize, sweep: Vec<MockTurn>) -> usi
     let summary = run_review(&store, review).await.unwrap();
     assert_eq!(summary.stop_reason, "stopped_by_user");
     let _ = fs::remove_dir_all(&root);
-    model.requests().len()
+    (model.requests().len(), summary.skipped.join("; "))
 }
 
 #[tokio::test]
@@ -437,7 +437,16 @@ async fn a_stop_during_the_checks_keeps_the_others_back() {
     let found = MockTurn::text(json!({"candidates": candidates}).to_string());
     // Three requests before the sweep, two for its nine files, and the first of two checks.
     let sweep = vec![found, MockTurn::text("{}")];
-    assert_eq!(review_until_stop("check-stop", 9, sweep).await, 6);
+    let (requests, _) = review_until_stop("check-stop", 9, sweep).await;
+    assert_eq!(requests, 6);
+}
+
+#[tokio::test]
+async fn a_stop_during_the_sweep_keeps_the_other_requests_back() {
+    // Three requests before the sweep, and the first of its three.
+    let (requests, skipped) = review_until_stop("sweep-stop", 12, Vec::new()).await;
+    assert_eq!(requests, 4);
+    assert!(!skipped.contains("run limit"), "{skipped}");
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,10 +16,11 @@ use crate::governance::{
 };
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::proof_router::{ProofLane, check_needed, classify_finding_lane};
-use crate::investigation::repo::{log_activity_with_usage, log_step_error};
+use crate::investigation::repo::{log_activity_with_usage, log_skipped, log_step_error};
 use crate::investigation::tools_common::{
     attach_activity_hooks, attach_fail_loop_guard, frame_finding, read_repo_slice, run_text_search,
 };
+use crate::investigation::verifier::severity_rank;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
 use crate::surface::SymbolIndex;
@@ -506,6 +508,8 @@ fn proof_headers(raw: Option<&str>) -> Result<Vec<(String, String)>, String> {
 
 #[derive(Debug, Default)]
 pub struct LiveVerifySummary {
+    /// Findings that this kind of proof fits. A cap can keep some of them back.
+    pub eligible: usize,
     pub attempted: usize,
     pub executed_proofs: usize,
     pub skipped_static_only: usize,
@@ -559,6 +563,15 @@ pub(crate) async fn run_live_url_verification(
         }
     }
 
+    summary.eligible = eligible.len();
+    eligible.sort_by_key(|f| Reverse(severity_rank(&f.severity)));
+    if eligible.len() > MAX_LIVE_FINDINGS_PER_RUN {
+        let what = format!(
+            "proof over HTTP of {} finding(s) past the {MAX_LIVE_FINDINGS_PER_RUN}-finding limit, lowest severity first",
+            eligible.len() - MAX_LIVE_FINDINGS_PER_RUN
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
+    }
     for f in eligible.into_iter().take(MAX_LIVE_FINDINGS_PER_RUN) {
         if model.budget().can_dispatch_work().is_err() {
             break;

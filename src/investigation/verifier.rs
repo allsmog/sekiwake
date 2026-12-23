@@ -703,7 +703,7 @@ fn plain(text: &str) -> String {
     kept.flat_map(char::to_lowercase).collect()
 }
 
-fn severity_rank(sev: &str) -> u8 {
+pub(crate) fn severity_rank(sev: &str) -> u8 {
     match sev.trim().to_ascii_lowercase().as_str() {
         "critical" => 4,
         "high" => 3,

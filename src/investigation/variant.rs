@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -7,10 +8,10 @@ use serde::Deserialize;
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::repo::log_activity_with_usage;
+use crate::investigation::repo::{log_activity_with_usage, log_skipped};
 use crate::investigation::sweep::CandidateBug;
 use crate::investigation::tools_common::{ask_json, indexed_path};
-use crate::investigation::verifier::verify_candidates;
+use crate::investigation::verifier::{severity_rank, verify_candidates};
 use crate::investigation::{LiveHandle, update_live};
 use crate::platform::Store;
 use crate::surface::{
@@ -18,6 +19,8 @@ use crate::surface::{
     run_codeql_taint_sinks,
 };
 
+/// Findings the patterns are made from, most severe first.
+const MAX_PATTERN_SOURCES: usize = 20;
 const MAX_VARIANT_PATTERNS: usize = 12;
 const MAX_HITS_PER_PATTERN: usize = 15;
 const MAX_VARIANT_CANDIDATES: usize = 24;
@@ -91,20 +94,29 @@ pub(crate) async fn run_variant_analysis(
     max_workers: usize,
     scope: Option<&DiffScope>,
 ) -> Result<(), String> {
-    let existing = list_findings(store, run_id)?;
+    let mut existing = list_findings(store, run_id)?;
     if existing.is_empty() {
         return Ok(());
+    }
+    existing.sort_by_key(|f| Reverse(severity_rank(&f.severity)));
+    let sources = &existing[..existing.len().min(MAX_PATTERN_SOURCES)];
+    if existing.len() > sources.len() {
+        let what = format!(
+            "search for flaws related to {} finding(s) past the {MAX_PATTERN_SOURCES}-finding limit, lowest severity first",
+            existing.len() - sources.len()
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
     }
 
     update_live(live, |s| {
         s.status = format!(
             "variant analysis: generating ast-grep patterns from {} findings",
-            existing.len()
+            sources.len()
         );
     });
 
     let mut listing = String::new();
-    for f in existing.iter().take(20) {
+    for f in sources {
         let snippet =
             read_snippet_preview(repo_root, files, &f.file_path, f.line_start, f.line_end);
         use std::fmt::Write as _;
@@ -130,7 +142,11 @@ pub(crate) async fn run_variant_analysis(
         "",
         "",
         false,
-        &format!("patterns from {} findings", existing.len()),
+        &format!(
+            "patterns from the {} most severe of {} findings",
+            sources.len(),
+            existing.len()
+        ),
         meter.usage(),
     );
     let plan = plan.map_err(|e| format!("variant pattern generation {e}"))?;

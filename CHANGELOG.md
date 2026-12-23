@@ -18,6 +18,35 @@ Each release gets an entry a user can read: what changed for them and why.
 - **The checks also read the places that call the code.** On Juice Shop this stopped
   about a quarter of the wrong findings that still got through. On a smaller contract
   project the new checks lost one or two real bugs a run.
+- **A review now reads far more of your code.** The sweep sends up to 64 requests
+  with up to 24 KB of code each. A request holds up to five files, or up to twelve when
+  five would leave files out. Before, a review of an app with 283 code files read 68 of
+  them in full. Now it reads 272. The other 11 hold settings, constants, and one function
+  of a single line. A project with more than about 750 code files or 1 MB of code is
+  still read in part, and the run says how many files were left out. Tests and HTML
+  templates are still not swept.
+- **Expect more findings and a higher cost on larger projects.** On that app, with
+  another small model, a review found about 93 real weaknesses instead of 36, for about
+  $0.20 instead of $0.10 at Claude Haiku 5.5 prices. The default model takes more turns
+  and will cost more. Almost a third of the weaknesses it reported there were not real, so
+  read the findings before you act. On a project with 79 code files it cost about the same
+  as v0.3.0 and found 14 real ones instead of 17. More than half of what it reported there
+  was not real.
+- **`--limit 90` makes a cheaper review.** On the app with 283 code files it found about
+  84 real weaknesses for about $0.15. It read almost as many files, up to twelve in a
+  request. It left out some or all of the guard comparison and the search for related
+  findings, and ended as incomplete. The sweep starts with the files that have the most
+  functions and calls.
+- **A small limit goes to what matters most.** The sweep leaves a third of what is left
+  of the limit for the checks. When it has to hold files back, the run ends as
+  incomplete and names the flag to raise.
+- **Proof steps and the search for related findings start with the most severe
+  findings.** `sekiwake verify` also prints out of how many, for example `attempted: 20
+  of 22`.
+- **Pause (`p`) also works during the sweep.** Requests that are already out still
+  finish.
+- **"Ask about this run" in `sekiwake ui` starts with the findings your question names,**
+  by number (`#12`) or by the path of their file.
 
 ## v0.4.0
 

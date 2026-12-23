@@ -1109,7 +1109,24 @@ async fn answer_side_question(
     );
     if let Some(fnds) = overview["findings"].as_array() {
         snapshot.push_str("\n## Findings\n");
-        for f in fnds.iter().take(40) {
+        // A long list does not fit, so the findings and files that the question names come first.
+        let question = req.question.to_ascii_lowercase();
+        let named = |f: &Value| {
+            let id_tag = format!("#{}", f["id"]);
+            let file = f["file_path"].as_str().unwrap_or("").to_ascii_lowercase();
+            question
+                .split(|c: char| c != '#' && !c.is_ascii_digit())
+                .any(|word| word == id_tag)
+                || (!file.is_empty() && question.contains(&file))
+        };
+        let mut fnds: Vec<&Value> = fnds.iter().collect();
+        fnds.sort_by_key(|f| !named(f));
+        for (i, f) in fnds.iter().enumerate() {
+            if snapshot.len() > 12 * 1024 {
+                let left = fnds.len() - i;
+                snapshot.push_str(&format!("- {left} more findings are not listed\n"));
+                break;
+            }
             let line = format!(
                 "- #{} [{} {} status={}] {} ({}:{}-{}): {} | Guard check: {}\n",
                 f["id"],
@@ -1125,14 +1142,7 @@ async fn answer_side_question(
             );
             snapshot.push_str(&line);
             // Expand full code slice if the user @-mentioned this finding id or file!
-            let id_tag = format!("#{}", f["id"]);
-            let fp = f["file_path"].as_str().unwrap_or("");
-            if (req.question.contains(&id_tag)
-                || (!fp.is_empty()
-                    && req
-                        .question
-                        .to_ascii_lowercase()
-                        .contains(&fp.to_ascii_lowercase())))
+            if named(f)
                 && let Some(code) = f["code_slice"].as_str()
                 && !code.is_empty()
             {

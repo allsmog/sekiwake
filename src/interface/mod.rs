@@ -865,8 +865,9 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
         )
         .await?;
         eprintln!(
-            "live verify run #{run_id} | attempted: {} | executed_proofs: {} | skipped_static_only: {} | {}",
+            "live verify run #{run_id} | attempted: {} of {} | executed_proofs: {} | skipped_static_only: {} | {}",
             lv.attempted,
+            lv.eligible,
             lv.executed_proofs,
             lv.skipped_static_only,
             usage_line(&lv.usage)
@@ -885,8 +886,9 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
         )
         .await?;
         eprintln!(
-            "digital twin run #{run_id} | attempted: {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | {}",
+            "digital twin run #{run_id} | attempted: {} of {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | {}",
             tv.attempted,
+            tv.eligible,
             tv.executed_proofs,
             tv.blocked,
             tv.skipped_static_only,
