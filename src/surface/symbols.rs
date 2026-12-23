@@ -343,6 +343,12 @@ impl SymbolIndex {
         self.calls_by_name.get(&key).map(Vec::len).unwrap_or(0)
     }
 
+    /// Call sites of this name, in any case.
+    pub(crate) fn calls_to(&self, name: &str) -> &[SymbolCall] {
+        let calls = self.calls_by_name.get(&name.to_ascii_lowercase());
+        calls.map_or(&[], Vec::as_slice)
+    }
+
     pub fn find_definitions(
         &self,
         symbol: &str,

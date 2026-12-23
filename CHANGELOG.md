@@ -15,6 +15,9 @@ Each release gets an entry a user can read: what changed for them and why.
   model call gets up to eight suspects with their code. On Juice Shop this keeps as many
   real bugs and lets no more wrong ones through. Up to 200 suspects of the sweep are
   checked, up from 40, and `sekiwake ui` shows why a check ruled one out.
+- **The checks also read the places that call the code.** On Juice Shop this stopped
+  about a quarter of the wrong findings that still got through. On a smaller contract
+  project the new checks lost one or two real bugs a run.
 
 ## v0.4.0
 
