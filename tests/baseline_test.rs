@@ -5,15 +5,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use strands::models::Model;
-use strands::testing::MockTurn;
+use strands::testing::{MockModel, MockTurn};
 use strands::types::ToolUseBlock;
 use strands::{ContentBlock, Usage};
 
 use sekiwake::finding::to_judge_findings;
 use sekiwake::governance::confine_path;
 use sekiwake::investigation::{
-    BudgetTracker, DEFAULT_PARALLEL_WORKERS, RunBudget, RunConfig, ThreatModelMode, TokenUsage,
-    find_semantic_duplicate_intent, run_review, run_review_with_diff,
+    BudgetTracker, DEFAULT_PARALLEL_WORKERS, ReviewOptions, RunBudget, RunConfig, ThreatModelMode,
+    TokenUsage, find_semantic_duplicate_intent, run_review, run_review_with_diff,
+    run_review_with_options,
 };
 use sekiwake::platform::Store;
 use sekiwake::runtime::{ProviderKind, fake_model, provider_for_model};
@@ -4566,6 +4567,33 @@ fn durability_sql(store: &Store, sql: &str) -> String {
         })
         .unwrap()
 }
+
+/// Runs a review and drops it, as closing the terminal does, once the model got `requests`.
+async fn stop_after(
+    store: &Store,
+    cfg: RunConfig,
+    opts: ReviewOptions,
+    model: &MockModel,
+    requests: usize,
+) {
+    let reached = async {
+        while model.requests().len() < requests {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = run_review_with_options(store, cfg, opts) => panic!("the review ended"),
+        () = reached => {}
+    }
+}
+
+/// A reply that does not come before the test stops the review.
+fn no_reply() -> MockTurn {
+    MockTurn::text("Late.").with_delay(Duration::from_secs(600))
+}
+
+const WAITING: &str =
+    "SELECT CAST(COUNT(*) AS TEXT) FROM exploration_nodes WHERE kind = 'hint' AND state = 'active'";
 
 const RUN_ROW: &str = "SELECT status || '|' || input_tokens || '|' || output_tokens || '|' || (finished_at IS NOT NULL) FROM runs WHERE id = 1";
 const INTENT_STATE: &str = "SELECT state FROM exploration_nodes WHERE kind = 'intent'";
@@ -11216,5 +11244,57 @@ fn evidence_folders_are_private() {
             (0o700, 0o700)
         );
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_review_stopped_in_the_sweep_keeps_its_candidates() {
+    let root = temp_dir("stopped-sweep");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 0..6 {
+        let body = format!("function f{i}(q) {{\n  return eval(q);\n}}\n");
+        fs::write(repo.join(format!("src/f{i}.js")), body).unwrap();
+    }
+    let store = Store::open(&root.join("data")).unwrap();
+    let cfg = |model: &std::sync::Arc<MockModel>| {
+        let mut cfg = coverage_config(&repo, model.clone());
+        cfg.enable_sweep = true;
+        cfg.limit_turns = 60;
+        cfg
+    };
+
+    // The first of two sweep requests finds something, and the second never gets its answer.
+    let mut turns = finish_turns();
+    let found = json!({"candidates": [eval_candidate("src/f0.js", 2)]}).to_string();
+    turns.extend([MockTurn::text(found.clone()), no_reply()]);
+    let model = fake_model(turns);
+    stop_after(&store, cfg(&model), ReviewOptions::default(), &model, 7).await;
+    assert_eq!(durability_sql(&store, WAITING), "1");
+    let read = "SELECT CAST(COUNT(DISTINCT asset_id) AS TEXT) FROM lines_read";
+    assert_eq!(durability_sql(&store, read), "5");
+
+    // It also keeps what a later command needs to go on with it.
+    let begin = |field: &str| {
+        let sql = "SELECT CAST(json_extract(payload, '$.FIELD') AS TEXT) FROM exploration_nodes WHERE kind = 'begin'";
+        durability_sql(&store, &sql.replace("FIELD", field))
+    };
+    let method = "--model claude-haiku-5-5 (anthropic) --threat-model none --no-variant-analysis";
+    assert_eq!(begin("method"), method);
+    assert!(begin("files").contains("\"src/f5.js\":\""));
+    let planned = "SELECT group_concat(json_extract(payload, '$.round')) || (SELECT COUNT(*) FROM activity WHERE kind = 'planning_done') FROM exploration_nodes WHERE kind = 'intent'";
+    assert_eq!(durability_sql(&store, planned), "11");
+
+    // A run that goes to its end leaves none of its own waiting.
+    let mut turns = finish_turns();
+    turns.extend([
+        MockTurn::text(found),
+        MockTurn::text(EMPTY_EXTRACT),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
+    ]);
+    let summary = run_review(&store, cfg(&fake_model(turns))).await.unwrap();
+    assert_eq!(summary.findings.len(), 1);
+    assert_eq!(durability_sql(&store, WAITING), "1");
+
     let _ = fs::remove_dir_all(&root);
 }

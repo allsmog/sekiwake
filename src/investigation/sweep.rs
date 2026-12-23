@@ -3,14 +3,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::governance::{confine_indexed, frame_untrusted};
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::ranking::{RATING_TOKENS, Rater, choose_unread_code};
 use crate::investigation::repo::{
-    build_graph_overview, log_activity_with_usage, log_skipped, log_step_error,
+    build_graph_overview, log_activity_with_usage, log_skipped, log_step_error, save_suspects,
 };
 use crate::investigation::tools_common::ask_json;
 use crate::investigation::{LiveHandle, update_live, wait_if_paused};
@@ -33,8 +33,11 @@ const MAX_FULL_BATCH_FILES: usize = 12;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
 pub(crate) const MAX_FILE_SLICE_BYTES: usize = 8 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CandidateBug {
+    /// The row that holds it, once it is saved.
+    #[serde(skip)]
+    pub id: i64,
     pub vuln_class: String,
     pub name: String,
     pub severity: String,
@@ -74,6 +77,7 @@ impl ExtractedCandidate {
         let line_start = self.line_start.max(1);
         let named = !file.is_empty() && !self.name.trim().is_empty();
         named.then(|| CandidateBug {
+            id: 0,
             vuln_class: self.vuln_class,
             name: self.name,
             severity: self.severity,
@@ -111,11 +115,12 @@ Rules:
 - Keep JSON compact. If there are no candidates, use an empty array.";
 
 pub(crate) struct SweepOutcome {
-    pub candidates: Vec<CandidateBug>,
+    pub candidates: usize,
     pub files_swept: usize,
 }
 
-/// Runs a single-shot parallel file-extract pass over unread primary code files.
+/// Runs a single-shot parallel file-extract pass over unread primary code files. The
+/// candidates are saved for `verify_candidates`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_extract_sweep(
     store: &Store,
@@ -142,7 +147,7 @@ pub(crate) async fn run_extract_sweep(
     };
     if unread.is_empty() {
         return Ok(SweepOutcome {
-            candidates: Vec::new(),
+            candidates: 0,
             files_swept: 0,
         });
     }
@@ -223,8 +228,16 @@ pub(crate) async fn run_extract_sweep(
             );
             let (res, meter) =
                 ask_json::<ExtractResponse>(&b_model, EXTRACT_SYSTEM_PROMPT, prompt).await;
-            let res = res.map_err(|e| format!("sweep extract {e}"));
-            // Durable queue: count lines as read ONLY when extraction succeeded and parsed cleanly.
+            // Lines count as read ONLY when the reply parsed cleanly and its candidates are
+            // saved, so stopping the run here can repeat this request but never lose a candidate.
+            let res = res
+                .map_err(|e| format!("sweep extract {e}"))
+                .and_then(|reply| {
+                    let found = reply.candidates.into_iter();
+                    let found: Vec<_> = found.filter_map(ExtractedCandidate::into_bug).collect();
+                    save_suspects(&b_store, run_id, "sweep", &found)?;
+                    Ok(found.len())
+                });
             if res.is_ok() {
                 for (fp, sent) in &batch.files {
                     for &(from, to) in sent {
@@ -256,7 +269,7 @@ pub(crate) async fn run_extract_sweep(
         handles.push((files, request));
     }
 
-    let mut candidates: Vec<CandidateBug> = Vec::new();
+    let mut candidates = 0;
     let mut sent = HashSet::new();
     // Files with lines that fit in no request, and those of the requests that did not go out.
     let mut left: BTreeSet<String> = unsent.into_iter().map(|(path, _)| path).collect();
@@ -265,8 +278,7 @@ pub(crate) async fn run_extract_sweep(
         match request.await {
             Ok(Some(reply)) => {
                 sent.extend(files);
-                let found = reply.unwrap_or_default().candidates.into_iter();
-                candidates.extend(found.filter_map(ExtractedCandidate::into_bug));
+                candidates += reply.unwrap_or(0);
             }
             Ok(None) => {
                 left.extend(files);

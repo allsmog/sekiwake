@@ -1307,7 +1307,7 @@ pub(crate) async fn run_digital_twin_verification(
                 "twin_verify_stop",
                 recipe.as_str(),
                 "",
-                res.is_err(),
+                res.is_err() || meter.cut_off(),
                 &format!(
                     "finding={} proved={}",
                     f.id,

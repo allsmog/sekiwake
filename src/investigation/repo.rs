@@ -1,14 +1,16 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
+use crate::finding::class_key;
 use crate::governance::redact_secrets;
 use crate::investigation::TokenUsage;
+use crate::investigation::sweep::CandidateBug;
 use crate::platform::{INTERRUPTED_REASON, Store, settle_interrupted_run};
 use crate::surface::{
     SymbolIndex, dir_coverage_summary_ranked, find_git_dir, hub_files_summary_ranked,
@@ -113,6 +115,16 @@ pub fn find_semantic_duplicate_intent(
     None
 }
 
+/// Where a run starts.
+pub(crate) struct RunStart {
+    pub run_id: i64,
+    pub goal_node_id: i64,
+    /// Held while the run goes. A file system without locks leaves a new run without one.
+    pub lock: Option<File>,
+}
+
+/// `begin` says what the run was started with, for a later `--continue`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn init_run_graph(
     store: &Store,
     target_id: i64,
@@ -121,7 +133,8 @@ pub(crate) fn init_run_graph(
     model_id: &str,
     provider: &str,
     limit_turns: u64,
-) -> Result<(i64, i64), String> {
+    begin: &str,
+) -> Result<RunStart, String> {
     store.with_tx(|conn| {
         let repo_path: String = conn
             .query_row(
@@ -146,8 +159,8 @@ pub(crate) fn init_run_graph(
         let run_id = conn.last_insert_rowid();
 
         conn.execute(
-            "INSERT INTO exploration_nodes(run_id, kind, state, owner) VALUES (?1, 'begin', 'open', 'core')",
-            params![run_id],
+            "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload) VALUES (?1, 'begin', 'open', 'core', ?2)",
+            params![run_id, begin],
         )
         .map_err(|e| format!("insert begin node failed: {e}"))?;
         let begin_id = conn.last_insert_rowid();
@@ -173,7 +186,12 @@ pub(crate) fn init_run_graph(
         )
         .map_err(|e| format!("insert goal anchor failed: {e}"))?;
 
-        Ok((run_id, goal_id))
+        Ok(RunStart {
+            run_id,
+            goal_node_id: goal_id,
+            // Taken before the commit, so no other process ever sees this run without its lock.
+            lock: store.lock_run(run_id).ok(),
+        })
     })
 }
 
@@ -359,6 +377,10 @@ pub(crate) struct RunOutcome {
     pub message: Option<String>,
 }
 
+/// Errors and gaps from before a run went on no longer count, because that work is open again.
+const THIS_PART: &str = "id > COALESCE((SELECT MAX(id) FROM activity
+     WHERE run_id = ?1 AND kind = 'continued'), 0)";
+
 pub(crate) const RETRY_HINT: &str =
     "Check the API key, model name, and provider status, then run the same command again.";
 
@@ -407,17 +429,17 @@ pub(crate) fn settle_run(
         let worked = count(&format!("{intents} AND state IN ('done','exhausted')"))?;
         let batches = "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'sweep_batch'";
         let swept = count(&format!("{batches} AND is_error = 0"))?;
-        let unswept = count(&format!("{batches} AND is_error = 1"))?;
+        let unswept = count(&format!("{batches} AND is_error = 1 AND {THIS_PART}"))?;
         let findings = count("SELECT COUNT(*) FROM findings WHERE run_id = ?1")?;
 
         let mut lost = Vec::new();
         if blocked > 0 {
             lost.push(format!("{blocked} of {} checks failed", blocked + worked));
         }
-        let timed_out = count(
-            "SELECT COUNT(*) FROM activity
-             WHERE run_id = ?1 AND kind = 'worker_stop' AND tool = 'time_limit'",
-        )?;
+        let timed_out = count(&format!(
+            "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'worker_stop'
+               AND tool = 'time_limit' AND {THIS_PART}"
+        ))?;
         if timed_out > 0 {
             lost.push(format!(
                 "{timed_out} of {} checks ran out of time",
@@ -431,13 +453,13 @@ pub(crate) fn settle_run(
             ));
         }
         let mut st = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT CASE kind WHEN 'planner_error' THEN 'planning'
                                            ELSE tool END
                  FROM activity
-                 WHERE run_id = ?1 AND is_error = 1
-                   AND kind IN ('step_error','planner_error')",
-            )
+                 WHERE run_id = ?1 AND is_error = 1 AND {THIS_PART}
+                   AND kind IN ('step_error','planner_error')"
+            ))
             .map_err(|e| format!("query failed steps failed: {e}"))?;
         let steps = st
             .query_map([run_id], |r| r.get::<_, String>(0))
@@ -448,11 +470,13 @@ pub(crate) fn settle_run(
         }
         let first_error: Option<String> = conn
             .query_row(
-                "SELECT detail FROM activity
-                 WHERE run_id = ?1 AND is_error = 1
-                   AND kind IN ('worker_error','worker_stop','sweep_batch','step_error',
-                                'planner_error')
-                 ORDER BY id LIMIT 1",
+                &format!(
+                    "SELECT detail FROM activity
+                     WHERE run_id = ?1 AND is_error = 1 AND {THIS_PART}
+                       AND kind IN ('worker_error','worker_stop','sweep_batch','step_error',
+                                    'planner_error')
+                     ORDER BY id LIMIT 1"
+                ),
                 [run_id],
                 |r| r.get(0),
             )
@@ -587,7 +611,7 @@ fn insert_intent_inner(
         let dup: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM exploration_nodes
-                 WHERE run_id = ?1 AND kind = 'intent'
+                 WHERE run_id = ?1 AND kind = 'intent' AND state <> 'deleted'
                    AND json_extract(payload, '$.norm_key') = ?2",
                 params![run_id, norm_key],
                 |r| r.get(0),
@@ -689,6 +713,83 @@ pub(crate) fn insert_fact(
     })
 }
 
+/// Saves candidates that wait for a check, each as one hint. A repeat of the same class on the
+/// same line of a file is dropped, also when that one is already checked. Neighboring lines can
+/// hold separate bugs, so they all count.
+pub(crate) fn save_suspects(
+    store: &Store,
+    run_id: i64,
+    pass: &str,
+    suspects: &[CandidateBug],
+) -> Result<(), String> {
+    let key = |c: &CandidateBug| (c.file_path.clone(), c.line_start, class_key(&c.vuln_class));
+    store.with_tx(|conn| {
+        let known = suspects_in(conn, run_id, pass, "%")?;
+        let mut known: HashSet<_> = known.iter().map(key).collect();
+        for suspect in suspects.iter().filter(|c| known.insert(key(c))) {
+            let payload = serde_json::to_string(suspect).map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
+                 VALUES (?1, 'hint', 'active', ?2, ?3)",
+                params![run_id, pass, payload],
+            )
+            .map_err(|e| format!("save candidate failed: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// The candidates of one pass that no check has decided yet.
+pub(crate) fn waiting_suspects(
+    store: &Store,
+    run_id: i64,
+    pass: &str,
+) -> Result<Vec<CandidateBug>, String> {
+    store.with_conn(|conn| suspects_in(conn, run_id, pass, "active"))
+}
+
+fn suspects_in(
+    conn: &Connection,
+    run_id: i64,
+    pass: &str,
+    state: &str,
+) -> Result<Vec<CandidateBug>, String> {
+    let read = |e: rusqlite::Error| format!("read candidates failed: {e}");
+    let mut st = conn
+        .prepare(
+            "SELECT id, payload FROM exploration_nodes
+             WHERE run_id = ?1 AND kind = 'hint' AND owner = ?2 AND state LIKE ?3 ORDER BY id",
+        )
+        .map_err(read)?;
+    let rows = st
+        .query_map(params![run_id, pass, state], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(read)?;
+    rows.map(|row| {
+        let (id, payload) = row.map_err(read)?;
+        let saved: CandidateBug = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        Ok(CandidateBug { id, ..saved })
+    })
+    .collect()
+}
+
+/// Marks candidates as decided, once what a check said about them is saved.
+pub(crate) fn close_suspects(store: &Store, ids: &[i64]) -> Result<(), String> {
+    store.with_tx(|conn| {
+        for id in ids {
+            conn.execute(
+                "UPDATE exploration_nodes
+                 SET state = 'consumed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?1",
+                [id],
+            )
+            .map_err(|e| format!("close candidate failed: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn insert_digest(
     store: &Store,
     run_id: i64,
@@ -750,9 +851,10 @@ pub(crate) fn log_skipped(store: &Store, run_id: i64, node_id: i64, what: &str) 
 pub(crate) fn skipped_work(store: &Store, run_id: i64) -> Result<Vec<String>, String> {
     store.with_conn(|conn| {
         let mut st = conn
-            .prepare(
-                "SELECT detail FROM activity WHERE run_id = ?1 AND kind = 'skipped' ORDER BY id",
-            )
+            .prepare(&format!(
+                "SELECT detail FROM activity
+                 WHERE run_id = ?1 AND kind = 'skipped' AND {THIS_PART} ORDER BY id"
+            ))
             .map_err(|e| format!("query skipped work failed: {e}"))?;
         let rows = st
             .query_map([run_id], |r| r.get(0))
@@ -839,7 +941,7 @@ pub(crate) fn build_graph_overview(
                         "SELECT id, state, COALESCE(json_extract(payload, '$.summary'), ''),
                                 COALESCE(json_extract(payload, '$.scope_paths'), '')
                          FROM exploration_nodes
-                         WHERE run_id = ?1 AND kind = 'intent'
+                         WHERE run_id = ?1 AND kind = 'intent' AND state <> 'deleted'
                          ORDER BY id ASC",
                     )
                     .map_err(|e| format!("query intents failed: {e}"))?;

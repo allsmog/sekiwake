@@ -4,6 +4,9 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Suspected bugs are saved as soon as the sweep finds them.** Before, a run that
+  stopped during the sweep lost every suspect that was not checked yet, although their
+  code counted as read.
 - **The sweep no longer stalls on a model call that never answers.** The sweep and the
   search for related findings give up on a call after 30 minutes. The run goes on and
   counts the call as one without reported usage.

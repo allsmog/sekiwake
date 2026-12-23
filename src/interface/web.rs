@@ -927,7 +927,7 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                             COALESCE(json_extract(payload, '$.rationale'), ''),
                             created_at
                      FROM exploration_nodes
-                     WHERE run_id = ?1 AND kind = 'intent'
+                     WHERE run_id = ?1 AND kind = 'intent' AND state <> 'deleted'
                      ORDER BY id ASC",
                 )
                 .map_err(|e| format!("query intents failed: {e}"))?;

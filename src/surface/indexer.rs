@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,7 @@ use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
 
 use crate::governance::is_env_file;
-use crate::platform::Store;
+use crate::platform::{Store, hex_sha256};
 use crate::surface::symbols::is_code_file;
 use crate::surface::{IndexedRepo, repo};
 
@@ -36,6 +36,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
 
     let submodules = discover_submodule_prefixes(&canonical);
     let mut entries: Vec<(String, i64, bool)> = Vec::new();
+    let mut hashes = BTreeMap::new();
     let mut oversized = 0usize;
     let mut tracked: Option<HashMap<String, TrackedFile>> = None;
     let mut kept_out: Vec<String> = Vec::new();
@@ -77,6 +78,11 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
                 }
             }
             let line_count = count_text_lines(entry.path());
+            if line_count > 0
+                && let Ok(bytes) = fs::read(entry.path())
+            {
+                hashes.insert(rel_str.clone(), hex_sha256(&bytes)[..16].to_owned());
+            }
             if is_code_file(&rel_str)
                 && entry
                     .metadata()
@@ -135,6 +141,7 @@ pub fn index_repo(store: &Store, repo_root: &Path) -> Result<IndexedRepo, String
         repo_asset_id,
         files,
         submodules,
+        hashes,
         skipped,
     })
 }

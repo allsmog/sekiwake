@@ -747,10 +747,7 @@ function render() {
 }
 
 function duration(run) {
-  const from = Date.parse(run.created_at);
-  const to = run.finished_at ? Date.parse(run.finished_at) : Date.now();
-  if (Number.isNaN(from) || Number.isNaN(to)) return '';
-  const min = Math.round((to - from) / 60000);
+  const min = Math.round(run.elapsed_secs / 60);
   if (min < 1) return 'under a minute';
   return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
 }
