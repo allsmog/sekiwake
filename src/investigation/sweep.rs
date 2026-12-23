@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strands::{Agent, InvokeLimits, InvokeOptions};
 use tokio::sync::Semaphore;
 
 use crate::governance::{confine_indexed, frame_untrusted};
@@ -12,8 +11,8 @@ use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{
     build_graph_overview, log_activity_with_usage, log_skipped, log_step_error,
 };
-use crate::investigation::tools_common::extract_usage;
-use crate::investigation::{LiveHandle, TokenUsage, update_live};
+use crate::investigation::tools_common::ask_json;
+use crate::investigation::{LiveHandle, update_live};
 use crate::platform::Store;
 use crate::surface::{
     DiffScope, SymbolDef, SymbolIndex, UnreadFile, mark_lines_read, unread_code_files,
@@ -74,6 +73,27 @@ struct ExtractedCandidate {
     summary: String,
     #[serde(default)]
     guard_gap: String,
+}
+
+impl ExtractedCandidate {
+    /// The candidate for the checks, or nothing when it names no file or no flaw.
+    fn into_bug(self, source_tag: &str) -> Option<CandidateBug> {
+        let file = self.file_path.trim();
+        let file = file.strip_prefix("./").unwrap_or(file);
+        let line_start = self.line_start.max(1);
+        let named = !file.is_empty() && !self.name.trim().is_empty();
+        named.then(|| CandidateBug {
+            vuln_class: self.vuln_class,
+            name: self.name,
+            severity: self.severity,
+            file_path: file.trim_start_matches('/').to_owned(),
+            line_start,
+            line_end: self.line_end.max(line_start),
+            summary: self.summary,
+            guard_gap: self.guard_gap,
+            source_tag: source_tag.to_owned(),
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -189,9 +209,13 @@ pub(crate) async fn run_extract_sweep(
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
             b_model.budget().can_dispatch_work()?;
-            let (res, batch_usage) = run_single_shot_extract(b_model, &b_card, &batch.framed_body)
-                .await
-                .inspect_err(|e| log_step_error(&b_store, run_id, goal_node_id, "sweep", e))?;
+            let prompt = format!(
+                "{b_card}\n\nExtract handlers and candidate security issues as strict JSON:\n\n{}",
+                batch.framed_body
+            );
+            let (res, meter) =
+                ask_json::<ExtractResponse>(&b_model, EXTRACT_SYSTEM_PROMPT, prompt).await;
+            let res = res.map_err(|e| format!("sweep extract {e}"));
             // Durable queue: count lines as read ONLY when extraction succeeded and parsed cleanly.
             if res.is_ok() {
                 for (fp, sent) in &batch.files {
@@ -216,7 +240,7 @@ pub(crate) async fn run_extract_sweep(
                 "",
                 res.is_err(),
                 &detail,
-                batch_usage,
+                meter.usage(),
             );
             res
         }));
@@ -231,21 +255,8 @@ pub(crate) async fn run_extract_sweep(
         }
         if let Ok(Ok(parsed)) = joined {
             all_handlers.extend(parsed.handlers);
-            for c in parsed.candidates {
-                if !c.file_path.trim().is_empty() && !c.name.trim().is_empty() {
-                    candidates.push(CandidateBug {
-                        vuln_class: c.vuln_class,
-                        name: c.name,
-                        severity: c.severity,
-                        file_path: c.file_path.trim().trim_start_matches('/').to_owned(),
-                        line_start: c.line_start.max(1),
-                        line_end: c.line_end.max(c.line_start.max(1)),
-                        summary: c.summary,
-                        guard_gap: c.guard_gap,
-                        source_tag: "sweep".to_owned(),
-                    });
-                }
-            }
+            let found = parsed.candidates.into_iter();
+            candidates.extend(found.filter_map(|c| c.into_bug("sweep")));
         }
     }
 
@@ -430,42 +441,6 @@ fn build_context_card(
     Ok(format!("Repository context card:\n{framed}"))
 }
 
-async fn run_single_shot_extract(
-    model: MeteredModel,
-    context_card: &str,
-    framed_files: &str,
-) -> Result<(Result<ExtractResponse, String>, TokenUsage), String> {
-    let mut agent = Agent::builder()
-        .model(model.model())
-        .printer(false)
-        .system_prompt(EXTRACT_SYSTEM_PROMPT)
-        .build()
-        .map_err(|e| format!("cannot build sweep agent: {e}"))?;
-    let meter = model.attach(&mut agent);
-    let opts = InvokeOptions {
-        limits: Some(InvokeLimits {
-            turns: Some(1),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let res = agent
-        .invoke_with(
-            format!(
-                "{context_card}\n\nExtract handlers and candidate security issues as strict JSON:\n\n{framed_files}"
-            ),
-            opts,
-        )
-        .await;
-    let _ = agent.shutdown().await;
-    let parsed = match res {
-        Ok(agent_res) => parse_json_loose(&agent_res.to_string())
-            .ok_or_else(|| "sweep extract returned unparseable JSON".to_owned()),
-        Err(e) => Err(format!("sweep extract failed: {e}")),
-    };
-    Ok((parsed, meter.usage()))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_outlier_matrix(
     store: &Store,
@@ -530,41 +505,11 @@ async fn run_outlier_matrix(
             if c_model.budget().can_dispatch_work().is_err() {
                 return Vec::new();
             }
-            let Ok(mut agent) = Agent::builder()
-                .model(c_model.model())
-                .printer(false)
-                .system_prompt(OUTLIER_SYSTEM_PROMPT)
-                .build()
-            else {
-                return Vec::new();
-            };
-            let meter = c_model.attach(&mut agent);
-            let opts = InvokeOptions {
-                limits: Some(InvokeLimits {
-                    turns: Some(1),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let res = agent.invoke_with(prompt, opts).await;
-            let _ = agent.shutdown().await;
-            let agent_res = match res {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = log_activity_with_usage(
-                        &c_store,
-                        run_id,
-                        goal_node_id,
-                        &format!("outlier-{dir}"),
-                        "outlier_matrix",
-                        "",
-                        "",
-                        true,
-                        &format!("{err}; cluster {dir}/"),
-                        meter.usage(),
-                    );
-                    return Vec::new();
-                }
+            let (reply, meter) =
+                ask_json::<ExtractResponse>(&c_model, OUTLIER_SYSTEM_PROMPT, prompt).await;
+            let detail = match &reply {
+                Ok(_) => format!("cluster {dir}/"),
+                Err(err) => format!("guard comparison {err}; cluster {dir}/"),
             };
             let _ = log_activity_with_usage(
                 &c_store,
@@ -574,28 +519,12 @@ async fn run_outlier_matrix(
                 "outlier_matrix",
                 "",
                 "",
-                false,
-                &format!("cluster {dir}/"),
-                extract_usage(&agent_res),
+                reply.is_err(),
+                &detail,
+                meter.usage(),
             );
-            let parsed: ExtractResponse =
-                parse_json_loose(&agent_res.to_string()).unwrap_or_default();
-            parsed
-                .candidates
-                .into_iter()
-                .filter(|c| !c.file_path.trim().is_empty() && !c.name.trim().is_empty())
-                .map(|c| CandidateBug {
-                    vuln_class: c.vuln_class,
-                    name: c.name,
-                    severity: c.severity,
-                    file_path: c.file_path.trim().trim_start_matches('/').to_owned(),
-                    line_start: c.line_start.max(1),
-                    line_end: c.line_end.max(c.line_start.max(1)),
-                    summary: c.summary,
-                    guard_gap: c.guard_gap,
-                    source_tag: "outlier".to_owned(),
-                })
-                .collect()
+            let found = reply.unwrap_or_default().candidates.into_iter();
+            found.filter_map(|c| c.into_bug("outlier")).collect()
         }));
     }
 
@@ -606,21 +535,4 @@ async fn run_outlier_matrix(
         }
     }
     out
-}
-
-pub(crate) fn parse_json_loose<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
-    let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<T>(trimmed) {
-        return Some(v);
-    }
-    // Try extracting outermost `{ ... }` or `[ ... ]` block.
-    for (open, close) in [('{', '}'), ('[', ']')] {
-        if let (Some(s), Some(e)) = (trimmed.find(open), trimmed.rfind(close))
-            && e > s
-            && let Ok(v) = serde_json::from_str::<T>(&trimmed[s..=e])
-        {
-            return Some(v);
-        }
-    }
-    None
 }

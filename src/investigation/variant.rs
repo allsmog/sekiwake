@@ -3,14 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strands::{Agent, InvokeLimits, InvokeOptions};
 
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::log_activity_with_usage;
-use crate::investigation::sweep::{CandidateBug, parse_json_loose};
-use crate::investigation::tools_common::{extract_usage, indexed_path};
+use crate::investigation::sweep::CandidateBug;
+use crate::investigation::tools_common::{ask_json, indexed_path};
 use crate::investigation::verifier::verify_candidates;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
@@ -121,24 +120,8 @@ pub(crate) async fn run_variant_analysis(
         frame_untrusted(nonce, "confirmed_findings", &listing)
     );
 
-    let mut agent = Agent::builder()
-        .model(model.model())
-        .printer(false)
-        .system_prompt(VARIANT_SYSTEM_PROMPT)
-        .build()
-        .map_err(|e| format!("cannot build variant agent: {e}"))?;
-    model.attach(&mut agent);
-    let opts = InvokeOptions {
-        limits: Some(InvokeLimits {
-            turns: Some(1),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let res = agent.invoke_with(prompt, opts).await;
-    let _ = agent.shutdown().await;
-    let agent_res = res.map_err(|e| format!("variant pattern generation failed: {e}"))?;
-    let plan_usage = extract_usage(&agent_res);
+    let (plan, meter) = ask_json::<VariantPlan>(&model, VARIANT_SYSTEM_PROMPT, prompt).await;
+    let plan_usage = meter.usage();
     let _ = log_activity_with_usage(
         store,
         run_id,
@@ -153,7 +136,7 @@ pub(crate) async fn run_variant_analysis(
     );
     let mut usage = plan_usage;
 
-    let plan: VariantPlan = parse_json_loose(&agent_res.to_string()).unwrap_or_default();
+    let plan = plan.map_err(|e| format!("variant pattern generation {e}"))?;
     let mut candidates = Vec::new();
 
     // 1. Run one batched CodeQL interprocedural taint query across all extracted sinks.

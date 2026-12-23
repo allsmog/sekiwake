@@ -5836,6 +5836,38 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Four functions in one folder are compared by their guards. One without a guard is checked
+/// like any other candidate, and an answer that cannot be read makes the run incomplete.
+#[tokio::test]
+async fn the_guard_comparison_adds_candidates_and_reports_an_unreadable_answer() {
+    let root = temp_dir("guard-comparison");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.js"), "function a(q) {\n  eval(q);\n}\n").unwrap();
+    let handlers = ["a", "b", "c", "d"].map(|name| json!({"file": "src/a.js", "name": name}));
+    let extract = json!({"handlers": handlers, "candidates": []}).to_string();
+    let found = json!({"candidates": [eval_candidate("./src/a.js", 2)]}).to_string();
+    for (dir, answer) in [("found", found.as_str()), ("unreadable", "I see no gap.")] {
+        let mut turns = finish_turns();
+        turns.extend([&extract, answer].map(MockTurn::text));
+        let model = fake_model(turns);
+        let mut cfg = coverage_config(&repo, model.clone());
+        cfg.enable_sweep = true;
+        cfg.limit_turns = 300;
+        let store = Store::open(&root.join(dir)).unwrap();
+        let summary = run_review(&store, cfg).await.unwrap();
+
+        let requests = format!("{:?}", model.requests());
+        let checked = requests.contains("[outlier high code_injection] eval at src/a.js:2");
+        assert_eq!(checked, dir == "found", "{requests}");
+        let warning = summary.warning.unwrap_or_default();
+        let told = warning.contains("guard comparison returned unparseable JSON");
+        assert_eq!(told, dir == "unreadable", "{warning}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn diff_scope_limits_sweep_and_variants_to_changed_files_and_neighbors() {
     let root = temp_dir("diff-scope");

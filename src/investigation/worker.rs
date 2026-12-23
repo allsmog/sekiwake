@@ -490,6 +490,7 @@ pub(crate) async fn run_worker(
     let _ = agent.shutdown().await;
     // Findings and facts are written as they are recorded, so stopping here keeps them.
     let Ok(res) = res else {
+        model.give_up(&meter);
         let usage = meter.usage();
         let msg = format!("time limit reached after {}s", WORKER_TIME_LIMIT.as_secs());
         let _ = log_activity_with_usage(

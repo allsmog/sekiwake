@@ -2,6 +2,16 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
+## Unreleased
+
+- **The sweep no longer stalls on a model call that never answers.** The sweep, the
+  missing-guard comparison, and the search for related findings give up on a call
+  after 30 minutes. The run goes on and counts the call as one without reported
+  usage.
+- **An answer that cannot be read is reported.** The missing-guard comparison and the
+  search for related findings took such an answer for "nothing found". Now the run
+  says so and ends as incomplete.
+
 ## v0.4.0
 
 Released on 2026-12-22.
