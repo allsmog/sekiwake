@@ -4,6 +4,13 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **A review that stopped early can go on.** Run the same command with `--continue`
+  after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
+  already read, and findings stay, and only the rest is done. Work that was cut off starts
+  over: at most the checks and requests that were running, and always the search for
+  related findings. Files that changed since are read again. `--limit`, `--max-cost`, and
+  `--max-tokens` count from there, and the totals show the whole run. Runs of earlier
+  releases cannot go on.
 - **Suspected bugs are saved as soon as the sweep finds them.** Before, a run that
   stopped during the sweep lost every suspect that was not checked yet, although their
   code counted as read.
@@ -49,7 +56,7 @@ Each release gets an entry a user can read: what changed for them and why.
   related findings comes last.
 - **A small limit goes to what matters most.** The sweep leaves a third of what is left
   of the limit for the checks. When it has to hold files back, the run ends as
-  incomplete and names the flag to raise.
+  incomplete and names the flag that ended it.
 - **Proof steps and the search for related findings start with the most severe
   findings.** `sekiwake verify` also prints out of how many, for example `attempted: 20
   of 22`.

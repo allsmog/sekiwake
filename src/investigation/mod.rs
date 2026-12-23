@@ -17,6 +17,7 @@ mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,10 +30,11 @@ use tokio::sync::Semaphore;
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::{CredentialVault, ScopedTarget};
 use crate::investigation::live_verifier::run_live_url_verification;
-use crate::investigation::planner::{run_planner_round, worker_progress};
+use crate::investigation::planner::{PlannerOutcome, run_planner_round, worker_progress};
 use crate::investigation::repo::{
-    RETRY_HINT, RunHeartbeat, RunOutcome, close_open_run, finish_run, init_run_graph, log_activity,
-    log_skipped, log_step_error, settle_run, skipped_work,
+    KEPT_HINT, RETRY_HINT, RunHeartbeat, RunOutcome, SavedRun, close_open_run, find_saved_run,
+    finish_run, init_run_graph, log_activity, log_skipped, log_step_error, reopen_run, settle_run,
+    skipped_work, untried_findings,
 };
 use crate::investigation::sweep::run_extract_sweep;
 use crate::investigation::threat_model::run_threat_model;
@@ -270,7 +272,12 @@ pub(crate) struct IntentTask {
 /// Extra review options that extend `RunConfig` without breaking existing callers.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewOptions {
+    /// Go on with a run that did not finish: the one with this number, or the newest one of the
+    /// repository with the same options.
+    pub continue_run: Option<Option<i64>>,
     pub diff_scope: Option<Vec<String>>,
+    /// How the diff was named, such as `--diff main`. A run goes on only with the same one.
+    pub diff_name: Option<String>,
     pub initial_vault: Option<CredentialVault>,
     pub custom_prices: BTreeMap<String, CustomPrice>,
 }
@@ -355,16 +362,91 @@ fn method(cfg: &RunConfig, opts: &ReviewOptions) -> String {
         let _ = write!(line, " --planner-model {}", id.unwrap_or_default());
     }
     let _ = write!(line, " --threat-model {}", cfg.threat_model.as_str());
+    let diff = opts.diff_name.as_deref().unwrap_or("with a diff");
     for (left_out, flag) in [
         (!cfg.enable_sweep, " --no-sweep"),
         (!cfg.enable_variant_analysis, " --no-variant-analysis"),
-        (opts.diff_scope.is_some(), " with a diff"),
+        (opts.diff_scope.is_some(), &format!(" {diff}")),
     ] {
         if left_out {
             line.push_str(flag);
         }
     }
     line
+}
+
+/// The number of the run that `opts.continue_run` goes on with, or why there is none. Changes
+/// and spends nothing.
+pub fn run_to_continue(
+    store: &Store,
+    cfg: &RunConfig,
+    opts: &ReviewOptions,
+) -> Result<i64, String> {
+    claim_saved_run(store, cfg, opts).map(|(run, _)| run.id)
+}
+
+fn claim_saved_run(
+    store: &Store,
+    cfg: &RunConfig,
+    opts: &ReviewOptions,
+) -> Result<(SavedRun, File), String> {
+    const START_NEW: &str = "leave out --continue to start a new run";
+    let folder = cfg.repo_root.canonicalize();
+    let folder = folder.map_err(|e| format!("cannot open {}: {e}", cfg.repo_root.display()))?;
+    let folder = folder.to_string_lossy();
+    let method = method(cfg, opts);
+    let named = opts.continue_run.flatten();
+    let typed_goal = (cfg.goal != default_goal(&cfg.repo_root)).then_some(cfg.goal.as_str());
+    let Some(run) = find_saved_run(store, named, &folder, &method, typed_goal)? else {
+        return Err(match named {
+            Some(id) => format!("run #{id} not found. `sekiwake runs` lists the saved runs"),
+            None => format!("there is no saved run of {folder}, so {START_NEW}"),
+        });
+    };
+    let id = run.id;
+    if run.repo_path != folder {
+        let theirs = &run.repo_path;
+        return Err(format!(
+            "run #{id} reviewed {theirs}, not {folder}. Name that folder to continue it"
+        ));
+    }
+    if run.status == "completed" {
+        return Err(format!(
+            "run #{id} is complete, so there is nothing to continue. See it with `sekiwake open {id}`, or {START_NEW}"
+        ));
+    }
+    let Some(before) = &run.method else {
+        return Err(format!(
+            "run #{id} is from an older sekiwake that did not save what is needed to go on, so {START_NEW}"
+        ));
+    };
+    let lock = store.lock_run(id).map_err(|e| match e {
+        TryLockError::WouldBlock => format!(
+            "run #{id} is still going in another process, maybe a paused one. Wait for it or stop it first"
+        ),
+        TryLockError::Error(e) => {
+            format!("cannot tell whether run #{id} is still going ({e}), so {START_NEW}")
+        }
+    })?;
+    if *before != method {
+        return Err(format!(
+            "run #{id} was started with `{before}`, and this command means `{method}`. Use the same options, name another run with --continue=RUN, or {START_NEW}"
+        ));
+    }
+    // The default goal names the folder as it was typed.
+    if typed_goal.is_some_and(|goal| goal != run.goal) {
+        let goal = &run.goal;
+        return Err(format!(
+            "run #{id} has another goal: \"{goal}\". Leave out --goal to continue it, or {START_NEW}"
+        ));
+    }
+    let diff = opts.diff_scope.as_deref().map(normalize_diff_scope);
+    if diff.is_some_and(|files| files.is_empty()) {
+        return Err(format!(
+            "the diff names no files now, so run #{id} cannot go on with it. Name one with files, or {START_NEW}"
+        ));
+    }
+    Ok((run, lock))
 }
 
 async fn review(
@@ -374,6 +456,10 @@ async fn review(
     started: &mut Option<i64>,
 ) -> Result<RunSummary, String> {
     let method = method(&cfg, &opts);
+    let saved = match opts.continue_run {
+        Some(_) => Some(claim_saved_run(store, &cfg, &opts)?),
+        None => None,
+    };
     let diff_scope = opts.diff_scope;
     let planner_id = match &cfg.planner_model {
         Some(planner) => planner.model_id().unwrap_or_else(|| "unknown".to_owned()),
@@ -397,23 +483,38 @@ async fn review(
     let normalized_diff_scope = normalize_diff_scope(diff_scope.as_deref().unwrap_or_default());
     let repo_rules = load_repo_rules(&cfg.repo_root);
     let begin = serde_json::json!({ "method": method, "files": indexed.hashes }).to_string();
-    let start = init_run_graph(
-        store,
-        indexed.target_id,
-        indexed.repo_asset_id,
-        &cfg.goal,
-        &cfg.model_id,
-        &cfg.provider_name,
-        cfg.limit_turns,
-        &begin,
-    )?;
+    let mut start = match saved {
+        Some((run, lock)) => {
+            cfg.goal = run.goal;
+            let limit = cfg.limit_turns;
+            reopen_run(store, run.id, lock, &indexed.hashes, limit, &begin)?
+        }
+        None => init_run_graph(
+            store,
+            indexed.target_id,
+            indexed.repo_asset_id,
+            &cfg.goal,
+            &cfg.model_id,
+            &cfg.provider_name,
+            cfg.limit_turns,
+            &begin,
+        )?,
+    };
     let (run_id, goal_node_id) = (start.run_id, start.goal_node_id);
     // Dropped after the heartbeat, which settles the run, so nobody goes on with it before that.
-    let _lock = start.lock;
+    let _lock = start.lock.take();
     let _heartbeat = RunHeartbeat::start(store, run_id, goal_node_id);
+    budget.carry_on(start.usage, start.cost_usd);
     budget.save_to(store, run_id);
     *started = Some(run_id);
     update_live(&cfg.live, |s| s.run_id = Some(run_id));
+    if start.changed_files > 0 {
+        let notice = format!(
+            "{} file(s) changed since run #{run_id} last started, so they count as unread again. Findings already recorded in them stay as they are",
+            start.changed_files
+        );
+        tell_user(&cfg.live, &notice);
+    }
 
     for what in &indexed.skipped {
         log_skipped(store, run_id, goal_node_id, what);
@@ -490,7 +591,10 @@ async fn review(
         log_skipped(store, run_id, goal_node_id, &what);
     }
 
-    if cfg.threat_model != ThreatModelMode::None && wait_if_paused(&cfg.live, None).await {
+    if cfg.threat_model != ThreatModelMode::None
+        && !start.has_threat_model
+        && wait_if_paused(&cfg.live, None).await
+    {
         update_live(&cfg.live, |s| {
             s.status = format!("building {} threat model", cfg.threat_model.as_str());
         });
@@ -517,16 +621,26 @@ async fn review(
     }
 
     let round_log = Some((store, run_id, goal_node_id));
-    for round in 1..=max_rounds {
+    // A run that goes on first repeats the checks that did not finish, as part of their round.
+    let first_round = start.rounds + usize::from(start.unfinished.is_empty());
+    if start.planning_done {
+        max_rounds = start.rounds;
+    }
+    let max_rounds = max_rounds.max(start.rounds);
+    for round in first_round..=max_rounds {
         if !step_ok(true, &budget, &cfg.live, &mut stop_reason, round_log).await {
             break;
         }
         update_live(&cfg.live, |s| {
             s.status = format!("planning round {round}/{max_rounds}");
         });
-        let steering_notes = take_pending_steering(&cfg.live);
-
-        let outcome = match run_planner_round(
+        let repeated = std::mem::take(&mut start.unfinished);
+        let is_repeat = !repeated.is_empty();
+        let steering_notes = match is_repeat {
+            true => Vec::new(),
+            false => take_pending_steering(&cfg.live),
+        };
+        let plan = run_planner_round(
             store,
             &cfg.repo_root,
             planner_model.clone(),
@@ -545,9 +659,12 @@ async fn review(
             round,
             max_rounds,
             planner_turns,
-        )
-        .await
-        {
+        );
+        let repeat = PlannerOutcome {
+            intents: repeated,
+            finished: start.planning_done,
+        };
+        let outcome = match if is_repeat { Ok(repeat) } else { plan.await } {
             Ok(out) => out,
             Err(msg) => {
                 if round > 1 {
@@ -640,6 +757,7 @@ async fn review(
         }
         // Another plan over unchanged results would only repeat this round.
         if round < max_rounds
+            && !is_repeat
             && progress_before.is_some()
             && worker_progress(store, indexed.target_id, run_id).ok() == progress_before
         {
@@ -754,7 +872,7 @@ async fn review(
     if let Some(target_url) = &cfg.live_url
         && step_ok(true, &budget, &cfg.live, &mut stop_reason, None).await
     {
-        let current_findings = list_findings(store, run_id)?;
+        let current_findings = untried_findings(store, run_id, "live", &cfg.live)?;
         let _ = store.with_conn(|conn| {
             let _ = conn.execute(
                 "UPDATE targets SET live_url = ?1 WHERE id = ?2",
@@ -786,7 +904,7 @@ async fn review(
     if let Some(twin_cfg) = &cfg.twin
         && step_ok(true, &budget, &cfg.live, &mut stop_reason, None).await
     {
-        let current_findings = list_findings(store, run_id)?;
+        let current_findings = untried_findings(store, run_id, "twin", &cfg.live)?;
         match run_digital_twin_verification(
             store,
             &cfg.repo_root,
@@ -826,7 +944,7 @@ async fn review(
             total_usage,
         )?;
         let message = Some(format!(
-            "run #{run_id} was stopped by the user. Findings recorded so far are kept."
+            "run #{run_id} was stopped by the user. {KEPT_HINT}"
         ));
         RunOutcome {
             status: "stopped",
@@ -895,7 +1013,11 @@ pub(crate) fn tell_user(live: &Option<LiveHandle>, msg: &str) {
     if live.is_none() {
         eprintln!("warning: {msg}");
     }
-    update_live(live, |s| s.status = msg.to_owned());
+    update_live(live, |s| {
+        s.status = msg.to_owned();
+        // The next step replaces the status, so the message also stays in the list.
+        s.recent_activity.push(msg.to_owned());
+    });
 }
 
 async fn step_ok(

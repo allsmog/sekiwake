@@ -221,6 +221,9 @@ pub(crate) fn split_usage(usage: &Usage) -> TokenUsage {
 struct Ledger {
     usage: TokenUsage,
     cost_usd: f64,
+    /// Spent before this command went on with the run. The totals count it, the caps do not.
+    before: TokenUsage,
+    before_usd: f64,
     turns: u64,
     unpriced_models: BTreeSet<String>,
     unreported_calls: u64,
@@ -358,6 +361,18 @@ impl BudgetTracker {
         self.budget.validate_with_prices(models, &prices)
     }
 
+    /// Adds what the run had spent when it stopped to the totals. The caps count from here.
+    pub(crate) fn carry_on(&self, usage: TokenUsage, cost_usd: Option<f64>) {
+        let mut ledger = self.ledger();
+        (ledger.before, ledger.before_usd) = (usage, cost_usd.unwrap_or_default());
+        if cost_usd.is_none() && usage.total() > 0 {
+            let model = "a model used earlier in this run".to_owned();
+            ledger.unpriced_models.insert(model);
+        }
+        drop(ledger);
+        self.show();
+    }
+
     /// Keeps the totals of `run_id` current in the store, so a killed run still shows what it
     /// spent. This is the only writer of a run's usage and cost while the run is going.
     pub(crate) fn save_to(&self, store: &Store, run_id: i64) {
@@ -428,6 +443,10 @@ impl BudgetTracker {
             }
         }
         self.save();
+        self.show();
+    }
+
+    fn show(&self) {
         let (usage, spend) = (self.usage(), self.spend());
         update_live(&self.live, |s| {
             s.usage = usage;
@@ -436,7 +455,10 @@ impl BudgetTracker {
     }
 
     pub fn usage(&self) -> TokenUsage {
-        self.ledger().usage
+        let ledger = self.ledger();
+        let mut total = ledger.before;
+        total.add(ledger.usage);
+        total
     }
 
     pub fn spend(&self) -> SpendSummary {
@@ -444,7 +466,8 @@ impl BudgetTracker {
         SpendSummary {
             turns: ledger.turns,
             max_turns: self.budget.max_turns,
-            cost_usd: ledger.unpriced_models.is_empty().then_some(ledger.cost_usd),
+            cost_usd: (ledger.unpriced_models.is_empty())
+                .then_some(ledger.before_usd + ledger.cost_usd),
             unpriced_models: ledger.unpriced_models.iter().cloned().collect(),
             unreported_calls: ledger.unreported_calls,
             stopped: ledger.stopped.clone(),
@@ -479,7 +502,7 @@ impl BudgetTracker {
             && ledger.turns + self.wrapup_reserve_turns() * reserves >= cap
         {
             return Some(format!(
-                "turn limit reached ({} of {cap} used, {} held to save results); raise --limit to review more",
+                "turn limit reached ({} of {cap} used, {} held to save results)",
                 ledger.turns,
                 self.wrapup_reserve_turns()
             ));
@@ -488,7 +511,7 @@ impl BudgetTracker {
             && ledger.usage.total() + self.wrapup_reserve_tokens() * reserves >= cap
         {
             return Some(format!(
-                "token limit reached ({} of {cap} used, {} held to save results); raise --max-tokens to review more",
+                "token limit reached ({} of {cap} used, {} held to save results)",
                 ledger.usage.total(),
                 self.wrapup_reserve_tokens()
             ));
@@ -497,7 +520,7 @@ impl BudgetTracker {
             && ledger.cost_usd + self.wrapup_reserve_cost_usd() * reserves as f64 >= cap
         {
             return Some(format!(
-                "cost limit reached (${:.3} of ${cap:.2} used, ${:.2} held to save results); raise --max-cost to review more",
+                "cost limit reached (${:.3} of ${cap:.2} used, ${:.2} held to save results)",
                 ledger.cost_usd,
                 self.wrapup_reserve_cost_usd()
             ));
@@ -586,14 +609,12 @@ impl BudgetTracker {
     }
 
     /// Refuses more work of the sweep once `enough` is used, so that the checks get the rest.
-    /// The run then ends as incomplete and names the flag that lets it read more.
+    /// The run then ends as incomplete and names the flag that ended it.
     pub(crate) fn can_dispatch_until(&self, enough: f64) -> Result<(), String> {
         let (used, flag) = self.used();
         // Both are rounded fractions, so a share that is just used up can look a hair short.
         if used + 1e-9 >= enough {
-            let reason = format!(
-                "the sweep ended early to keep part of the limit for the checks; raise {flag} to review more"
-            );
+            let reason = format!("the sweep ended early to keep part of {flag} for the checks");
             self.ledger().stopped.get_or_insert_with(|| reason.clone());
             return Err(reason);
         }
