@@ -99,26 +99,37 @@ default model uses, and without it in brackets.
 | `153c259` with 400 sweep slices, up to 160 suspects checked by agents, and a limit of 600 | 6 | 10.7 (`10`, `11`, `11`, `10`, `12`, `10`) | 86 (36) | 59 | 272 | 257 | $0.28 ($0.34) |
 | `6094f0e` with one-call checks and 64 sweep requests | 9 | 11.1 (`12`, `13`, `10`, `9`, `11`, `13`, `13`, `11`, `8`) | **93** (39) | 41 | 272 | 121 | $0.20 ($0.19) |
 | the same with `--limit 90` | 3 | 10.7 (`9`, `11`, `12`) | 84 (37) | 31 | 269 | 85 | $0.15 ($0.16) |
+| `6094f0e` with one-call checks and 64 sweep requests, without the guard comparison and its handler list | 3 | 10.3 (`8`, `12`, `11`) | 91 (39) | 43 | 272 | 115 | $0.16 ($0.17) |
+| the same with `--limit 90` | 3 | 9.3 (`9`, `9`, `10`) | 91 (39) | 41 | 272 | 84 | **$0.14** ($0.13) |
 
 | NextGen contracts, 79 code files | Runs | Audit issues of 14 | Real weaknesses (high impact) | Reported, not real | Files read in full | Turns | Cost a run |
 |---|---|---|---|---|---|---|---|
 | `153c259` (v0.3.0) | 3 | 4.3 | 16.7 (2.3) | 21 | 48 | 85 | $0.10 ($0.13) |
 | `153c259` with 400 sweep slices, up to 160 suspects checked by agents, and a limit of 600 | 3 | 4.7 | 20.3 (3.7) | 37 | 79 | 108 | $0.13 ($0.16) |
 | `6094f0e` with one-call checks and 64 sweep requests | 6 | 4.2 | 14.0 (2.5) | 22 | 79 | 73 | $0.11 ($0.12) |
+| the same without the guard comparison and its handler list | 3 | 3.7 | 17.3 (2.3) | 25 | 79 | 71 | $0.09 ($0.11) |
 
 - The row with 400 slices is the first form of this change. On Juice Shop the form with
   one-call checks finds at least as much, with about 30% fewer reports that are not real,
   for 70% of the cost. Its nine runs come from three builds with small changes to the
   check prompt (NextGen: two builds). The last build alone found 96 real ones.
-- On Juice Shop `--limit 90` finds the most real weaknesses for each dollar. It sends up to
-  twelve files in a request, leaves out some or all of the guard comparison and the search
-  for related findings, and ends as incomplete.
-- On NextGen the last row finds as many audit issues and fewer real weaknesses. The
-  checks drop one or two real ones a run there. The rest comes from the main review, which
-  found 9.5 here. It is the same in the first two rows and still found 11 and 15 there.
+- With `--limit 90` the sweep sends up to twelve files in a request. The search for related
+  findings comes last and runs only when turns are left.
+- The guard comparison looked for the one route handler of a folder that lacks a check, from
+  a list of handlers that every request of the sweep had to return. In 30 reviews of Juice
+  Shop with older builds it found four different real weaknesses that no other step had
+  suspected. Without it a review finds about as much there for 16% less, and no less on
+  NextGen.
+- Without the comparison `--limit 90` finds as much on Juice Shop as the default limit, for
+  another 17% less. These are the most real weaknesses for each dollar of all rows (671).
+- On NextGen the row with the comparison finds as many audit issues and fewer real
+  weaknesses. The checks drop one or two real ones a run there. The rest comes from the main
+  review, which found 9.5 here. It is the same in the first two rows and still found 11 and
+  15 there.
 - "Not real" is mostly a correct report without a real security effect. False reports a run
-  on Juice Shop: 1 with `153c259`, 2 with `6094f0e`, 4 in the first form and in the last. On
-  NextGen: 3 with `153c259`, then 8 and 10.
+  on Juice Shop: 1 with `153c259`, 2 with `6094f0e`, 4 in the first form and with
+  64 sweep requests, 3 without the guard comparison. On NextGen: 3 with `153c259`, then 8
+  and 10.
 - The default model was not run with these builds. It takes more turns than the test
   model: `bee84f1`, nearly the same code as `153c259`, cost $0.13 to $0.14 with it. An
   earlier form of this change did not pass its test with the default model, see below.

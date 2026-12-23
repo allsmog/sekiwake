@@ -4,13 +4,15 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
-- **The sweep no longer stalls on a model call that never answers.** The sweep, the
-  missing-guard comparison, and the search for related findings give up on a call
-  after 30 minutes. The run goes on and counts the call as one without reported
-  usage.
-- **An answer that cannot be read is reported.** The missing-guard comparison and the
-  search for related findings took such an answer for "nothing found". Now the run
-  says so and ends as incomplete.
+- **The sweep no longer stalls on a model call that never answers.** The sweep and the
+  search for related findings give up on a call after 30 minutes. The run goes on and
+  counts the call as one without reported usage.
+- **An answer that cannot be read is reported.** The search for related findings took
+  such an answer for "nothing found". Now the run says so and ends as incomplete.
+- **The missing-guard comparison is gone.** It looked for the one route handler of a
+  folder that lacks a check. In 30 reviews of one app it found only four different real
+  weaknesses that no other step had suspected, and each request of the sweep had to list
+  its handlers for it. Without it a review of that app found as much for about 16% less.
 - **Checking a suspected bug costs a third to a bit more than half of what it did.** One
   model call gets up to eight suspects with their code. On Juice Shop this keeps as many
   real bugs and lets no more wrong ones through. Up to 200 suspects of the sweep are
@@ -26,16 +28,16 @@ Each release gets an entry a user can read: what changed for them and why.
   still read in part, and the run says how many files were left out. Tests and HTML
   templates are still not swept.
 - **Expect more findings and a higher cost on larger projects.** On that app, with
-  another small model, a review found about 93 real weaknesses instead of 36, for about
-  $0.20 instead of $0.10 at Claude Haiku 5.5 prices. The default model takes more turns
+  another small model, a review found about 91 real weaknesses instead of 36, for about
+  $0.16 instead of $0.10 at Claude Haiku 5.5 prices. The default model takes more turns
   and will cost more. Almost a third of the weaknesses it reported there were not real, so
   read the findings before you act. On a project with 79 code files it cost about the same
-  as v0.3.0 and found 14 real ones instead of 17. More than half of what it reported there
-  was not real.
+  as v0.3.0 and found as many real ones, about 17. More than half of what it reported
+  there was not real.
 - **`--limit 90` makes a cheaper review.** On the app with 283 code files it found about
-  84 real weaknesses for about $0.15. It read almost as many files, up to twelve in a
-  request. It left out some or all of the guard comparison and the search for related
-  findings, and ended as incomplete. The sweep starts with the files that have the most
+  91 real weaknesses for about $0.14, as many as with the default limit. It read the same
+  files, up to twelve in a request. It can end as incomplete, because the search for
+  related findings comes last. The sweep starts with the files that have the most
   functions and calls.
 - **A small limit goes to what matters most.** The sweep leaves a third of what is left
   of the limit for the checks. When it has to hold files back, the run ends as
