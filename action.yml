@@ -49,6 +49,18 @@ inputs:
     description: "Optional model override (Anthropic claude-* or OpenAI gpt-*/o*)."
     required: false
     default: ""
+  fail-on:
+    description: "Optional minimum severity that fails the workflow step after SARIF upload: critical, high, medium, low, or info."
+    required: false
+    default: ""
+  allow-host:
+    description: "Optional comma-separated allowlist of non-loopback target hosts for --url."
+    required: false
+    default: ""
+  profile:
+    description: "Optional model profile name from ~/.sekiwake/config.toml."
+    required: false
+    default: ""
 
 outputs:
   sarif-file:
@@ -60,6 +72,9 @@ outputs:
   executed-proofs:
     description: "Number of findings with an executed proof in review mode."
     value: ${{ steps.run.outputs.executed-proofs }}
+  gate-failed:
+    description: "Set to 'true' when --fail-on tripped in review mode."
+    value: ${{ steps.run.outputs.gate-failed }}
 
 runs:
   using: "composite"
@@ -119,6 +134,9 @@ runs:
         INPUT_ASSERT_FIXED: ${{ inputs.assert-fixed }}
         INPUT_RUN_ID: ${{ inputs.run-id }}
         INPUT_MODEL: ${{ inputs.model }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_ALLOW_HOST: ${{ inputs.allow-host }}
+        INPUT_PROFILE: ${{ inputs.profile }}
       run: |
         set -euo pipefail
 
@@ -129,6 +147,19 @@ runs:
             exit 1
             ;;
         esac
+
+        append_allow_hosts() {
+          if [ -n "${INPUT_ALLOW_HOST}" ]; then
+            IFS=',' read -r -a allow_hosts <<<"${INPUT_ALLOW_HOST}"
+            for host in "${allow_hosts[@]}"; do
+              host="${host#"${host%%[![:space:]]*}"}"
+              host="${host%"${host##*[![:space:]]}"}"
+              if [ -n "${host}" ]; then
+                args+=("--allow-host" "${host}")
+              fi
+            done
+          fi
+        }
 
         if [ "${INPUT_MODE}" = "review" ]; then
           SARIF_FILE="${RUNNER_TEMP}/sekiwake-results.sarif"
@@ -141,9 +172,13 @@ runs:
           if [ -n "${INPUT_MODEL}" ]; then
             args+=("--model" "${INPUT_MODEL}")
           fi
+          if [ -n "${INPUT_PROFILE}" ]; then
+            args+=("--profile" "${INPUT_PROFILE}")
+          fi
           if [ -n "${INPUT_URL}" ]; then
             args+=("--url" "${INPUT_URL}")
           fi
+          append_allow_hosts
           if [ "${INPUT_TWIN}" = "true" ]; then
             args+=("--twin")
           fi
@@ -153,10 +188,32 @@ runs:
           if [ -n "${INPUT_DIFF}" ]; then
             args+=("--diff" "${INPUT_DIFF}")
           fi
+          if [ -n "${INPUT_FAIL_ON}" ]; then
+            args+=("--fail-on" "${INPUT_FAIL_ON}")
+          fi
 
-          sekiwake "${args[@]}" > "${SARIF_FILE}"
+          review_rc=0
+          if [ -n "${INPUT_FAIL_ON}" ]; then
+            set +e
+            sekiwake "${args[@]}" > "${SARIF_FILE}"
+            review_rc=$?
+            set -e
+            if [ "${review_rc}" -ne 0 ]; then
+              # Only defer failure when SARIF output was produced (so real CLI/provider errors fail immediately).
+              if ! SARIF_FILE="${SARIF_FILE}" python3 -c 'import json, os, pathlib; d = json.loads(pathlib.Path(os.environ["SARIF_FILE"]).read_text(encoding="utf-8")); assert isinstance(d, dict) and "runs" in d' >/dev/null 2>&1; then
+                exit "${review_rc}"
+              fi
+            fi
+          else
+            sekiwake "${args[@]}" > "${SARIF_FILE}"
+          fi
 
-          SARIF_FILE="${SARIF_FILE}" python3 - <<'PY'
+          gate_failed="false"
+          if [ "${review_rc}" -ne 0 ] && [ -n "${INPUT_FAIL_ON}" ]; then
+            gate_failed="true"
+          fi
+
+          SARIF_FILE="${SARIF_FILE}" GATE_FAILED="${gate_failed}" REVIEW_RC="${review_rc}" python3 - <<'PY'
         import json
         import os
         import pathlib
@@ -207,8 +264,11 @@ runs:
 
         total = len(results)
         run_id = run_props.get("run_id", "-")
-        model = run_props.get("model") or os.environ.get("INPUT_MODEL") or "default"
+        model = run_props.get("model") or os.environ.get("INPUT_MODEL") or os.environ.get("INPUT_PROFILE") or "default"
         status = run_props.get("status", "unknown")
+        gate_failed = os.environ.get("GATE_FAILED", "false")
+        fail_on = os.environ.get("INPUT_FAIL_ON", "")
+        review_rc = os.environ.get("REVIEW_RC", "0")
         if status != "completed":
             print(f"::warning::Sekiwake run status is {esc(status)}, so findings may be missing. See the step log.")
 
@@ -224,8 +284,11 @@ runs:
             f"| Status | `{esc(status)}` |",
             f"| Findings | **{total}** (critical: {by_sev['critical']}, high: {by_sev['high']}, medium: {by_sev['medium']}, low: {by_sev['low']}, info: {by_sev['info']}) |",
             f"| Proofs | `{executed}` executed, `{source_trace}` source_trace |",
-            "",
         ]
+        if fail_on:
+            gate_label = f"failed (>= `{esc(fail_on)}`)" if gate_failed == "true" else f"passed (< `{esc(fail_on)}`)"
+            summary_lines.append(f"| Severity Gate | {gate_label} |")
+        summary_lines.append("")
 
         if rows:
             summary_lines.extend([
@@ -254,6 +317,8 @@ runs:
                 fh.write(f"sarif-file={sarif_path}\n")
                 fh.write(f"findings-count={total}\n")
                 fh.write(f"executed-proofs={executed}\n")
+                fh.write(f"gate-failed={gate_failed}\n")
+                fh.write(f"gate-exit-code={review_rc}\n")
         PY
         else
           if [ -z "${INPUT_RUN_ID}" ]; then
@@ -283,6 +348,7 @@ runs:
           if [ -n "${INPUT_URL}" ]; then
             args+=("--url" "${INPUT_URL}")
           fi
+          append_allow_hosts
           if [ "${INPUT_TWIN}" = "true" ]; then
             args+=("--twin")
           fi
@@ -336,6 +402,8 @@ runs:
                 fh.write("sarif-file=\n")
                 fh.write("findings-count=0\n")
                 fh.write("executed-proofs=0\n")
+                fh.write("gate-failed=false\n")
+                fh.write("gate-exit-code=0\n")
         PY
 
           exit "${rc}"
@@ -346,3 +414,13 @@ runs:
       uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ steps.run.outputs.sarif-file }}
+
+    - name: Fail workflow when --fail-on gate tripped
+      if: ${{ steps.run.outputs.gate-failed == 'true' }}
+      shell: bash
+      env:
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        GATE_EXIT_CODE: ${{ steps.run.outputs.gate-exit-code }}
+      run: |
+        echo "::error::Sekiwake --fail-on '${INPUT_FAIL_ON}' severity gate failed (SARIF uploaded above)."
+        exit "${GATE_EXIT_CODE:-1}"

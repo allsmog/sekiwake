@@ -1,24 +1,26 @@
+use std::cmp::Reverse;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strands::{Agent, InvokeLimits, InvokeOptions};
 
 use crate::finding::{FindingRecord, list_findings};
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
-use crate::investigation::repo::log_activity_with_usage;
-use crate::investigation::sweep::{CandidateBug, parse_json_loose};
-use crate::investigation::tools_common::{extract_usage, indexed_path};
-use crate::investigation::verifier::verify_candidates;
-use crate::investigation::{LiveHandle, TokenUsage, update_live};
+use crate::investigation::repo::{log_activity_with_usage, log_skipped};
+use crate::investigation::sweep::CandidateBug;
+use crate::investigation::tools_common::{ask_json, indexed_path};
+use crate::investigation::verifier::{severity_rank, verify_candidates};
+use crate::investigation::{LiveHandle, update_live};
 use crate::platform::Store;
 use crate::surface::{
     CodeqlSinkSpec, DiffScope, SymbolIndex, ast_search, is_low_priority_path,
     run_codeql_taint_sinks,
 };
 
+/// Findings the patterns are made from, most severe first.
+const MAX_PATTERN_SOURCES: usize = 20;
 const MAX_VARIANT_PATTERNS: usize = 12;
 const MAX_HITS_PER_PATTERN: usize = 15;
 const MAX_VARIANT_CANDIDATES: usize = 24;
@@ -91,21 +93,30 @@ pub(crate) async fn run_variant_analysis(
     goal_node_id: i64,
     max_workers: usize,
     scope: Option<&DiffScope>,
-) -> Result<TokenUsage, String> {
-    let existing = list_findings(store, run_id)?;
+) -> Result<(), String> {
+    let mut existing = list_findings(store, run_id)?;
     if existing.is_empty() {
-        return Ok(TokenUsage::default());
+        return Ok(());
+    }
+    existing.sort_by_key(|f| Reverse(severity_rank(&f.severity)));
+    let sources = &existing[..existing.len().min(MAX_PATTERN_SOURCES)];
+    if existing.len() > sources.len() {
+        let what = format!(
+            "search for flaws related to {} finding(s) past the {MAX_PATTERN_SOURCES}-finding limit, lowest severity first",
+            existing.len() - sources.len()
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
     }
 
     update_live(live, |s| {
         s.status = format!(
             "variant analysis: generating ast-grep patterns from {} findings",
-            existing.len()
+            sources.len()
         );
     });
 
     let mut listing = String::new();
-    for f in existing.iter().take(20) {
+    for f in sources {
         let snippet =
             read_snippet_preview(repo_root, files, &f.file_path, f.line_start, f.line_end);
         use std::fmt::Write as _;
@@ -121,24 +132,7 @@ pub(crate) async fn run_variant_analysis(
         frame_untrusted(nonce, "confirmed_findings", &listing)
     );
 
-    let mut agent = Agent::builder()
-        .model(model.model())
-        .printer(false)
-        .system_prompt(VARIANT_SYSTEM_PROMPT)
-        .build()
-        .map_err(|e| format!("cannot build variant agent: {e}"))?;
-    model.attach(&mut agent);
-    let opts = InvokeOptions {
-        limits: Some(InvokeLimits {
-            turns: Some(1),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let res = agent.invoke_with(prompt, opts).await;
-    let _ = agent.shutdown().await;
-    let agent_res = res.map_err(|e| format!("variant pattern generation failed: {e}"))?;
-    let plan_usage = extract_usage(&agent_res);
+    let (plan, meter) = ask_json::<VariantPlan>(&model, VARIANT_SYSTEM_PROMPT, prompt).await;
     let _ = log_activity_with_usage(
         store,
         run_id,
@@ -148,12 +142,14 @@ pub(crate) async fn run_variant_analysis(
         "",
         "",
         false,
-        &format!("patterns from {} findings", existing.len()),
-        plan_usage,
+        &format!(
+            "patterns from the {} most severe of {} findings",
+            sources.len(),
+            existing.len()
+        ),
+        meter.usage(),
     );
-    let mut usage = plan_usage;
-
-    let plan: VariantPlan = parse_json_loose(&agent_res.to_string()).unwrap_or_default();
+    let plan = plan.map_err(|e| format!("variant pattern generation {e}"))?;
     let mut candidates = Vec::new();
 
     // 1. Run one batched CodeQL interprocedural taint query across all extracted sinks.
@@ -263,12 +259,15 @@ pub(crate) async fn run_variant_analysis(
                 } else {
                     pat.vuln_class.clone()
                 },
-                name: format!("Variant match: {}", pat.rationale),
+                name: match pat.rationale.trim() {
+                    "" => format!("Matches `{pat_str}`"),
+                    rationale => rationale.to_owned(),
+                },
                 severity: "medium".to_owned(),
                 file_path: hit.file_path,
                 line_start: hit.line_start as u32,
                 line_end: hit.line_end as u32,
-                summary: format!("Matched `{pat_str}`: {}", hit.snippet),
+                summary: format!("Same pattern as a confirmed finding: {}", hit.snippet),
                 guard_gap: pat.rationale.clone(),
                 source_tag: "variant".to_owned(),
             });
@@ -282,7 +281,7 @@ pub(crate) async fn run_variant_analysis(
     }
 
     if !candidates.is_empty() {
-        let v_usage = verify_candidates(
+        verify_candidates(
             store,
             repo_root,
             model,
@@ -297,11 +296,9 @@ pub(crate) async fn run_variant_analysis(
             max_workers,
             "variant",
         )
-        .await?;
-        usage.add(v_usage);
+        .await;
     }
-
-    Ok(usage)
+    Ok(())
 }
 
 fn already_reported(existing: &[FindingRecord], file_path: &str, line: i64) -> bool {

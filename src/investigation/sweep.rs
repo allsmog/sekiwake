@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strands::{Agent, InvokeLimits, InvokeOptions};
 use tokio::sync::Semaphore;
 
 use crate::governance::{confine_indexed, frame_untrusted};
@@ -12,18 +11,25 @@ use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::{
     build_graph_overview, log_activity_with_usage, log_skipped, log_step_error,
 };
-use crate::investigation::tools_common::extract_usage;
-use crate::investigation::{LiveHandle, TokenUsage, update_live};
+use crate::investigation::tools_common::ask_json;
+use crate::investigation::{LiveHandle, update_live, wait_if_paused};
 use crate::platform::Store;
 use crate::surface::{
-    DiffScope, SymbolDef, SymbolIndex, UnreadFile, mark_lines_read, unread_code_files,
+    DiffScope, SymbolDef, SymbolIndex, UnreadFile, coverage_counts, mark_lines_read,
+    unread_code_files,
 };
 
-/// Slices sent per run. A file larger than one slice can use several of them.
-const SWEEP_MAX_SLICES: usize = 400;
+/// Sweep requests per run, each with up to 24 KB of code from a few files. Enough to read all
+/// 283 code files of a mid-sized app.
+const SWEEP_MAX_BATCHES: usize = 64;
 const MAX_BATCH_FILES: usize = 5;
+/// Files per request when the unread code does not fit into the run otherwise. The model finds
+/// a little less in each of them, but more than nothing in files that are never sent.
+const MAX_FULL_BATCH_FILES: usize = 12;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
 const MAX_FILE_SLICE_BYTES: usize = 8 * 1024;
+/// Functions of one folder in the guard comparison.
+const MAX_COMPARED_HANDLERS: usize = 60;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateBug {
@@ -74,6 +80,27 @@ struct ExtractedCandidate {
     summary: String,
     #[serde(default)]
     guard_gap: String,
+}
+
+impl ExtractedCandidate {
+    /// The candidate for the checks, or nothing when it names no file or no flaw.
+    fn into_bug(self, source_tag: &str) -> Option<CandidateBug> {
+        let file = self.file_path.trim();
+        let file = file.strip_prefix("./").unwrap_or(file);
+        let line_start = self.line_start.max(1);
+        let named = !file.is_empty() && !self.name.trim().is_empty();
+        named.then(|| CandidateBug {
+            vuln_class: self.vuln_class,
+            name: self.name,
+            severity: self.severity,
+            file_path: file.trim_start_matches('/').to_owned(),
+            line_start,
+            line_end: self.line_end.max(line_start),
+            summary: self.summary,
+            guard_gap: self.guard_gap,
+            source_tag: source_tag.to_owned(),
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -156,25 +183,25 @@ pub(crate) async fn run_extract_sweep(
     }
 
     let context_card = build_context_card(store, target_id, run_id, symbols, submodules, nonce)?;
-    let (batches, unsent) = pack_file_batches(repo_root, unread, symbols, nonce);
-    let swept: HashSet<&String> = batches
+    // A third of what is left of the limit is for the checks, which decide what to report.
+    let enough = 1.0 - (1.0 - model.budget().used().0) / 3.0;
+    let requests = model.budget().turns_until(enough);
+    let requests = requests.clamp(1, SWEEP_MAX_BATCHES);
+    let pack =
+        |max_files| pack_file_batches(repo_root, &unread, symbols, nonce, requests, max_files);
+    let (mut batches, mut unsent) = pack(MAX_BATCH_FILES);
+    if !unsent.is_empty() {
+        (batches, unsent) = pack(MAX_FULL_BATCH_FILES);
+    }
+    let planned: HashSet<&String> = batches
         .iter()
         .flat_map(|b| b.files.iter().map(|(path, _)| path))
         .collect();
-    let total_files = swept.len();
-    if !unsent.is_empty() {
-        let in_part = unsent.iter().filter(|(p, _)| swept.contains(p)).count();
-        let what = format!(
-            "{} file(s) not sent and {in_part} sent in part at the {SWEEP_MAX_SLICES}-slice sweep limit",
-            unsent.len() - in_part
-        );
-        log_skipped(store, run_id, goal_node_id, &what);
-    }
 
     update_live(live, |s| {
         s.status = format!(
             "sweep: extracting {} unread files in {} batches",
-            total_files,
+            planned.len(),
             batches.len()
         );
     });
@@ -186,12 +213,20 @@ pub(crate) async fn run_extract_sweep(
         let b_model = model.clone();
         let b_card = context_card.clone();
         let b_store = store.clone();
-        handles.push(tokio::spawn(async move {
+        let b_live = live.clone();
+        let files: Vec<String> = batch.files.iter().map(|(p, _)| p.clone()).collect();
+        let request = tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
-            b_model.budget().can_dispatch_work()?;
-            let (res, batch_usage) = run_single_shot_extract(b_model, &b_card, &batch.framed_body)
-                .await
-                .inspect_err(|e| log_step_error(&b_store, run_id, goal_node_id, "sweep", e))?;
+            if !may_send(&b_live, &b_model, enough).await {
+                return None;
+            }
+            let prompt = format!(
+                "{b_card}\n\nExtract handlers and candidate security issues as strict JSON:\n\n{}",
+                batch.framed_body
+            );
+            let (res, meter) =
+                ask_json::<ExtractResponse>(&b_model, EXTRACT_SYSTEM_PROMPT, prompt).await;
+            let res = res.map_err(|e| format!("sweep extract {e}"));
             // Durable queue: count lines as read ONLY when extraction succeeded and parsed cleanly.
             if res.is_ok() {
                 for (fp, sent) in &batch.files {
@@ -216,42 +251,59 @@ pub(crate) async fn run_extract_sweep(
                 "",
                 res.is_err(),
                 &detail,
-                batch_usage,
+                meter.usage(),
             );
-            res
-        }));
+            Some(res)
+        });
+        handles.push((files, request));
     }
 
     let mut all_handlers: Vec<ExtractedHandler> = Vec::new();
     let mut candidates: Vec<CandidateBug> = Vec::new();
-    for h in handles {
-        let joined = h.await;
-        if let Err(err) = &joined {
-            log_step_error(store, run_id, goal_node_id, "sweep", &err.to_string());
-        }
-        if let Ok(Ok(parsed)) = joined {
-            all_handlers.extend(parsed.handlers);
-            for c in parsed.candidates {
-                if !c.file_path.trim().is_empty() && !c.name.trim().is_empty() {
-                    candidates.push(CandidateBug {
-                        vuln_class: c.vuln_class,
-                        name: c.name,
-                        severity: c.severity,
-                        file_path: c.file_path.trim().trim_start_matches('/').to_owned(),
-                        line_start: c.line_start.max(1),
-                        line_end: c.line_end.max(c.line_start.max(1)),
-                        summary: c.summary,
-                        guard_gap: c.guard_gap,
-                        source_tag: "sweep".to_owned(),
-                    });
-                }
+    let mut sent = HashSet::new();
+    // Files with lines that fit in no request, and those of the requests that did not go out.
+    let mut left: BTreeSet<String> = unsent.into_iter().map(|(path, _)| path).collect();
+    let mut all_went_out = true;
+    for (files, request) in handles {
+        match request.await {
+            Ok(Some(reply)) => {
+                sent.extend(files);
+                let parsed = reply.unwrap_or_default();
+                all_handlers.extend(parsed.handlers);
+                let found = parsed.candidates.into_iter();
+                candidates.extend(found.filter_map(|c| c.into_bug("sweep")));
             }
+            Ok(None) => {
+                left.extend(files);
+                all_went_out = false;
+            }
+            Err(err) => log_step_error(store, run_id, goal_node_id, "sweep", &err.to_string()),
         }
+        if let Ok(counts) = coverage_counts(store, target_id, run_id) {
+            update_live(live, |s| s.coverage = counts);
+        }
+    }
+    // When the user stopped the run, the summary says so and the limit is not the reason.
+    if !left.is_empty() && wait_if_paused(live, None).await {
+        let in_part = left.iter().filter(|p| sent.contains(*p)).count();
+        let why = if all_went_out && requests == SWEEP_MAX_BATCHES {
+            format!(" at the {SWEEP_MAX_BATCHES}-request sweep limit")
+        } else {
+            // This also marks the run as ended by its limit.
+            let _ = model.budget().can_dispatch_until(enough);
+            ", to keep part of the run limit for the checks".to_owned()
+        };
+        let what = format!(
+            "{} file(s) not sent and {in_part} sent in part{why}",
+            left.len() - in_part
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
     }
 
     // Contrastive Missing-Guard Matrix pass grouped by top-level directory.
     let outlier_cands = run_outlier_matrix(
         store,
+        live,
         run_id,
         goal_node_id,
         model,
@@ -259,14 +311,20 @@ pub(crate) async fn run_extract_sweep(
         &all_handlers,
         nonce,
         max_workers,
+        enough,
     )
     .await;
     candidates.extend(outlier_cands);
 
     Ok(SweepOutcome {
         candidates,
-        files_swept: total_files,
+        files_swept: sent.len(),
     })
+}
+
+/// Whether the sweep may send one more request: the run goes on and `enough` is not used yet.
+async fn may_send(live: &Option<LiveHandle>, model: &MeteredModel, enough: f64) -> bool {
+    wait_if_paused(live, None).await && model.budget().can_dispatch_until(enough).is_ok()
 }
 
 struct FileBatch {
@@ -276,23 +334,22 @@ struct FileBatch {
 }
 
 /// Packs unread lines into batches, one slice per file in rank order. Files with lines left
-/// over go to the back of the queue for another slice, until the slice limit. Returns the
+/// over go to the back of the queue for another slice, until `max_batches`. Returns the
 /// batches and whatever did not fit.
 fn pack_file_batches(
     repo_root: &Path,
-    unread: Vec<UnreadFile>,
+    unread: &[UnreadFile],
     symbols: &SymbolIndex,
     nonce: &str,
+    max_batches: usize,
+    max_files: usize,
 ) -> (Vec<FileBatch>, VecDeque<UnreadFile>) {
-    let mut queue: VecDeque<UnreadFile> = unread.into();
-    let mut slices = 0;
+    let mut queue: VecDeque<UnreadFile> = unread.to_vec().into();
     let mut batches = Vec::new();
     let mut cur_files = Vec::new();
     let mut cur_body = String::new();
 
-    while slices < SWEEP_MAX_SLICES
-        && let Some((rel, ranges)) = queue.pop_front()
-    {
+    while let Some((rel, ranges)) = queue.pop_front() {
         let Ok(abs) = confine_indexed(repo_root, &rel) else {
             continue;
         };
@@ -307,25 +364,27 @@ fn pack_file_batches(
         if unread.is_empty() {
             continue;
         }
-        slices += 1;
         let (numbered, sent) =
             slice_unread(&all_lines, &unread, raw.len(), symbols.defs_in_file(&rel));
+        let framed = frame_untrusted(nonce, &rel, &numbered);
+        if !cur_files.is_empty()
+            && (cur_files.len() >= max_files || cur_body.len() + framed.len() > MAX_BATCH_BYTES)
+        {
+            batches.push(FileBatch {
+                files: std::mem::take(&mut cur_files),
+                framed_body: std::mem::take(&mut cur_body),
+            });
+            if batches.len() == max_batches {
+                queue.push_front((rel, ranges));
+                break;
+            }
+        }
         let rest: Vec<usize> = unread
             .into_iter()
             .filter(|n| sent.binary_search(n).is_err())
             .collect();
         if !rest.is_empty() {
             queue.push_back((rel.clone(), to_ranges(&rest)));
-        }
-        let framed = frame_untrusted(nonce, &rel, &numbered);
-        if !cur_files.is_empty()
-            && (cur_files.len() >= MAX_BATCH_FILES
-                || cur_body.len() + framed.len() > MAX_BATCH_BYTES)
-        {
-            batches.push(FileBatch {
-                files: std::mem::take(&mut cur_files),
-                framed_body: std::mem::take(&mut cur_body),
-            });
         }
         cur_files.push((rel, to_ranges(&sent)));
         cur_body.push_str(&framed);
@@ -352,7 +411,10 @@ fn slice_unread(
     let first_fn_line = defs
         .iter()
         .find(is_fn)
-        .map_or(1, |d| d.line_start.saturating_sub(2).max(1));
+        // The file can have got shorter since it was indexed.
+        .map_or(1, |d| {
+            d.line_start.min(all_lines.len()).saturating_sub(2).max(1)
+        });
     let start_line = if unread.len() == all_lines.len()
         && file_bytes > MAX_FILE_SLICE_BYTES
         && first_fn_line > 20
@@ -430,45 +492,10 @@ fn build_context_card(
     Ok(format!("Repository context card:\n{framed}"))
 }
 
-async fn run_single_shot_extract(
-    model: MeteredModel,
-    context_card: &str,
-    framed_files: &str,
-) -> Result<(Result<ExtractResponse, String>, TokenUsage), String> {
-    let mut agent = Agent::builder()
-        .model(model.model())
-        .printer(false)
-        .system_prompt(EXTRACT_SYSTEM_PROMPT)
-        .build()
-        .map_err(|e| format!("cannot build sweep agent: {e}"))?;
-    let meter = model.attach(&mut agent);
-    let opts = InvokeOptions {
-        limits: Some(InvokeLimits {
-            turns: Some(1),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let res = agent
-        .invoke_with(
-            format!(
-                "{context_card}\n\nExtract handlers and candidate security issues as strict JSON:\n\n{framed_files}"
-            ),
-            opts,
-        )
-        .await;
-    let _ = agent.shutdown().await;
-    let parsed = match res {
-        Ok(agent_res) => parse_json_loose(&agent_res.to_string())
-            .ok_or_else(|| "sweep extract returned unparseable JSON".to_owned()),
-        Err(e) => Err(format!("sweep extract failed: {e}")),
-    };
-    Ok((parsed, meter.usage()))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_outlier_matrix(
     store: &Store,
+    live: &Option<LiveHandle>,
     run_id: i64,
     goal_node_id: i64,
     model: MeteredModel,
@@ -476,6 +503,7 @@ async fn run_outlier_matrix(
     handlers: &[ExtractedHandler],
     nonce: &str,
     max_workers: usize,
+    enough: f64,
 ) -> Vec<CandidateBug> {
     let mut clusters: BTreeMap<String, Vec<&ExtractedHandler>> = BTreeMap::new();
     for h in handlers {
@@ -498,7 +526,8 @@ async fn run_outlier_matrix(
         let mut table = String::from(
             "| file:line | handler | inputs | guards | sinks | state |\n|---|---|---|---|---|---|\n",
         );
-        for r in rows.iter().take(60) {
+        let more = rows.len().saturating_sub(MAX_COMPARED_HANDLERS);
+        for r in rows.iter().take(MAX_COMPARED_HANDLERS) {
             use std::fmt::Write as _;
             let loc = if r.line_start > 0 {
                 format!("{}:{}", r.file.replace('|', "/"), r.line_start)
@@ -525,46 +554,23 @@ async fn run_outlier_matrix(
         );
         let prompt = format!("{context_card}\n\nHandler-guard matrix for one cluster:\n\n{table}");
         let c_store = store.clone();
+        let c_live = live.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
-            if c_model.budget().can_dispatch_work().is_err() {
-                return Vec::new();
+            if !may_send(&c_live, &c_model, enough).await {
+                return None;
             }
-            let Ok(mut agent) = Agent::builder()
-                .model(c_model.model())
-                .printer(false)
-                .system_prompt(OUTLIER_SYSTEM_PROMPT)
-                .build()
-            else {
-                return Vec::new();
-            };
-            let meter = c_model.attach(&mut agent);
-            let opts = InvokeOptions {
-                limits: Some(InvokeLimits {
-                    turns: Some(1),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let res = agent.invoke_with(prompt, opts).await;
-            let _ = agent.shutdown().await;
-            let agent_res = match res {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = log_activity_with_usage(
-                        &c_store,
-                        run_id,
-                        goal_node_id,
-                        &format!("outlier-{dir}"),
-                        "outlier_matrix",
-                        "",
-                        "",
-                        true,
-                        &format!("{err}; cluster {dir}/"),
-                        meter.usage(),
-                    );
-                    return Vec::new();
-                }
+            if more > 0 {
+                let what = format!(
+                    "{more} function(s) under {dir}/ left out of the guard comparison, which takes {MAX_COMPARED_HANDLERS}"
+                );
+                log_skipped(&c_store, run_id, goal_node_id, &what);
+            }
+            let (reply, meter) =
+                ask_json::<ExtractResponse>(&c_model, OUTLIER_SYSTEM_PROMPT, prompt).await;
+            let detail = match &reply {
+                Ok(_) => format!("cluster {dir}/"),
+                Err(err) => format!("guard comparison {err}; cluster {dir}/"),
             };
             let _ = log_activity_with_usage(
                 &c_store,
@@ -574,53 +580,33 @@ async fn run_outlier_matrix(
                 "outlier_matrix",
                 "",
                 "",
-                false,
-                &format!("cluster {dir}/"),
-                extract_usage(&agent_res),
+                reply.is_err(),
+                &detail,
+                meter.usage(),
             );
-            let parsed: ExtractResponse =
-                parse_json_loose(&agent_res.to_string()).unwrap_or_default();
-            parsed
-                .candidates
-                .into_iter()
-                .filter(|c| !c.file_path.trim().is_empty() && !c.name.trim().is_empty())
-                .map(|c| CandidateBug {
-                    vuln_class: c.vuln_class,
-                    name: c.name,
-                    severity: c.severity,
-                    file_path: c.file_path.trim().trim_start_matches('/').to_owned(),
-                    line_start: c.line_start.max(1),
-                    line_end: c.line_end.max(c.line_start.max(1)),
-                    summary: c.summary,
-                    guard_gap: c.guard_gap,
-                    source_tag: "outlier".to_owned(),
-                })
-                .collect()
+            let found = reply.unwrap_or_default().candidates.into_iter();
+            Some(
+                found
+                    .filter_map(|c| c.into_bug("outlier"))
+                    .collect::<Vec<_>>(),
+            )
         }));
     }
 
     let mut out = Vec::new();
+    let mut left_out = 0;
     for h in handles {
-        if let Ok(cands) = h.await {
-            out.extend(cands);
+        match h.await {
+            Ok(Some(found)) => out.extend(found),
+            Ok(None) => left_out += 1,
+            Err(err) => log_step_error(store, run_id, goal_node_id, "sweep", &err.to_string()),
         }
+    }
+    if left_out > 0 && wait_if_paused(live, None).await {
+        let what = format!(
+            "guard comparison of {left_out} folder(s), to keep part of the run limit for the checks"
+        );
+        log_skipped(store, run_id, goal_node_id, &what);
     }
     out
-}
-
-pub(crate) fn parse_json_loose<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
-    let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<T>(trimmed) {
-        return Some(v);
-    }
-    // Try extracting outermost `{ ... }` or `[ ... ]` block.
-    for (open, close) in [('{', '}'), ('[', ']')] {
-        if let (Some(s), Some(e)) = (trimmed.find(open), trimmed.rfind(close))
-            && e > s
-            && let Ok(v) = serde_json::from_str::<T>(&trimmed[s..=e])
-        {
-            return Some(v);
-        }
-    }
-    None
 }

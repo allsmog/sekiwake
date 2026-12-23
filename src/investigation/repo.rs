@@ -463,7 +463,7 @@ pub(crate) fn settle_run(
     })?;
 
     let limit_hit = stop_reason == "budget_exhausted";
-    let limit = limit.unwrap_or("raise the limit to cover more");
+    let limit = limit.unwrap_or("the limit was reached; raise it to cover more");
     if lost.is_empty() && !limit_hit {
         finish_run(store, run_id, goal_node_id, "completed", stop_reason, usage)?;
         return Ok(RunOutcome {
@@ -481,13 +481,10 @@ pub(crate) fn settle_run(
         ("failed", message.clone(), message)
     } else {
         let (saved_reason, why) = match (limit_hit, what.is_empty()) {
-            (true, true) => (
-                format!("{stop_reason}: {limit}"),
-                format!("the limit was reached: {limit}"),
-            ),
+            (true, true) => (format!("{stop_reason}: {limit}"), limit.to_owned()),
             (true, false) => (
                 format!("{stop_reason}: {limit}; {what}"),
-                format!("{what}, and the limit was reached: {limit}"),
+                format!("{what}, and {limit}"),
             ),
             (false, _) => (format!("{stop_reason}; {what}"), what),
         };

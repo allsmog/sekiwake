@@ -4,17 +4,120 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
-### A review now reads far more of your code
-- **The sweep sends up to 400 pieces of code, up from 48.** Before, a review of an
-  app with 283 code files left about 200 of them unread. Now it reads all but 11,
-  which are settings and data files. HTML templates are still not swept.
-- **Up to 160 suspected bugs from the sweep are checked, up from 40.**
-- **The default `--limit` is 600 turns, up from 300.** Extra planning rounds now
-  start above 600.
-- **Expect larger projects to cost and take more.** In our test on that app a
-  review used almost three times the tokens, took twice as long, and reported more
-  than twice as many findings. Small projects change less. Set `--max-cost` to cap
-  spending, or a lower `--limit`.
+- **The sweep no longer stalls on a model call that never answers.** The sweep, the
+  missing-guard comparison, and the search for related findings give up on a call
+  after 30 minutes. The run goes on and counts the call as one without reported
+  usage.
+- **An answer that cannot be read is reported.** The missing-guard comparison and the
+  search for related findings took such an answer for "nothing found". Now the run
+  says so and ends as incomplete.
+- **Checking a suspected bug costs a third to a bit more than half of what it did.** One
+  model call gets up to eight suspects with their code. On Juice Shop this keeps as many
+  real bugs and lets no more wrong ones through. Up to 200 suspects of the sweep are
+  checked, up from 40, and `sekiwake ui` shows why a check ruled one out.
+- **The checks also read the places that call the code.** On Juice Shop this stopped
+  about a quarter of the wrong findings that still got through. On a smaller contract
+  project the new checks lost one or two real bugs a run.
+- **A review now reads far more of your code.** The sweep sends up to 64 requests
+  with up to 24 KB of code each. A request holds up to five files, or up to twelve when
+  five would leave files out. Before, a review of an app with 283 code files read 68 of
+  them in full. Now it reads 272. The other 11 hold settings, constants, and one function
+  of a single line. A project with more than about 750 code files or 1 MB of code is
+  still read in part, and the run says how many files were left out. Tests and HTML
+  templates are still not swept.
+- **Expect more findings and a higher cost on larger projects.** On that app, with
+  another small model, a review found about 93 real weaknesses instead of 36, for about
+  $0.20 instead of $0.10 at Claude Haiku 5.5 prices. The default model takes more turns
+  and will cost more. Almost a third of the weaknesses it reported there were not real, so
+  read the findings before you act. On a project with 79 code files it cost about the same
+  as v0.3.0 and found 14 real ones instead of 17. More than half of what it reported there
+  was not real.
+- **`--limit 90` makes a cheaper review.** On the app with 283 code files it found about
+  84 real weaknesses for about $0.15. It read almost as many files, up to twelve in a
+  request. It left out some or all of the guard comparison and the search for related
+  findings, and ended as incomplete. The sweep starts with the files that have the most
+  functions and calls.
+- **A small limit goes to what matters most.** The sweep leaves a third of what is left
+  of the limit for the checks. When it has to hold files back, the run ends as
+  incomplete and names the flag to raise.
+- **Proof steps and the search for related findings start with the most severe
+  findings.** `sekiwake verify` also prints out of how many, for example `attempted: 20
+  of 22`.
+- **Pause (`p`) also works during the sweep.** Requests that are already out still
+  finish.
+- **"Ask about this run" in `sekiwake ui` starts with the findings your question names,**
+  by number (`#12`) or by the path of their file.
+
+## v0.4.0
+
+Released on 2026-12-22.
+
+Model profiles with local OpenAI-compatible endpoints and explicit failover,
+allowlisted HTTPS staging verification with encrypted auth profiles, live run
+steering, active MCP tools, CI severity gates, and Windows/Homebrew/SBOM
+release packaging, plus the v0.3.1 security hardening fixes.
+
+### Security hardening (v0.3.1 fixes)
+- **Proof file confinement:** `RepoFile`, `second_file`, and `populate_jwt_session`
+  only read non-symlink indexed repository files, blocking `.env`, `.git/`, and
+  ignored files even inside the target directory.
+- **CodeQL private staging:** Local CodeQL databases stage only indexed source
+  files in owner-only (`0o700`) temporary directories instead of passing the
+  raw repository root.
+- **Target gate and framing hardening:** Outbound HTTP probes reject framing
+  and host header overrides (`Host`, `Content-Length`, `Transfer-Encoding`,
+  `Connection`, `Proxy-Connection`, `TE`), deny link-local, CGNAT, ULA, NAT64,
+  IPv4-mapped, and metadata IPs, and untrusted-data framing neutralizes
+  tab/newline/CR tag variants.
+- **Web workbench and SQLite hardening:** `sekiwake ui` requires a per-launch
+  `X-Sekiwake-Token` session token plus origin checks on mutating requests,
+  caps `/btw` side questions at 8 turns, and delegates Markdown/HTML report
+  generation to the core report engine. SQLite enables `busy_timeout = 5000`
+  and applies `0o600` permissions to `-wal` and `-shm` sidecar files on Unix.
+
+### Model profiles, local models, and pricing
+- Added `~/.sekiwake/config.toml` (`SEKIWAKE_CONFIG` override) and `--profile <NAME>`
+  supporting Anthropic, OpenAI, and OpenAI-compatible local endpoints (such as
+  keyless loopback Ollama), operator-configured `fallback` chains for transient
+  errors, and custom per-million-token pricing.
+- Added built-in pricing for current OpenAI models so `--max-cost` works across
+  Anthropic, OpenAI, and custom-priced profiles.
+- Updated `sekiwake check` to display configured model profile health, Digital
+  Twin GHCR/local-fallback readiness, and saved auth profile counts.
+
+### Staging verification and encrypted auth profiles
+- Added repeatable `--allow-host <HOST>` on review, `verify`, `replay`,
+  `open`, and `ui` to permit authorized non-loopback and `https://` targets
+  with pinned resolved socket addresses and verified `rustls` TLS/SNI.
+- Added `sekiwake auth-profile set|list|delete` and `--auth-profile <NAME>` to
+  store role headers and cookies encrypted at rest with AES-256-GCM (optional
+  `SEKIWAKE_AUTH_PASSPHRASE` PBKDF2-HMAC-SHA256; without it the key is a file
+  beside the profiles) and preload them into the
+  opaque credential vault.
+
+### Live steering and active MCP tools
+- Added live worker visibility and steering controls: pause/resume (`p`), send
+  operator steering guidance (`s`), and cancel an active worker (`x`) in the
+  terminal UI or via the Live Control bar and `/api/live/*` endpoints in
+  `sekiwake ui`.
+- Added active MCP tools `review_changes` (diff-scoped security review) and
+  `verify_finding` (`$0` replay or on-demand live/twin verification) to
+  `sekiwake mcp`. Agents reach only loopback unless you start the server with
+  `--allow-host <HOST>`.
+
+### CI gates and distribution
+- Added `--fail-on <SEVERITY>` (`critical`, `high`, `medium`, `low`, `info`) to
+  `sekiwake <repo>` and `sekiwake verify`, printing full output/SARIF before
+  returning a non-zero exit status on matching findings.
+- Updated `action.yml` with `fail-on`, `allow-host`, and `profile` inputs,
+  uploading SARIF to GitHub Code Scanning before failing the workflow step.
+- Updated default Digital Twin images to multi-arch GHCR images
+  (`ghcr.io/allsmog/sekiwake-c-asan:latest`,
+  `ghcr.io/allsmog/sekiwake-foundry:latest`) with automatic fallback to local
+  `:local` images when present.
+- Added Windows (`x86_64-pc-windows-msvc`) release archives, deterministic
+  CycloneDX 1.5 JSON SBOM generation, and Homebrew formula generation
+  (`sekiwake.rb`) to the release workflow.
 
 ## v0.3.0
 

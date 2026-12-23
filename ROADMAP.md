@@ -3,18 +3,18 @@
 Dates are targets for part-time work, and each row has a concrete check that
 says when it is done.
 
-| Milestone | Scope | Done when |
-|---|---|---|
-| 0 | Stack decisions and a single-file baseline hunter | A baseline run on OWASP Juice Shop is scored and recorded below |
-| 1 | `sekiwake <repo>` end to end: key check, one run, structured findings | In an empty home directory with one key, the README's first command shows a finding |
-| 2 | Full model/tool call trace, structured findings with SHA-256 evidence, surface coverage tracking | Any finding can be traced back to the exact tool calls and code slices that produced it |
-| 3 | Parallel hunters, PASTA threat model, sweep + variant analysis, live `--url` and offline `--twin` proof verification | More than 3 of 8 Juice Shop flaws with executed proof, zero false proofs |
-| 4 | Review states (`open`, `confirmed`, `false_positive`, `fixed`), deduplication, SARIF 2.1.0, `--ui` workbench, tag `v0.1.0` | Someone else installs `v0.1.0` from the README without help |
-| 5 | Saved model profiles with failover and health, provider-matched spend analytics, one install command | Reported spend matches the provider's own usage report |
-| 6 to 7 | Real-world runs on authorized open-source projects, prompt fixes from real failures, context caps | One real, reportable bug with a complete executed evidence trail |
-| 8 | Live view of each active worker with steer and stop, explicit host allowlist for authorized non-loopback targets | A running review can be redirected without restarting it |
-| 9 | Large repositories: hierarchical summaries and list caps so million-line monorepos complete cleanly | A run on a large monorepo finishes inside its limit |
-| 10 to 11 | Per-target test accounts, operator pause prompts, report export | Production release readiness |
+| Milestone | Scope | Done when | Status |
+|---|---|---|---|
+| 0 | Stack decisions and a single-file baseline hunter | A baseline run on OWASP Juice Shop is scored and recorded below | Done |
+| 1 | `sekiwake <repo>` end to end: key check, one run, structured findings | In an empty home directory with one key, the README's first command shows a finding | Done (`v0.1.0`) |
+| 2 | Full model/tool call trace, structured findings with SHA-256 evidence, surface coverage tracking | Any finding can be traced back to the exact tool calls and code slices that produced it | Done (`v0.1.0`) |
+| 3 | Parallel hunters, PASTA threat model, sweep + variant analysis, live `--url` and offline `--twin` proof verification | More than 3 of 8 Juice Shop flaws with executed proof, zero false proofs | Done (`v0.1.0+`) |
+| 4 | Review states (`open`, `confirmed`, `false_positive`, `fixed`), deduplication, SARIF 2.1.0, `--ui` workbench, tag `v0.1.0` | Someone else installs `v0.1.0` from the README without help | Done (`v0.1.0` to `v0.3.0`) |
+| 5 | Saved model profiles with failover and health, provider-matched spend analytics, one install command | Reported spend matches the provider's own usage report | Shipped in `v0.4.0` (`config.toml`, `--profile`, failover, `sekiwake check` health, OpenAI + custom pricing, `install.sh` + Homebrew + Windows + SBOM) |
+| 6 to 7 | Real-world runs on authorized open-source projects, prompt fixes from real failures, context caps | One real, reportable bug with a complete executed evidence trail | In progress (real-world gate open) |
+| 8 | Live view of each active worker with steer and stop, explicit host allowlist for authorized non-loopback targets | A running review can be redirected without restarting it | Shipped in `v0.4.0` (TUI + Web UI live steering, `--allow-host` HTTPS with pinned IP) |
+| 9 | Large repositories: hierarchical summaries and list caps so million-line monorepos complete cleanly | A run on a large monorepo finishes inside its limit | Planned |
+| 10 to 11 | Per-target test accounts, operator pause prompts, report export | Production release readiness | In progress (`sekiwake auth-profile`, pause/steer, Markdown/HTML/SARIF export, `--fail-on`, active MCP tools shipped in `v0.4.0`) |
 
 ## Stop points
 
@@ -59,34 +59,101 @@ Corrections made on 2026-12-21:
 
 The last two rows were run side by side with `claude-haiku-5-5`. The newer build
 matched two more files on average, but the ranges overlap, so four runs cannot show that it finds more. They
-do not show that it finds less. It read 51 to 69 of 283 code files in full, which
-is the first thing to improve.
+do not show that it finds less. It read 51 to 69 of 283 code files in full.
 
-#### Reading every code file, 2026-12-22
+#### One call for each group of suspects, 2026-12-23
 
-Six Juice Shop runs and three NextGen runs of each build, source only, run side by
-side. The model was `gemini-helium-low` through a local bridge, not the default
-model, so do not compare these rows with the ones above. No API cost was charged,
-and the cost on the default model has not been measured.
+472 suspects from three Juice Shop sweeps. Blind graders marked 201 as real. The
+model was `gemini-helium-low` through a local bridge, not the default one. Costs
+are estimates at Claude Haiku 5.5 prices with prompt caching, which the default
+model uses, and without it in brackets.
 
-| Benchmark | Build | Found, mean (each run) | Code lines read | Findings | Time | Tokens |
-|---|---|---|---|---|---|---|
-| Juice Shop, exact GT lines of 17 | `153c259` | 7.7 (`7`, `8`, `6`, `9`, `8`, `8`) | 36% | 54 | 10.6 min | 1.6M |
-| Juice Shop, exact GT lines of 17 | `153c259` with the higher sweep limits | **10.7** (`10`, `11`, `11`, `10`, `12`, `10`) | 91% | 132 | 20.2 min | 4.5M |
-| NextGen, confirmed audit issues of 14 | `153c259` | 4.3 (`5`, `4`, `4`) | 75% | 39 | 10.9 min | 1.6M |
-| NextGen, confirmed audit issues of 14 | `153c259` with the higher sweep limits | 4.0 (`5`, `3`, `4`) | 100% | 62 | 13.6 min | 2.0M |
+| Checks | Real ones kept | Others let through | Cost for 157 suspects |
+|---|---|---|---|
+| `6094f0e`: an agent with tools for every 4 suspects | 81% | 51% | $0.14 ($0.20) |
+| `6094f0e` with one call for up to 8 suspects and their code | 85% | 48% | $0.04 ($0.04) |
+| the same with the places that call the code | 84% | 35% | $0.05 ($0.04) |
 
-- On Juice Shop every new run beat every old run (permutation test, p = 0.002).
-  With one finding allowed per bug, exact lines only, and one broad entry left out,
-  the gain is 2.3 instead of 3.0 (p = 0.02).
-- On NextGen there was no gain. The old build already read the contracts that hold
-  the known issues.
-- The NextGen issues are the four high and ten medium ones from the public audit
-  report that were found by people. Findings were matched to them by hand with the
-  build hidden.
-- 14 extra findings from one new Juice Shop run were read by hand: 9 real, 3 weak,
-  2 wrong. 14 from an old run: 10 real, 3 weak, 1 wrong.
-- In most Juice Shop runs one to four checks failed in the bridge, in both builds.
+All three keep about the same share of the real ones. The old checks run twice on
+160 suspects differed by 7 points there and by 1 point in the others. Before its
+last change of wording, the last form run twice on 150 NextGen suspects kept 31
+and 36 of 40 real ones and let 34 and 38 of 110 others through. The final wording
+kept 38 and let 38 through. The places that call the code stop about a quarter of
+the wrong ones. On four large code bases (DSpace in two releases, njs, and mruby,
+507 suspects) the last row kept 83% and let 38% through. The old checks, there in
+groups of up to 8 by file, kept 78% and let 48% through, for 1.7 times the cost
+(2.7 times without prompt caching).
+
+#### Reading every code file, 2026-12-23
+
+Whole reviews, source only, each build with its default limit unless the row names
+one. Blind graders, models too, counted the different real weaknesses of each run.
+The model was `gemini-helium-low` through a local bridge, not the default one.
+Costs are estimates at Claude Haiku 5.5 prices with prompt caching, which the
+default model uses, and without it in brackets.
+
+| Juice Shop, 283 code files | Runs | Known weak places with a finding within 20 lines, of 17 | Real weaknesses (high impact) | Reported, not real | Files read in full | Turns | Cost a run |
+|---|---|---|---|---|---|---|---|
+| `153c259` (v0.3.0) | 6 | 7.7 (`7`, `8`, `6`, `9`, `8`, `8`) | 40 (23) | 19 | 70 | 93 | $0.10 ($0.13) |
+| `6094f0e` (v0.4.0) | 3 | 5.3 (`4`, `7`, `5`) | 36 (22) | 20 | 68 | 93 | $0.10 ($0.12) |
+| `153c259` with 400 sweep slices, up to 160 suspects checked by agents, and a limit of 600 | 6 | 10.7 (`10`, `11`, `11`, `10`, `12`, `10`) | 86 (36) | 59 | 272 | 257 | $0.28 ($0.34) |
+| `6094f0e` with one-call checks and 64 sweep requests | 9 | 11.1 (`12`, `13`, `10`, `9`, `11`, `13`, `13`, `11`, `8`) | **93** (39) | 41 | 272 | 121 | $0.20 ($0.19) |
+| the same with `--limit 90` | 3 | 10.7 (`9`, `11`, `12`) | 84 (37) | 31 | 269 | 85 | $0.15 ($0.16) |
+
+| NextGen contracts, 79 code files | Runs | Audit issues of 14 | Real weaknesses (high impact) | Reported, not real | Files read in full | Turns | Cost a run |
+|---|---|---|---|---|---|---|---|
+| `153c259` (v0.3.0) | 3 | 4.3 | 16.7 (2.3) | 21 | 48 | 85 | $0.10 ($0.13) |
+| `153c259` with 400 sweep slices, up to 160 suspects checked by agents, and a limit of 600 | 3 | 4.7 | 20.3 (3.7) | 37 | 79 | 108 | $0.13 ($0.16) |
+| `6094f0e` with one-call checks and 64 sweep requests | 6 | 4.2 | 14.0 (2.5) | 22 | 79 | 73 | $0.11 ($0.12) |
+
+- The row with 400 slices is the first form of this change. On Juice Shop the form with
+  one-call checks finds at least as much, with about 30% fewer reports that are not real,
+  for 70% of the cost. Its nine runs come from three builds with small changes to the
+  check prompt (NextGen: two builds). The last build alone found 96 real ones.
+- On Juice Shop `--limit 90` finds the most real weaknesses for each dollar. It sends up to
+  twelve files in a request, leaves out some or all of the guard comparison and the search
+  for related findings, and ends as incomplete.
+- On NextGen the last row finds as many audit issues and fewer real weaknesses. The
+  checks drop one or two real ones a run there. The rest comes from the main review, which
+  found 9.5 here. It is the same in the first two rows and still found 11 and 15 there.
+- "Not real" is mostly a correct report without a real security effect. False reports a run
+  on Juice Shop: 1 with `153c259`, 2 with `6094f0e`, 4 in the first form and in the last. On
+  NextGen: 3 with `153c259`, then 8 and 10.
+- The default model was not run with these builds. It takes more turns than the test
+  model: `bee84f1`, nearly the same code as `153c259`, cost $0.13 to $0.14 with it. An
+  earlier form of this change did not pass its test with the default model, see below.
+- The sweep keeps its 64 requests because of larger projects. On eight large code bases
+  requests 31 to 60 brought more real suspects than the first 30 (about 85 against 57,
+  estimated from a sample), but fewer with high impact (12 against 17).
+- In every Juice Shop run with one-call checks one to three workers of the main review
+  failed in the bridge. The older rows had similar failures.
+
+#### Reading every code file with the default model, 2026-12-21
+
+60 reviews with `claude-haiku-5-5` for $13.50, three of each project and build on
+the original code and three on a copy with the known weak places fixed. The score
+is the share of known weak places with a finding within 20 lines in the original,
+minus the same share in the fixed copy. The rule, set before the runs: keep the
+full read only if its mean score is higher than that of the short read and not
+below that of three short reads taken together.
+
+| Project, known weak places | `874e0a9`: found in the original, score, cost a run | Draft of the full read, on `006faa3`: the same |
+|---|---|---|
+| Juice Shop, 17 | 5.3, +0.06, $0.13 | 8.3, **+0.20**, $0.32 |
+| NextGen, 4 | 1.7, +0.08, $0.19 | 1.3, 0.00, $0.24 |
+| Creditguild, 3 | 2.3, **+0.78**, $0.11 | 1.3, +0.33, $0.11 |
+| njs, 4 | 0, 0.00, $0.17 | 0, 0.00, $0.39 |
+| mruby, 1 | 0, 0.00, $0.18 | 0, 0.00, $0.41 |
+| Mean | **+0.18**, $0.16 | +0.11, $0.29 |
+
+- The draft missed the rule (three short reads together: +0.22). Only Juice Shop gained. Both
+  builds read Creditguild in full, so the difference there is probably chance, and without it
+  the means are +0.04 and +0.05.
+- The draft left code unread in 15 of its 30 runs: all on njs and mruby, three of six on
+  Juice Shop.
+- The draft still checked at most 40 suspects of a sweep and left up to 30 a run unchecked.
+  One-call checks, the calling places, and the higher cap for suspects came later. The default
+  model has not run them.
 
 ### Multi-Domain Offline Digital Twin (`--twin-run`)
 

@@ -115,3 +115,65 @@ pub struct SavedFinding {
     pub id: i64,
     pub duplicate: bool,
 }
+
+/// Maps `info..critical` to `1..=5` (case-insensitive).
+pub fn severity_rank(severity: &str) -> Option<u8> {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "info" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "critical" => Some(5),
+        _ => None,
+    }
+}
+
+/// Parses a `--fail-on` severity threshold into its rank (`1..=5`).
+pub fn parse_severity_threshold(raw: &str) -> Result<u8, String> {
+    severity_rank(raw).ok_or_else(|| {
+        format!(
+            "invalid --fail-on severity '{}'; expected one of: critical, high, medium, low, info",
+            raw.trim()
+        )
+    })
+}
+
+/// Returns findings whose severity meets or exceeds `threshold_rank`.
+pub fn findings_meeting_threshold(
+    findings: &[FindingRecord],
+    threshold_rank: u8,
+) -> Vec<&FindingRecord> {
+    findings
+        .iter()
+        .filter(|f| severity_rank(&f.severity).is_some_and(|r| r >= threshold_rank))
+        .collect()
+}
+
+/// Evaluates a `--fail-on` gate: `Ok(None)` when clean, `Ok(Some(msg))` when tripped,
+/// and `Err(msg)` for an invalid threshold.
+pub fn check_fail_on_gate(
+    findings: &[FindingRecord],
+    fail_on: &str,
+) -> Result<Option<String>, String> {
+    let rank = parse_severity_threshold(fail_on)?;
+    let matched = findings_meeting_threshold(findings, rank);
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let labels = ["info", "low", "medium", "high", "critical"];
+    let label = labels[(rank as usize) - 1];
+    let highest = matched
+        .iter()
+        .filter_map(|f| severity_rank(&f.severity))
+        .max()
+        .map_or(label, |r| labels[(r as usize) - 1]);
+    let noun = if matched.len() == 1 {
+        "finding"
+    } else {
+        "findings"
+    };
+    Ok(Some(format!(
+        "fail-on gate ({label}): {} {noun} met or exceeded '{label}' (highest: {highest})",
+        matched.len()
+    )))
+}

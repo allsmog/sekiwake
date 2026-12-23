@@ -1,18 +1,21 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ignore::WalkBuilder;
+use ignore::gitignore::GitignoreBuilder;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::finding::{FindingRecord, VerificationInput, apply_verification};
 use crate::governance::{
-    CredentialVault, ProbeRequest, RawExchange, ScopedTarget, confine_path, is_secret_name,
-    redact_body, redact_secrets, send_probe,
+    CredentialVault, ProbeRequest, RawExchange, ScopedTarget, confine_indexed, is_env_file,
+    is_secret_name, redact_body, redact_secrets, send_probe,
 };
 use crate::platform::{Store, hex_sha256};
+use crate::surface::find_git_dir;
 
 pub const DEFAULT_PROOF_REPLAYS: usize = 3;
 
@@ -186,16 +189,24 @@ impl ProofSpec {
         let ProofOracle::RepoFile { file_path } = &self.oracle else {
             return None;
         };
-        let path = Path::new(file_path);
+        let norm = normalize_rel_path(file_path).ok()?;
+        if has_hidden_dir_or_git(&norm) || is_proof_secret_file(&norm, false) {
+            return None;
+        }
+        let path = Path::new(&norm);
         let (name, ext) = (path.file_name()?.to_str()?, path.extension()?);
-        let dir = confine_path(repo_root, file_path).ok();
-        let dir = dir.as_deref().and_then(Path::parent).unwrap_or(repo_root);
-        let mut others: Vec<String> = fs::read_dir(dir)
+        let canonical_root = repo_root.canonicalize().ok()?;
+        let dir = match path.parent().and_then(Path::to_str) {
+            Some(parent) if !parent.is_empty() => confine_indexed(&canonical_root, parent).ok()?,
+            _ => canonical_root,
+        };
+        let mut others: Vec<String> = fs::read_dir(&dir)
             .ok()?
             .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .filter(|e| Path::new(&e.file_name()).extension() == Some(ext))
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n != name)
+            .filter(|n| n != name && !n.starts_with('.'))
             .collect();
         others.sort();
         others.into_iter().find_map(|other| {
@@ -1189,7 +1200,7 @@ pub fn populate_jwt_session(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "HS256 jwt session requires key_repo_path".to_owned())?;
-        let key_abs = confine_path(repo_root, key_rel)?;
+        let key_abs = confine_proof_file(repo_root, key_rel, true)?;
         let key_bytes =
             fs::read(&key_abs).map_err(|e| format!("cannot read key '{key_rel}': {e}"))?;
         let h = base64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
@@ -1474,9 +1485,163 @@ fn has_line_hash(body: &str, hash: &str) -> bool {
         .any(|l| hex_sha256(marker_line(l).as_bytes()) == hash)
 }
 
+fn normalize_rel_path(rel: &str) -> Result<String, String> {
+    let trimmed = rel.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for comp in Path::new(&trimmed).components() {
+        match comp {
+            Component::Normal(s) => {
+                let Some(s) = s.to_str() else {
+                    return Err(format!("non-UTF-8 path: {rel}"));
+                };
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path escapes repository root: {rel}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty repository path".to_owned());
+    }
+    Ok(parts.join("/"))
+}
+
+fn has_hidden_dir_or_git(norm: &str) -> bool {
+    let mut parts = norm.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part == ".git" {
+            return true;
+        }
+        let is_dir_component = parts.peek().is_some();
+        if is_dir_component && part.starts_with('.') && part != ".github" {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_proof_secret_file(rel: &str, allow_key_ext: bool) -> bool {
+    let rel = rel.to_ascii_lowercase();
+    let mut name = rel.rsplit('/').next().unwrap_or(&rel);
+    for suffix in ["~", ".bak", ".backup", ".old", ".orig", ".save", ".swp"] {
+        name = name.strip_suffix(suffix).unwrap_or(name);
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let is = |word: &str, set: &str| set.split_whitespace().any(|s| s == word);
+    let is_data = is(ext, "json yml yaml toml ini") || !name.contains('.');
+    if is(ext, "example sample template dist defaults") {
+        return false;
+    }
+    if is_env_file(name) {
+        return true;
+    }
+    let key_exts = if allow_key_ext {
+        "p12 pfx jks keystore kdbx ppk ovpn tfstate tfvars"
+    } else {
+        "pem key p12 pfx jks keystore kdbx ppk ovpn tfstate tfvars"
+    };
+    is(ext, key_exts)
+        || (is_data && is(stem, "secret secrets credential credentials"))
+        || (ext == "json"
+            && [
+                "service-account",
+                "service_account",
+                "serviceaccount",
+                "adminsdk",
+            ]
+            .iter()
+            .any(|part| name.contains(part)))
+        || rel.ends_with("config/local.json")
+        || is(
+            name,
+            ".secret .secrets .npmrc .yarnrc.yml .pypirc .netrc .pgpass .my.cnf .htpasswd \
+             .git-credentials .dockercfg .dockerconfigjson .s3cfg .boto .mcp.json .vault_pass \
+             .vault-pass .vault-token .bash_history .zsh_history .python_history .psql_history \
+             .mysql_history id_rsa id_dsa id_ecdsa id_ed25519 kubeconfig auth.json \
+             local_settings.py local.settings.json",
+        )
+}
+
+fn is_visible_in_repo_walk(canonical_root: &Path, abs: &Path) -> bool {
+    let (top, git_dir) =
+        find_git_dir(canonical_root).unwrap_or_else(|| (canonical_root.to_owned(), PathBuf::new()));
+    let common = fs::read_to_string(git_dir.join("commondir"))
+        .map_or_else(|_| git_dir.clone(), |rel| git_dir.join(rel.trim()));
+    let mut exclude = GitignoreBuilder::new(&top);
+    if common.is_absolute() {
+        exclude.add(common.join("info/exclude"));
+    }
+    let exclude = exclude.build();
+    let (global, _) = GitignoreBuilder::new(&top).build_global();
+    let target = abs.to_owned();
+    let walker = WalkBuilder::new(canonical_root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(false)
+        .require_git(false)
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let p = e.path();
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let own = exclude.as_ref().map(|rules| rules.matched(p, is_dir));
+            let is_excluded = match own {
+                Ok(rule) if !rule.is_none() => rule.is_ignore(),
+                _ => global.matched(p, is_dir).is_ignore(),
+            };
+            if is_excluded || e.file_name() == ".git" {
+                return false;
+            }
+            let fname = e.file_name().to_string_lossy();
+            if is_dir && fname.starts_with('.') && fname != ".github" {
+                return false;
+            }
+            if is_dir {
+                target.starts_with(p)
+            } else {
+                p == target
+            }
+        })
+        .build();
+    walker
+        .flatten()
+        .any(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false) && entry.path() == abs)
+}
+
+/// Resolves `rel` strictly to a regular, non-symlink, non-secret, non-ignored file inside
+/// `repo_root` so proofs never read local `.env`, `.git/config`, or excluded files.
+fn confine_proof_file(repo_root: &Path, rel: &str, allow_key_ext: bool) -> Result<PathBuf, String> {
+    let norm = normalize_rel_path(rel)?;
+    if has_hidden_dir_or_git(&norm) {
+        return Err(format!("refused hidden or git path: {rel}"));
+    }
+    if is_proof_secret_file(&norm, allow_key_ext) {
+        return Err(format!("refused local secret file: {rel}"));
+    }
+    let canonical_root = repo_root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve repo root {}: {e}", repo_root.display()))?;
+    let abs = confine_indexed(&canonical_root, &norm)?;
+    let is_regular = fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_file());
+    if !is_regular {
+        return Err(format!("not a regular file: {rel}"));
+    }
+    if !is_visible_in_repo_walk(&canonical_root, &abs) {
+        return Err(format!(
+            "refused excluded or unindexed repository path: {rel}"
+        ));
+    }
+    Ok(abs)
+}
+
 /// First and last lines of a repository file, which must differ to say anything.
 fn repo_file_markers(repo_root: &Path, file_path: &str) -> Result<(String, String), String> {
-    let abs = confine_path(repo_root, file_path)
+    let abs = confine_proof_file(repo_root, file_path, false)
         .map_err(|e| format!("repo_file confinement error: {e}"))?;
     let text = fs::read_to_string(&abs)
         .map_err(|e| format!("cannot read repo_file '{file_path}': {e}"))?;

@@ -14,7 +14,7 @@ mod variant;
 mod verifier;
 mod worker;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,12 +25,12 @@ use strands::models::Model;
 use tokio::sync::Semaphore;
 
 use crate::finding::{FindingRecord, list_findings};
-use crate::governance::ScopedTarget;
+use crate::governance::{CredentialVault, ScopedTarget};
 use crate::investigation::live_verifier::run_live_url_verification;
 use crate::investigation::planner::{run_planner_round, worker_progress};
 use crate::investigation::repo::{
-    RETRY_HINT, RunHeartbeat, close_open_run, finish_run, init_run_graph, log_skipped,
-    log_step_error, settle_run, skipped_work,
+    RETRY_HINT, RunHeartbeat, RunOutcome, close_open_run, finish_run, init_run_graph, log_activity,
+    log_skipped, log_step_error, settle_run, skipped_work,
 };
 use crate::investigation::sweep::run_extract_sweep;
 use crate::investigation::threat_model::run_threat_model;
@@ -39,6 +39,7 @@ use crate::investigation::variant::run_variant_analysis;
 use crate::investigation::verifier::verify_candidates;
 use crate::investigation::worker::run_worker;
 use crate::platform::{Store, hex_sha256};
+use crate::runtime::CustomPrice;
 use crate::surface::{CoverageCounts, SymbolIndex, coverage_counts, index_repo};
 
 pub use budget::{
@@ -56,11 +57,11 @@ pub use proof_router::{ProofLane, classify_finding_lane};
 pub use repo::find_semantic_duplicate_intent;
 pub use threat_model::ThreatModelMode;
 pub use twin_verifier::{
-    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, TwinReplayOutcome,
-    TwinVerifyConfig, TwinVerifySummary, assert_fixed_twins, collect_c_project_files,
-    commit_twin_proof, compute_local_closure, judge_c_sanitizer_twin, judge_foundry_twin,
-    replay_run_twins, replay_saved_twin_proof, run_offline_node_module_twin,
-    verify_existing_run_twin,
+    DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, LOCAL_TWIN_C_IMAGE,
+    LOCAL_TWIN_FOUNDRY_IMAGE, TwinReplayOutcome, TwinVerifyConfig, TwinVerifySummary,
+    assert_fixed_twins, collect_c_project_files, commit_twin_proof, compute_local_closure,
+    judge_c_sanitizer_twin, judge_foundry_twin, replay_run_twins, replay_saved_twin_proof,
+    resolve_twin_image, run_offline_node_module_twin, verify_existing_run_twin,
 };
 
 pub const DEFAULT_PARALLEL_WORKERS: usize = 2;
@@ -93,6 +94,14 @@ impl TokenUsage {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveWorker {
+    pub name: String,
+    pub intent_id: i64,
+    pub summary: String,
+    pub state: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LiveState {
     /// Set once the run is recorded.
@@ -109,9 +118,105 @@ pub struct LiveState {
     /// What an incomplete run lost, in plain words.
     pub warning: Option<String>,
     pub done: bool,
+    pub active_workers: Vec<ActiveWorker>,
+    pub paused: bool,
+    pub cancel_run: bool,
+    pub cancelled_workers: Vec<String>,
+    pub steering_notes: Vec<String>,
+    pub pending_steering: Vec<String>,
 }
 
 pub type LiveHandle = Arc<Mutex<LiveState>>;
+
+pub fn pause_live(live: &LiveHandle) {
+    if let Ok(mut s) = live.lock() {
+        s.paused = true;
+    }
+}
+
+pub fn resume_live(live: &LiveHandle) {
+    if let Ok(mut s) = live.lock() {
+        s.paused = false;
+    }
+}
+
+pub fn push_live_steering(live: &LiveHandle, note: &str) {
+    let n = note.trim();
+    if !n.is_empty()
+        && let Ok(mut s) = live.lock()
+    {
+        s.steering_notes.push(n.to_owned());
+        s.pending_steering.push(n.to_owned());
+    }
+}
+
+pub fn cancel_live_worker(live: &LiveHandle, worker: &str) {
+    let name = worker.trim();
+    if !name.is_empty()
+        && let Ok(mut s) = live.lock()
+    {
+        if !s.cancelled_workers.iter().any(|w| w == name) {
+            s.cancelled_workers.push(name.to_owned());
+        }
+        for w in s.active_workers.iter_mut().filter(|w| w.name == name) {
+            w.state = "cancelling".to_owned();
+        }
+    }
+}
+
+pub fn cancel_live_run(live: &LiveHandle) {
+    if let Ok(mut s) = live.lock() {
+        (s.cancel_run, s.paused) = (true, false);
+    }
+}
+
+pub fn take_pending_steering(live: &Option<LiveHandle>) -> Vec<String> {
+    let Some(h) = live else { return Vec::new() };
+    h.lock().map_or_else(
+        |_| Vec::new(),
+        |mut s| std::mem::take(&mut s.pending_steering),
+    )
+}
+
+pub fn is_worker_cancelled(live: &Option<LiveHandle>, worker: &str) -> bool {
+    let Some(h) = live else { return false };
+    h.lock()
+        .is_ok_and(|s| s.cancel_run || s.cancelled_workers.iter().any(|w| w == worker))
+}
+
+pub async fn wait_if_paused(live: &Option<LiveHandle>, worker: Option<&str>) -> bool {
+    let Some(h) = live else { return true };
+    while let Some((paused, cancelled)) = h.lock().ok().map(|s| {
+        let c = s.cancel_run || worker.is_some_and(|w| s.cancelled_workers.iter().any(|x| x == w));
+        (s.paused, c)
+    }) {
+        if cancelled || !paused {
+            return !cancelled;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    false
+}
+
+struct WorkerGuard(Option<LiveHandle>, String);
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        update_live(&self.0, |s| s.active_workers.retain(|w| w.name != self.1));
+    }
+}
+
+fn enter_worker(live: &Option<LiveHandle>, name: &str, intent: &IntentTask) -> WorkerGuard {
+    update_live(live, |s| {
+        s.active_workers.retain(|w| w.name != name);
+        s.active_workers.push(ActiveWorker {
+            name: name.to_owned(),
+            intent_id: intent.node_id,
+            summary: intent.summary.chars().take(80).collect(),
+            state: ["running", "paused"][usize::from(s.paused)].to_owned(),
+        });
+    });
+    WorkerGuard(live.clone(), name.to_owned())
+}
 
 pub struct RunConfig {
     pub repo_root: PathBuf,
@@ -160,10 +265,18 @@ pub(crate) struct IntentTask {
     pub rationale: String,
 }
 
+/// Extra review options that extend `RunConfig` without breaking existing callers.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewOptions {
+    pub diff_scope: Option<Vec<String>>,
+    pub initial_vault: Option<CredentialVault>,
+    pub custom_prices: BTreeMap<String, CustomPrice>,
+}
+
 /// Runs the domain-agnostic Planner + Parallel Workers security review loop
 /// on Strands, persisting all intents, facts, findings, anchors, and activity.
 pub async fn run_review(store: &Store, cfg: RunConfig) -> Result<RunSummary, String> {
-    run_review_with_diff(store, cfg, None).await
+    run_review_with_options(store, cfg, ReviewOptions::default()).await
 }
 
 /// Runs the security review loop with an optional PR-diff / commit-range file scope.
@@ -176,9 +289,27 @@ pub async fn run_review_with_diff(
     cfg: RunConfig,
     diff_scope: Option<Vec<String>>,
 ) -> Result<RunSummary, String> {
+    run_review_with_options(
+        store,
+        cfg,
+        ReviewOptions {
+            diff_scope,
+            ..ReviewOptions::default()
+        },
+    )
+    .await
+}
+
+/// Runs the security review loop with diff scope, optional preloaded credentials,
+/// and optional operator-configured custom model prices.
+pub async fn run_review_with_options(
+    store: &Store,
+    cfg: RunConfig,
+    opts: ReviewOptions,
+) -> Result<RunSummary, String> {
     let live = cfg.live.clone();
     let mut started = None;
-    let res = review(store, cfg, diff_scope, &mut started).await;
+    let res = review(store, cfg, opts, &mut started).await;
     if let Err(msg) = &res {
         if let Some(run_id) = started {
             let _ = close_open_run(store, run_id, "failed", msg, TokenUsage::default());
@@ -217,9 +348,10 @@ pub fn stop_run(
 async fn review(
     store: &Store,
     mut cfg: RunConfig,
-    diff_scope: Option<Vec<String>>,
+    opts: ReviewOptions,
     started: &mut Option<i64>,
 ) -> Result<RunSummary, String> {
+    let diff_scope = opts.diff_scope;
     let planner_id = match &cfg.planner_model {
         Some(planner) => planner.model_id().unwrap_or_else(|| "unknown".to_owned()),
         None => cfg.model_id.clone(),
@@ -228,8 +360,10 @@ async fn review(
         max_turns: Some(cfg.limit_turns),
         ..cfg.budget
     };
-    run_budget.validate(&[&cfg.model_id, &planner_id])?;
-    let budget = BudgetTracker::new(&cfg.model_id, run_budget).with_live(cfg.live.clone());
+    run_budget.validate_with_prices(&[&cfg.model_id, &planner_id], &opts.custom_prices)?;
+    let budget = BudgetTracker::new(&cfg.model_id, run_budget)
+        .with_custom_prices(opts.custom_prices)
+        .with_live(cfg.live.clone());
     let worker_model = budget.meter(cfg.model.clone(), &cfg.model_id);
     let planner_model = budget.meter(
         cfg.planner_model.as_ref().unwrap_or(&cfg.model).clone(),
@@ -328,7 +462,7 @@ async fn review(
         log_skipped(store, run_id, goal_node_id, &what);
     }
 
-    if cfg.threat_model != ThreatModelMode::None {
+    if cfg.threat_model != ThreatModelMode::None && wait_if_paused(&cfg.live, None).await {
         update_live(&cfg.live, |s| {
             s.status = format!("building {} threat model", cfg.threat_model.as_str());
         });
@@ -350,31 +484,19 @@ async fn review(
         .await
         {
             Ok(_) => {}
-            Err(err) => {
-                log_step_error(store, run_id, goal_node_id, "threat model", &err);
-            }
+            Err(err) => log_step_error(store, run_id, goal_node_id, "threat model", &err),
         }
     }
 
+    let round_log = Some((store, run_id, goal_node_id));
     for round in 1..=max_rounds {
-        if let Err(reason) = budget.can_dispatch_work() {
-            let _ = crate::investigation::repo::log_activity(
-                store,
-                run_id,
-                goal_node_id,
-                "core",
-                "budget_stop",
-                "budget",
-                "",
-                false,
-                &reason,
-            );
-            stop_reason = "budget_exhausted".to_owned();
+        if !step_ok(true, &budget, &cfg.live, &mut stop_reason, round_log).await {
             break;
         }
         update_live(&cfg.live, |s| {
             s.status = format!("planning round {round}/{max_rounds}");
         });
+        let steering_notes = take_pending_steering(&cfg.live);
 
         let outcome = match run_planner_round(
             store,
@@ -385,6 +507,7 @@ async fn review(
             &submodules,
             &normalized_diff_scope,
             repo_rules.as_deref(),
+            &steering_notes,
             &nonce,
             &cfg.live,
             run_id,
@@ -411,27 +534,20 @@ async fn review(
         };
 
         if outcome.intents.is_empty() {
-            stop_reason = if outcome.finished {
-                "planner_finished".to_owned()
+            let ended = if outcome.finished {
+                "planner_finished"
             } else {
-                "no_new_intents".to_owned()
+                "no_new_intents"
             };
+            stop_reason = if wait_if_paused(&cfg.live, None).await {
+                ended
+            } else {
+                "stopped_by_user"
+            }
+            .to_owned();
             break;
         }
-
-        if let Err(reason) = budget.can_dispatch_work() {
-            let _ = crate::investigation::repo::log_activity(
-                store,
-                run_id,
-                goal_node_id,
-                "core",
-                "budget_stop",
-                "budget",
-                "",
-                false,
-                &reason,
-            );
-            stop_reason = "budget_exhausted".to_owned();
+        if !step_ok(true, &budget, &cfg.live, &mut stop_reason, round_log).await {
             break;
         }
 
@@ -462,6 +578,7 @@ async fn review(
                 if w_model.budget().can_dispatch_work().is_err() {
                     return Ok(TokenUsage::default());
                 }
+                let _guard = enter_worker(&w_live, &w_name, &intent);
                 run_worker(
                     &w_store,
                     &w_repo,
@@ -485,6 +602,10 @@ async fn review(
             let _ = h.await;
         }
 
+        if !wait_if_paused(&cfg.live, None).await {
+            stop_reason = "stopped_by_user".to_owned();
+            break;
+        }
         if outcome.finished {
             stop_reason = "planner_finished".to_owned();
             break;
@@ -505,7 +626,7 @@ async fn review(
         }
     }
 
-    if within_limit(cfg.enable_sweep, &budget, &mut stop_reason) {
+    if step_ok(cfg.enable_sweep, &budget, &cfg.live, &mut stop_reason, None).await {
         match run_extract_sweep(
             store,
             &cfg.repo_root,
@@ -530,8 +651,8 @@ async fn review(
                         sw.candidates.len()
                     );
                 });
-                if !sw.candidates.is_empty() {
-                    match verify_candidates(
+                if !sw.candidates.is_empty() && wait_if_paused(&cfg.live, None).await {
+                    verify_candidates(
                         store,
                         &cfg.repo_root,
                         worker_model.clone(),
@@ -546,20 +667,22 @@ async fn review(
                         max_workers,
                         "sweep",
                     )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(err) => {
-                            log_step_error(store, run_id, goal_node_id, "verification", &err);
-                        }
-                    }
+                    .await;
                 }
             }
             Err(err) => log_step_error(store, run_id, goal_node_id, "sweep", &err),
         }
     }
 
-    if within_limit(cfg.enable_variant_analysis, &budget, &mut stop_reason) {
+    if step_ok(
+        cfg.enable_variant_analysis,
+        &budget,
+        &cfg.live,
+        &mut stop_reason,
+        None,
+    )
+    .await
+    {
         match run_variant_analysis(
             store,
             &cfg.repo_root,
@@ -582,7 +705,7 @@ async fn review(
     }
 
     if let Some(target_url) = &cfg.live_url
-        && within_limit(true, &budget, &mut stop_reason)
+        && step_ok(true, &budget, &cfg.live, &mut stop_reason, None).await
     {
         let current_findings = list_findings(store, run_id)?;
         let _ = store.with_conn(|conn| {
@@ -604,6 +727,7 @@ async fn review(
             goal_node_id,
             target_url,
             &current_findings,
+            opts.initial_vault.as_ref(),
         )
         .await
         {
@@ -613,7 +737,7 @@ async fn review(
     }
 
     if let Some(twin_cfg) = &cfg.twin
-        && within_limit(true, &budget, &mut stop_reason)
+        && step_ok(true, &budget, &cfg.live, &mut stop_reason, None).await
     {
         let current_findings = list_findings(store, run_id)?;
         match run_digital_twin_verification(
@@ -637,19 +761,40 @@ async fn review(
         }
     }
 
+    if !wait_if_paused(&cfg.live, None).await {
+        stop_reason = "stopped_by_user".to_owned();
+    }
     let spend = budget.spend();
     let total_usage = budget.usage();
-    if spend.stopped.is_some() {
+    if spend.stopped.is_some() && stop_reason != "stopped_by_user" {
         stop_reason = "budget_exhausted".to_owned();
     }
-    let outcome = settle_run(
-        store,
-        run_id,
-        goal_node_id,
-        &stop_reason,
-        spend.stopped.as_deref(),
-        total_usage,
-    )?;
+    let outcome = if stop_reason == "stopped_by_user" {
+        finish_run(
+            store,
+            run_id,
+            goal_node_id,
+            "stopped",
+            "stopped_by_user",
+            total_usage,
+        )?;
+        let message = Some(format!(
+            "run #{run_id} was stopped by the user. Findings recorded so far are kept."
+        ));
+        RunOutcome {
+            status: "stopped",
+            message,
+        }
+    } else {
+        settle_run(
+            store,
+            run_id,
+            goal_node_id,
+            &stop_reason,
+            spend.stopped.as_deref(),
+            total_usage,
+        )?
+    };
     if outcome.status == "failed" {
         return Err(outcome.message.unwrap_or(stop_reason));
     }
@@ -667,6 +812,7 @@ async fn review(
         s.findings = findings.clone();
         s.usage = total_usage;
         s.stop_reason = stop_reason.clone();
+        s.active_workers.clear();
         if !skipped.is_empty() {
             s.recent_activity
                 .push(format!("[core] not reviewed: {}", skipped.join("; ")));
@@ -705,14 +851,28 @@ pub(crate) fn tell_user(live: &Option<LiveHandle>, msg: &str) {
     update_live(live, |s| s.status = msg.to_owned());
 }
 
-/// True when a wanted step may start. A step the limit cuts off is recorded as the
-/// stop reason, so the run is not reported as completed.
-fn within_limit(wanted: bool, budget: &BudgetTracker, stop_reason: &mut String) -> bool {
-    if wanted && budget.can_dispatch_work().is_err() {
-        *stop_reason = "budget_exhausted".to_owned();
+async fn step_ok(
+    wanted: bool,
+    budget: &BudgetTracker,
+    live: &Option<LiveHandle>,
+    stop: &mut String,
+    log: Option<(&Store, i64, i64)>,
+) -> bool {
+    if !wanted || stop == "stopped_by_user" {
         return false;
     }
-    wanted
+    if !wait_if_paused(live, None).await {
+        *stop = "stopped_by_user".to_owned();
+        return false;
+    }
+    let Err(r) = budget.can_dispatch_work() else {
+        return true;
+    };
+    if let Some((s, rid, gid)) = log {
+        let _ = log_activity(s, rid, gid, "core", "budget_stop", "budget", "", false, &r);
+    }
+    *stop = "budget_exhausted".to_owned();
+    false
 }
 
 /// Picks (planning rounds, planner turns, worker turns). The turn cap itself is enforced on
@@ -737,7 +897,7 @@ pub fn default_goal(repo_root: &Path) -> String {
     )
 }
 
-/// Runs Phase-1 loopback `--url` executed-proof verification over an existing
+/// Runs Phase-1 live `--url` executed-proof verification over an existing
 /// run's findings without re-running static analysis.
 pub async fn verify_existing_run_live(
     store: &Store,
@@ -748,7 +908,34 @@ pub async fn verify_existing_run_live(
     target: &ScopedTarget,
     budget: RunBudget,
 ) -> Result<LiveVerifySummary, String> {
-    budget.validate(&[model_id])?;
+    verify_existing_run_live_with_options(
+        store,
+        run_id,
+        repo_root,
+        model_id,
+        model,
+        target,
+        budget,
+        None,
+        &BTreeMap::new(),
+    )
+    .await
+}
+
+/// Runs live `--url` verification with optional preloaded credentials and custom model prices.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_existing_run_live_with_options(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    model_id: &str,
+    model: Arc<dyn Model>,
+    target: &ScopedTarget,
+    budget: RunBudget,
+    initial_vault: Option<&CredentialVault>,
+    custom_prices: &BTreeMap<String, CustomPrice>,
+) -> Result<LiveVerifySummary, String> {
+    budget.validate_with_prices(&[model_id], custom_prices)?;
     let indexed = index_repo(store, repo_root)?;
     let goal_node_id: i64 = store.with_conn(|conn| {
         let _ = conn.execute(
@@ -773,7 +960,9 @@ pub async fn verify_existing_run_live(
     let nonce = hex_sha256(format!("sekiwake-live-{run_id}-{}", std::process::id()).as_bytes())
         [..16]
         .to_owned();
-    let model = BudgetTracker::new(model_id, budget).meter(model, model_id);
+    let model = BudgetTracker::new(model_id, budget)
+        .with_custom_prices(custom_prices.clone())
+        .meter(model, model_id);
     run_live_url_verification(
         store,
         repo_root,
@@ -786,6 +975,7 @@ pub async fn verify_existing_run_live(
         goal_node_id,
         target,
         &findings,
+        initial_vault,
     )
     .await
 }
@@ -1002,7 +1192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stuck_worker_hits_its_time_limit_and_keeps_its_findings() {
+    async fn a_call_without_an_answer_hits_its_time_limit_and_findings_stay() {
         let root = temp_dir("worker-time-limit");
         let repo = root.join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
@@ -1030,7 +1220,9 @@ mod tests {
                 }),
             ))])
             .with_usage(strands::models::streaming::Usage::new(700, 0, 700)),
-            // The provider accepts the next call and then never answers.
+            // The provider accepts the next call of the worker, and then the one of the sweep,
+            // and never answers.
+            MockTurn::text("too late").with_delay(std::time::Duration::from_secs(3600)),
             MockTurn::text("too late").with_delay(std::time::Duration::from_secs(3600)),
         ]);
         let store = Store::open(&root.join("data")).unwrap();
@@ -1044,7 +1236,7 @@ mod tests {
                 model,
                 planner_model: None,
                 threat_model: ThreatModelMode::None,
-                enable_sweep: false,
+                enable_sweep: true,
                 enable_variant_analysis: false,
                 max_parallel_workers: 1,
                 limit_turns: 16,
@@ -1061,12 +1253,12 @@ mod tests {
         assert_eq!(summary.findings.len(), 1);
         assert_eq!(summary.usage.input_tokens, 700);
         assert_eq!(summary.status, "partial");
-        assert!(
-            summary
-                .warning
-                .unwrap()
-                .contains("1 of 1 checks ran out of time")
-        );
+        let warning = summary.warning.unwrap();
+        assert!(warning.contains("1 of 1 checks ran out of time"));
+        let sweep = "1 of 1 sweep batches failed (first error: time limit reached after 3s)";
+        assert!(warning.contains(sweep), "{warning}");
+        // The two planner calls of the fake model, and the two that ran out of time.
+        assert_eq!(summary.spend.unreported_calls, 4);
         let (state, reason): (String, String) = store
             .with_conn(|conn| {
                 conn.query_row(

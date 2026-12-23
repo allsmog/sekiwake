@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -8,14 +9,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::finding::{
-    REPORT_CSP, list_findings_detailed, load_proof_detail, to_sarif_json, update_finding_status,
+    REPORT_CSP, list_findings_detailed, load_proof_detail, to_html_report, to_markdown_report,
+    to_sarif_json, update_finding_status,
 };
 use crate::governance::{
     ScopedTarget, frame_untrusted, fresh_nonce, has_local_image, redact_secrets,
 };
 use crate::investigation::{
     BudgetTracker, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
-    RunBudget, list_runs, load_run, recent_activity, replay_finding, retest_with_model,
+    LiveHandle, RunBudget, cancel_live_run, cancel_live_worker, list_runs, load_run, pause_live,
+    push_live_steering, recent_activity, replay_finding, resume_live, retest_with_model,
     rounded_cost_usd, start_file_audit,
 };
 use crate::platform::Store;
@@ -24,6 +27,7 @@ use crate::surface::coverage_counts;
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const SIDE_QUESTION_MAX_TURNS: u64 = 8;
 
 #[derive(Debug, Serialize)]
 pub struct HttpResponse {
@@ -54,10 +58,18 @@ impl HttpResponse {
     }
 
     /// The workbench page. Its one script runs by a nonce that is new on every load,
-    /// so text from a run cannot add a second script or an inline handler.
-    fn workbench() -> Self {
+    /// so text from a run cannot add a second script or an inline handler. When `token`
+    /// is provided, embeds the per-launch session token used to authenticate mutating calls.
+    fn workbench_with_token(token: Option<&str>) -> Self {
         let nonce = fresh_nonce();
-        let body = WEB_UI_HTML.replacen("<script>", &format!("<script nonce=\"{nonce}\">"), 1);
+        let mut body = WEB_UI_HTML.replacen("<script>", &format!("<script nonce=\"{nonce}\">"), 1);
+        if let Some(tok) = token {
+            body = body.replacen(
+                "<meta name=\"sekiwake-token\" content=\"\" />",
+                &format!("<meta name=\"sekiwake-token\" content=\"{tok}\" />"),
+                1,
+            );
+        }
         let mut resp = Self::new(200, "text/html; charset=utf-8", body);
         resp.csp = format!(
             "{}; script-src 'nonce-{nonce}'; connect-src 'self'",
@@ -102,11 +114,22 @@ struct RetestRequest {
 /// workbench UI and JSON APIs directly from the SQLite WAL store.
 /// `target` is the running app that replays go to instead of the saved address.
 pub async fn serve_ui(store: Store, port: u16, target: Option<ScopedTarget>) -> Result<(), String> {
+    serve_ui_with_live(store, port, target, None).await
+}
+
+pub async fn serve_ui_with_live(
+    store: Store,
+    port: u16,
+    target: Option<ScopedTarget>,
+    live: Option<LiveHandle>,
+) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot bind UI server on {addr}: {e}"))?;
-    eprintln!("Sekiwake UI listening on http://{addr} (Ctrl-C to stop)");
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let session_token: Arc<str> = Arc::from(fresh_nonce());
+    eprintln!("Sekiwake UI listening on http://127.0.0.1:{bound_port} (Ctrl-C to stop)");
 
     loop {
         let (mut stream, _) = match listener.accept().await {
@@ -120,6 +143,8 @@ pub async fn serve_ui(store: Store, port: u16, target: Option<ScopedTarget>) -> 
         };
         let st = store.clone();
         let target = target.clone();
+        let lv = live.clone();
+        let token = Arc::clone(&session_token);
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(8192);
             let mut tmp = [0u8; 4096];
@@ -186,7 +211,9 @@ pub async fn serve_ui(store: Store, port: u16, target: Option<ScopedTarget>) -> 
                         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
                 })
                 .collect();
-            if let Err(reason) = validate_ui_request_headers(method, &headers, port) {
+            if let Err(reason) =
+                validate_ui_request_with_token(method, &headers, bound_port, Some(&token))
+            {
                 let resp = HttpResponse::err_json(403, reason);
                 let _ = write_http_response(&mut stream, &resp).await;
                 return;
@@ -194,10 +221,25 @@ pub async fn serve_ui(store: Store, port: u16, target: Option<ScopedTarget>) -> 
             let body_slice = &buf[hend..buf.len().min(hend + content_len)];
             let body = String::from_utf8_lossy(body_slice).to_string();
 
-            let resp = handle_api_request_for(&st, target.as_ref(), method, path, &body).await;
+            let resp = if method == "GET" && (path == "/" || path == "/index.html") {
+                HttpResponse::workbench_with_token(Some(&token))
+            } else {
+                handle_api_request_with_live(&st, target.as_ref(), lv.as_ref(), method, path, &body)
+                    .await
+            };
             let _ = write_http_response(&mut stream, &resp).await;
         });
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 /// Enforces Host + Origin + Sec-Fetch-Site validation on the localhost workbench
@@ -207,43 +249,71 @@ pub fn validate_ui_request_headers(
     headers: &[(String, String)],
     port: u16,
 ) -> Result<(), &'static str> {
+    validate_ui_request_with_token(method, headers, port, None)
+}
+
+/// Enforces Host + Origin + Sec-Fetch-Site + per-launch `X-Sekiwake-Token` validation
+/// on mutating workbench requests.
+pub fn validate_ui_request_with_token(
+    method: &str,
+    headers: &[(String, String)],
+    port: u16,
+    expected_token: Option<&str>,
+) -> Result<(), &'static str> {
     let allowed_hosts = [
         format!("127.0.0.1:{port}"),
         format!("localhost:{port}"),
         format!("[::1]:{port}"),
     ];
-    let host = headers
+    let hosts: Vec<String> = headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !allowed_hosts.iter().any(|h| h == &host) {
+        .collect();
+    if hosts.len() != 1 || !allowed_hosts.iter().any(|h| h == &hosts[0]) {
         return Err("forbidden: invalid or missing Host header");
     }
 
     if !matches!(method, "GET" | "HEAD") {
-        if let Some((_, origin)) = headers
+        let allowed_origins = [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ];
+        let origins: Vec<String> = headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
-        {
-            let orig = origin.trim().to_ascii_lowercase();
-            let allowed_origins = [
-                format!("http://127.0.0.1:{port}"),
-                format!("http://localhost:{port}"),
-                format!("http://[::1]:{port}"),
-            ];
-            if !allowed_origins.iter().any(|o| o == &orig) {
+            .filter(|(k, _)| k.eq_ignore_ascii_case("origin"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .collect();
+        for orig in &origins {
+            if !allowed_origins.iter().any(|o| o == orig) {
                 return Err("forbidden: cross-origin request rejected");
             }
         }
-        if let Some((_, sfs)) = headers
+        let sfs_vals: Vec<String> = headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-site"))
-        {
-            let val = sfs.trim().to_ascii_lowercase();
+            .filter(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-site"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .collect();
+        for val in &sfs_vals {
             if !matches!(val.as_str(), "same-origin" | "none") {
                 return Err("forbidden: cross-site browser request rejected");
             }
+        }
+        if let Some(expected) = expected_token {
+            let tokens: Vec<&str> = headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-sekiwake-token"))
+                .map(|(_, v)| v.trim())
+                .collect();
+            if tokens.len() != 1
+                || tokens[0].is_empty()
+                || !constant_time_eq(tokens[0].as_bytes(), expected.as_bytes())
+            {
+                return Err("forbidden: missing or invalid session token");
+            }
+        } else if origins.is_empty() && sfs_vals.is_empty() {
+            return Err("forbidden: missing Origin and Sec-Fetch-Site headers");
         }
     }
     Ok(())
@@ -297,8 +367,20 @@ pub async fn handle_api_request_for(
     path: &str,
     body: &str,
 ) -> HttpResponse {
+    handle_api_request_with_live(store, target, None, method, path, body).await
+}
+
+/// Pure request router with optional live-run handle for steering endpoints.
+pub async fn handle_api_request_with_live(
+    store: &Store,
+    target: Option<&ScopedTarget>,
+    live: Option<&LiveHandle>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> HttpResponse {
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return HttpResponse::workbench();
+        return HttpResponse::workbench_with_token(None);
     }
     if method == "GET" && path == "/api/runs" {
         return match list_runs(store, 50) {
@@ -308,6 +390,9 @@ pub async fn handle_api_request_for(
     }
     if method == "GET" && path == "/api/preflight" {
         return HttpResponse::ok_json(query_preflight().await);
+    }
+    if path == "/api/live" || path.starts_with("/api/live/") {
+        return handle_live_api(live, method, path, body);
     }
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -347,7 +432,7 @@ pub async fn handle_api_request_for(
             let Ok(run_id) = id_s.parse::<i64>() else {
                 return HttpResponse::err_json(400, "invalid run_id");
             };
-            match render_run_report_markdown(store, run_id) {
+            match to_markdown_report(store, run_id) {
                 Ok(md) => HttpResponse::new(200, "text/markdown; charset=utf-8", md),
                 Err(e) => HttpResponse::err_json(404, e),
             }
@@ -356,7 +441,7 @@ pub async fn handle_api_request_for(
             let Ok(run_id) = id_s.parse::<i64>() else {
                 return HttpResponse::err_json(400, "invalid run_id");
             };
-            match render_run_report_html(store, run_id) {
+            match to_html_report(store, run_id) {
                 Ok(html) => HttpResponse::new(200, "text/html; charset=utf-8", html),
                 Err(e) => HttpResponse::err_json(404, e),
             }
@@ -444,6 +529,58 @@ pub async fn handle_api_request_for(
     }
 }
 
+fn handle_live_api(
+    live: Option<&LiveHandle>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> HttpResponse {
+    let ok = HttpResponse::ok_json;
+    if method == "GET" && path == "/api/live" {
+        let (active, s) = live
+            .and_then(|h| h.lock().ok())
+            .map_or_else(|| (false, Default::default()), |g| (!g.done, g.clone()));
+        return ok(json!({
+            "active": active, "run_id": s.run_id, "status": s.status, "paused": s.paused,
+            "cancel_run": s.cancel_run, "active_workers": s.active_workers,
+            "steering_notes": s.steering_notes, "tool_calls": s.tool_calls,
+        }));
+    }
+    let Some(h) = live.filter(|h| h.lock().is_ok_and(|s| !s.done)) else {
+        return HttpResponse::err_json(409, "no active live run attached");
+    };
+    let raw = if body.trim().is_empty() { "{}" } else { body };
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return HttpResponse::err_json(400, "invalid JSON body");
+    };
+    let field = |k| v[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    match (method, path) {
+        ("POST", "/api/live/pause" | "/api/live/resume") => {
+            let p = path.ends_with("pause");
+            [resume_live, pause_live][usize::from(p)](h);
+            ok(json!({"ok": true, "paused": p}))
+        }
+        ("POST", "/api/live/steer") => match field("note") {
+            Some(n) => {
+                push_live_steering(h, n);
+                ok(json!({"ok": true, "note": n}))
+            }
+            None => HttpResponse::err_json(400, "expected non-empty {\"note\": ...}"),
+        },
+        ("POST", "/api/live/cancel") => match field("worker") {
+            Some(w) => {
+                cancel_live_worker(h, w);
+                ok(json!({"ok": true, "cancelled": "worker", "worker": w}))
+            }
+            None => {
+                cancel_live_run(h);
+                ok(json!({"ok": true, "cancelled": "run"}))
+            }
+        },
+        _ => HttpResponse::err_json(404, format!("not found: {method} {path}")),
+    }
+}
+
 async fn replay_response(
     store: &Store,
     target: Option<&ScopedTarget>,
@@ -462,12 +599,6 @@ async fn replay_response(
         Err(e) if e.ends_with("not found") => HttpResponse::err_json(404, e),
         Err(e) => HttpResponse::err_json(409, e),
     }
-}
-
-fn cost_label(run: &Value) -> String {
-    run["est_cost_usd"]
-        .as_f64()
-        .map_or("unpriced".to_owned(), |cost| format!("${cost:.4}"))
 }
 
 fn detect_codeql() -> bool {
@@ -828,7 +959,7 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                             created_at
                      FROM exploration_nodes
                      WHERE run_id = ?1 AND kind = 'fact'
-                     ORDER BY id DESC LIMIT 200",
+                     ORDER BY state = 'dismissed', id DESC LIMIT 200",
                 )
                 .map_err(|e| format!("query facts failed: {e}"))?;
             let rows = st
@@ -978,7 +1109,24 @@ async fn answer_side_question(
     );
     if let Some(fnds) = overview["findings"].as_array() {
         snapshot.push_str("\n## Findings\n");
-        for f in fnds.iter().take(40) {
+        // A long list does not fit, so the findings and files that the question names come first.
+        let question = req.question.to_ascii_lowercase();
+        let named = |f: &Value| {
+            let id_tag = format!("#{}", f["id"]);
+            let file = f["file_path"].as_str().unwrap_or("").to_ascii_lowercase();
+            question
+                .split(|c: char| c != '#' && !c.is_ascii_digit())
+                .any(|word| word == id_tag)
+                || (!file.is_empty() && question.contains(&file))
+        };
+        let mut fnds: Vec<&Value> = fnds.iter().collect();
+        fnds.sort_by_key(|f| !named(f));
+        for (i, f) in fnds.iter().enumerate() {
+            if snapshot.len() > 12 * 1024 {
+                let left = fnds.len() - i;
+                snapshot.push_str(&format!("- {left} more findings are not listed\n"));
+                break;
+            }
             let line = format!(
                 "- #{} [{} {} status={}] {} ({}:{}-{}): {} | Guard check: {}\n",
                 f["id"],
@@ -994,14 +1142,7 @@ async fn answer_side_question(
             );
             snapshot.push_str(&line);
             // Expand full code slice if the user @-mentioned this finding id or file!
-            let id_tag = format!("#{}", f["id"]);
-            let fp = f["file_path"].as_str().unwrap_or("");
-            if (req.question.contains(&id_tag)
-                || (!fp.is_empty()
-                    && req
-                        .question
-                        .to_ascii_lowercase()
-                        .contains(&fp.to_ascii_lowercase())))
+            if named(f)
                 && let Some(code) = f["code_slice"].as_str()
                 && !code.is_empty()
             {
@@ -1041,7 +1182,13 @@ async fn answer_side_question(
         }
         prompt.push_str(&format!("Operator question: {}", req.question.trim()));
 
-        let budget = BudgetTracker::new(&model_id, RunBudget::default());
+        let budget = BudgetTracker::new(
+            &model_id,
+            RunBudget {
+                max_turns: Some(SIDE_QUESTION_MAX_TURNS),
+                ..Default::default()
+            },
+        );
         let model = budget.meter(model, &model_id);
         let mut agent = Agent::builder()
             .model(model.model())
@@ -1104,483 +1251,6 @@ async fn answer_side_question(
         "model": "none",
         "answer": answer,
     }))
-}
-
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn render_run_report_markdown(store: &Store, run_id: i64) -> Result<String, String> {
-    use std::fmt::Write as _;
-
-    let overview = query_run_overview(store, run_id)?;
-    let run = &overview["run"];
-    let cov = &overview["coverage"];
-    let all_findings = overview["findings"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let included: Vec<&Value> = all_findings
-        .iter()
-        .filter(|f| f["status"].as_str() != Some("false_positive"))
-        .collect();
-    let fp_count = all_findings.len().saturating_sub(included.len());
-
-    let mut crit = 0usize;
-    let mut high = 0usize;
-    let mut med = 0usize;
-    let mut low = 0usize;
-    let mut info = 0usize;
-    let mut executed = 0usize;
-    for f in &included {
-        match f["severity"].as_str().unwrap_or("") {
-            "critical" => crit += 1,
-            "high" => high += 1,
-            "medium" => med += 1,
-            "low" => low += 1,
-            _ => info += 1,
-        }
-        if f["proof_level"].as_str() == Some("executed") {
-            executed += 1;
-        }
-    }
-
-    let mut md = String::new();
-    let target_name = run["target_name"].as_str().unwrap_or("target");
-    let _ = writeln!(
-        &mut md,
-        "# Sekiwake Security Review Report: {target_name} (Run #{run_id})\n"
-    );
-    let _ = writeln!(&mut md, "## Run Metadata\n");
-    let _ = writeln!(&mut md, "| Field | Value |");
-    let _ = writeln!(&mut md, "| --- | --- |");
-    let _ = writeln!(&mut md, "| Target | `{target_name}` |");
-    let _ = writeln!(
-        &mut md,
-        "| Repository | `{}` |",
-        run["repo_path"].as_str().unwrap_or("")
-    );
-    let _ = writeln!(
-        &mut md,
-        "| Goal | {} |",
-        run["goal"].as_str().unwrap_or("").replace('|', "\\|")
-    );
-    let _ = writeln!(
-        &mut md,
-        "| Model | `{}` |",
-        run["model"].as_str().unwrap_or("")
-    );
-    let _ = writeln!(
-        &mut md,
-        "| Status | `{}` ({}) |",
-        run["status"].as_str().unwrap_or(""),
-        run["stop_reason"].as_str().unwrap_or("none")
-    );
-    let _ = writeln!(
-        &mut md,
-        "| Created | `{}` |",
-        run["created_at"].as_str().unwrap_or("")
-    );
-    let finished = run["finished_at"].as_str().unwrap_or("");
-    if !finished.is_empty() {
-        let _ = writeln!(&mut md, "| Finished | `{finished}` |");
-    }
-    let est_cost = cost_label(run);
-    let in_tok = run["input_tokens"].as_i64().unwrap_or(0);
-    let out_tok = run["output_tokens"].as_i64().unwrap_or(0);
-    let cache_ratio = run["cache_read_ratio"].as_f64().unwrap_or(0.0);
-    let _ = writeln!(
-        &mut md,
-        "| Usage & Spend | {est_cost} ({in_tok} in / {out_tok} out, {cache_ratio:.1}% cache hit) |"
-    );
-    let _ = writeln!(
-        &mut md,
-        "| Coverage | Modules {}/{}, Entry Points {}/{} |",
-        cov["modules_audited"].as_u64().unwrap_or(0),
-        cov["modules_total"].as_u64().unwrap_or(0),
-        cov["entry_points_audited"].as_u64().unwrap_or(0),
-        cov["entry_points_total"].as_u64().unwrap_or(0),
-    );
-    let _ = writeln!(&mut md);
-
-    let _ = writeln!(&mut md, "## Executive Summary\n");
-    let _ = writeln!(
-        &mut md,
-        "- **Included Findings:** {} ({} executed proof, {} source trace; {} false positive excluded)",
-        included.len(),
-        executed,
-        included.len().saturating_sub(executed),
-        fp_count
-    );
-    let _ = writeln!(
-        &mut md,
-        "- **Severity Breakdown:** Critical: {crit} | High: {high} | Medium: {med} | Low: {low} | Info: {info}\n"
-    );
-
-    let threat_model = overview["threat_model"].as_str().unwrap_or("").trim();
-    if !threat_model.is_empty() {
-        let _ = writeln!(&mut md, "## Active Threat Model Digest\n");
-        let _ = writeln!(&mut md, "{threat_model}\n");
-    }
-
-    let _ = writeln!(&mut md, "## Findings\n");
-    if included.is_empty() {
-        let _ = writeln!(
-            &mut md,
-            "_No active or confirmed findings remain after excluding false positives._\n"
-        );
-    } else {
-        for f in included {
-            let fid = f["id"].as_i64().unwrap_or(0);
-            let sev = f["severity"].as_str().unwrap_or("info").to_uppercase();
-            let name = f["name"].as_str().unwrap_or("Untitled finding");
-            let vclass = f["vuln_class"].as_str().unwrap_or("");
-            let status = f["status"].as_str().unwrap_or("open");
-            let proof = f["proof_level"].as_str().unwrap_or("source_trace");
-            let fp = f["file_path"].as_str().unwrap_or("");
-            let ls = f["line_start"].as_i64().unwrap_or(0);
-            let le = f["line_end"].as_i64().unwrap_or(0);
-            let summary = f["summary"].as_str().unwrap_or("");
-            let counter = f["counterevidence"].as_str().unwrap_or("");
-            let code_slice = f["code_slice"].as_str().unwrap_or("");
-            let report_md = f["report_md"].as_str().unwrap_or("");
-            let sha = f["blob_sha256"].as_str().unwrap_or("");
-
-            let _ = writeln!(&mut md, "### [{sev}] #{fid}: {name}\n");
-            let _ = writeln!(
-                &mut md,
-                "- **Class:** `{vclass}` | **Status:** `{status}` | **Proof:** `{}` | **Location:** `{fp}:{ls}-{le}`",
-                proof.to_uppercase()
-            );
-            if !sha.is_empty() {
-                let _ = writeln!(&mut md, "- **Evidence SHA-256:** `{sha}`");
-            }
-            let _ = writeln!(&mut md, "\n**Summary**\n\n{summary}\n");
-            if !counter.is_empty() {
-                let _ = writeln!(&mut md, "**Counterevidence / Guard Check**\n\n{counter}\n");
-            }
-            if !code_slice.is_empty() {
-                let _ = writeln!(&mut md, "**Code Evidence (`{fp}:{ls}-{le}`)**\n\n```");
-                for (idx, line) in code_slice.lines().enumerate() {
-                    let _ = writeln!(&mut md, "{:>4} | {line}", ls + idx as i64);
-                }
-                let _ = writeln!(&mut md, "```\n");
-            }
-            if let Some(exchanges) = f["http_exchanges"].as_array()
-                && !exchanges.is_empty()
-            {
-                let _ = writeln!(&mut md, "**Executed HTTP Proofs**\n");
-                for ex in exchanges {
-                    let role = ex["role"].as_str().unwrap_or("reproducer");
-                    let method = ex["method"].as_str().unwrap_or("");
-                    let url = ex["url"].as_str().unwrap_or("");
-                    let code = ex["http_status"].as_i64().unwrap_or(0);
-                    let req_head = ex["req_head"].as_str().unwrap_or("");
-                    let resp_head = ex["resp_head"].as_str().unwrap_or("");
-                    let resp_prev = ex["resp_body_preview"].as_str().unwrap_or("");
-                    let _ = writeln!(&mut md, "- `{role}`: `{method} {url}` -> HTTP `{code}`");
-                    if !req_head.is_empty() || !resp_head.is_empty() {
-                        let _ = writeln!(
-                            &mut md,
-                            "```http\n{req_head}\n---\n{resp_head}\n{resp_prev}\n```"
-                        );
-                    }
-                }
-                let _ = writeln!(&mut md);
-            }
-            if let Some(twins) = f["twin_logs"].as_array()
-                && !twins.is_empty()
-            {
-                let _ = writeln!(&mut md, "**Digital Twin Proofs (`--network none`)**\n");
-                for tw in twins {
-                    let role = tw["role"].as_str().unwrap_or("reproducer");
-                    let recipe = tw["recipe"].as_str().unwrap_or("twin");
-                    let exit = tw["exit_code"]
-                        .as_i64()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "n/a".to_owned());
-                    let prev = tw["log_preview"].as_str().unwrap_or("");
-                    let _ = writeln!(
-                        &mut md,
-                        "- `{role}` recipe `{recipe}` (exit `{exit}`)\n```text\n{prev}\n```"
-                    );
-                }
-                let _ = writeln!(&mut md);
-            }
-            if !report_md.trim().is_empty() {
-                let _ = writeln!(&mut md, "**Detailed Analysis**\n\n{report_md}\n");
-            }
-            let _ = writeln!(&mut md, "---\n");
-        }
-    }
-
-    Ok(md)
-}
-
-fn render_run_report_html(store: &Store, run_id: i64) -> Result<String, String> {
-    use std::fmt::Write as _;
-
-    let overview = query_run_overview(store, run_id)?;
-    let run = &overview["run"];
-    let cov = &overview["coverage"];
-    let all_findings = overview["findings"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let included: Vec<&Value> = all_findings
-        .iter()
-        .filter(|f| f["status"].as_str() != Some("false_positive"))
-        .collect();
-    let fp_count = all_findings.len().saturating_sub(included.len());
-
-    let mut crit = 0usize;
-    let mut high = 0usize;
-    let mut med = 0usize;
-    let mut low = 0usize;
-    let mut executed = 0usize;
-    for f in &included {
-        match f["severity"].as_str().unwrap_or("") {
-            "critical" => crit += 1,
-            "high" => high += 1,
-            "medium" => med += 1,
-            _ => low += 1,
-        }
-        if f["proof_level"].as_str() == Some("executed") {
-            executed += 1;
-        }
-    }
-
-    let target_name = html_escape(run["target_name"].as_str().unwrap_or("target"));
-    let repo_path = html_escape(run["repo_path"].as_str().unwrap_or(""));
-    let goal = html_escape(run["goal"].as_str().unwrap_or(""));
-    let model = html_escape(run["model"].as_str().unwrap_or(""));
-    let status = html_escape(run["status"].as_str().unwrap_or(""));
-    let est_cost = cost_label(run);
-    let cache_ratio = run["cache_read_ratio"].as_f64().unwrap_or(0.0);
-
-    let mut html = String::with_capacity(8192);
-    let _ = write!(
-        &mut html,
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="{REPORT_CSP}" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Sekiwake Report - {target_name} (Run #{run_id})</title>
-<style>
-:root {{
-  --bg: #0b0e14; --panel: #121722; --border: #253047; --text: #e6edf7; --muted: #8b9bb4;
-  --accent: #5ea1ff; --crit: #ff5c7a; --high: #ff944d; --med: #f2c94c; --ok: #3ddc97;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-}}
-* {{ box-sizing: border-box; }}
-body {{ margin: 0; padding: 28px; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.5; }}
-.wrap {{ max-width: 1020px; margin: 0 auto; }}
-.toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }}
-h1 {{ margin: 0 0 6px; font-size: 24px; }}
-h2 {{ margin: 24px 0 10px; font-size: 17px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
-.meta-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 14px 0 20px; }}
-.meta-box {{ background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }}
-.meta-box .k {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }}
-.meta-box .v {{ font-size: 16px; font-weight: 700; margin-top: 2px; }}
-.finding {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; break-inside: avoid; }}
-.f-head {{ padding: 12px 16px; background: #171e2d; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }}
-.f-body {{ padding: 14px 16px; display: grid; gap: 10px; }}
-.badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border); }}
-.b-critical {{ background: rgba(255,92,122,0.16); color: var(--crit); border-color: rgba(255,92,122,0.5); }}
-.b-high {{ background: rgba(255,148,77,0.16); color: var(--high); border-color: rgba(255,148,77,0.5); }}
-.b-medium {{ background: rgba(242,201,76,0.15); color: var(--med); border-color: rgba(242,201,76,0.5); }}
-.b-low, .b-info {{ background: rgba(110,198,255,0.15); color: var(--accent); border-color: rgba(110,198,255,0.4); }}
-.b-executed {{ background: rgba(61,220,151,0.18); color: var(--ok); border-color: rgba(61,220,151,0.5); }}
-.b-muted {{ color: var(--muted); }}
-pre {{ margin: 0; padding: 10px 12px; background: #090c12; border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; overflow-x: auto; }}
-.guard {{ border-left: 3px solid var(--accent); padding: 8px 12px; background: rgba(94,161,255,0.08); border-radius: 0 6px 6px 0; }}
-.loc {{ font-family: var(--mono); font-size: 12px; color: var(--accent); }}
-.proof-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
-@media (max-width: 760px) {{ .proof-grid {{ grid-template-columns: 1fr; }} }}
-@page {{ margin: 15mm; }}
-@media print {{
-  body {{ background: #ffffff; color: #111827; padding: 0; font-size: 11.5px; }}
-  .meta-box, .finding {{ background: #ffffff; border-color: #d1d5db; }}
-  .f-head {{ background: #f3f4f6; border-color: #d1d5db; }}
-  pre {{ background: #f9fafb; border-color: #d1d5db; color: #111827; }}
-  .guard {{ background: #eff6ff; border-left-color: #2563eb; }}
-  .loc {{ color: #1d4ed8; }}
-  .badge {{ border-color: #9ca3af; color: #111827; background: #f3f4f6; }}
-  .b-critical {{ color: #b91c1c; border-color: #ef4444; background: #fee2e2; }}
-  .b-high {{ color: #c2410c; border-color: #f97316; background: #ffedd5; }}
-  .b-executed {{ color: #047857; border-color: #10b981; background: #d1fae5; }}
-}}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="toolbar">
-    <div>
-      <h1>Sekiwake Security Review Report: {target_name}</h1>
-      <div style="color:var(--muted);font-size:12px">Run #{run_id} | Repo: <code>{repo_path}</code> | Model: <code>{model}</code> | Status: <code>{status}</code></div>
-    </div>
-  </div>
-  <div style="margin-bottom:14px;color:var(--muted)"><strong>Goal:</strong> {goal}</div>
-  <div class="meta-grid">
-    <div class="meta-box"><div class="k">Included Findings</div><div class="v">{} ({executed} executed)</div><div style="font-size:12px;color:var(--muted)">{fp_count} false positive excluded</div></div>
-    <div class="meta-box"><div class="k">Severity Mix</div><div class="v">{crit}C / {high}H / {med}M / {low}L</div><div style="font-size:12px;color:var(--muted)">Active + fixed findings</div></div>
-    <div class="meta-box"><div class="k">Coverage</div><div class="v">{} / {} modules</div><div style="font-size:12px;color:var(--muted)">Surfaces: {}/{}</div></div>
-    <div class="meta-box"><div class="k">Usage & Spend</div><div class="v">{est_cost}</div><div style="font-size:12px;color:var(--muted)">{cache_ratio:.1}% cache hit</div></div>
-  </div>
-"#,
-        included.len(),
-        cov["modules_audited"].as_u64().unwrap_or(0),
-        cov["modules_total"].as_u64().unwrap_or(0),
-        cov["entry_points_audited"].as_u64().unwrap_or(0),
-        cov["entry_points_total"].as_u64().unwrap_or(0),
-    );
-
-    let threat_model = overview["threat_model"].as_str().unwrap_or("").trim();
-    if !threat_model.is_empty() {
-        let _ = write!(
-            &mut html,
-            "<h2>Active Threat Model Digest</h2><pre>{}</pre>",
-            html_escape(threat_model)
-        );
-    }
-
-    let _ = writeln!(&mut html, "<h2>Findings ({})</h2>", included.len());
-    if included.is_empty() {
-        let _ = writeln!(
-            &mut html,
-            "<p style=\"color:var(--muted)\">No findings remain after excluding false positives.</p>"
-        );
-    } else {
-        for f in included {
-            let fid = f["id"].as_i64().unwrap_or(0);
-            let sev_raw = f["severity"].as_str().unwrap_or("info");
-            let sev_cls = match sev_raw {
-                "critical" => "b-critical",
-                "high" => "b-high",
-                "medium" => "b-medium",
-                _ => "b-low",
-            };
-            let name = html_escape(f["name"].as_str().unwrap_or("Untitled"));
-            let vclass = html_escape(f["vuln_class"].as_str().unwrap_or(""));
-            let st = html_escape(f["status"].as_str().unwrap_or("open"));
-            let proof = f["proof_level"].as_str().unwrap_or("source_trace");
-            let proof_cls = if proof == "executed" {
-                "b-executed"
-            } else {
-                "b-muted"
-            };
-            let fp = html_escape(f["file_path"].as_str().unwrap_or(""));
-            let ls = f["line_start"].as_i64().unwrap_or(0);
-            let le = f["line_end"].as_i64().unwrap_or(0);
-            let summary = html_escape(f["summary"].as_str().unwrap_or(""));
-            let counter = html_escape(f["counterevidence"].as_str().unwrap_or(""));
-            let code_slice = f["code_slice"].as_str().unwrap_or("");
-            let report_md = f["report_md"].as_str().unwrap_or("");
-
-            let _ = write!(
-                &mut html,
-                r#"<article class="finding">
-  <div class="f-head">
-    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
-      <span class="badge {sev_cls}">{}</span>
-      <strong>#{fid} {name}</strong>
-      <span class="badge b-muted">{vclass}</span>
-      <span class="badge b-muted">{st}</span>
-      <span class="badge {proof_cls}">{}</span>
-    </div>
-    <span class="loc">{fp}:{ls}-{le}</span>
-  </div>
-  <div class="f-body">
-    <div>{summary}</div>
-"#,
-                html_escape(&sev_raw.to_uppercase()),
-                html_escape(&proof.to_uppercase()),
-            );
-            if !counter.is_empty() {
-                let _ = writeln!(
-                    &mut html,
-                    "    <div class=\"guard\"><strong>Counterevidence / Guard Check:</strong> {counter}</div>"
-                );
-            }
-            if !code_slice.is_empty() {
-                let mut numbered = String::new();
-                for (idx, line) in code_slice.lines().enumerate() {
-                    let _ = writeln!(&mut numbered, "{:>4} | {line}", ls + idx as i64);
-                }
-                let _ = writeln!(&mut html, "    <pre>{}</pre>", html_escape(&numbered));
-            }
-            if let Some(exchanges) = f["http_exchanges"].as_array()
-                && !exchanges.is_empty()
-            {
-                for ex in exchanges {
-                    let role = html_escape(ex["role"].as_str().unwrap_or("reproducer"));
-                    let method = html_escape(ex["method"].as_str().unwrap_or(""));
-                    let url = html_escape(ex["url"].as_str().unwrap_or(""));
-                    let code = ex["http_status"].as_i64().unwrap_or(0);
-                    let req = html_escape(&format!(
-                        "{}\n{}",
-                        ex["req_head"].as_str().unwrap_or(""),
-                        ex["req_body_preview"].as_str().unwrap_or("")
-                    ));
-                    let resp = html_escape(&format!(
-                        "{}\n{}",
-                        ex["resp_head"].as_str().unwrap_or(""),
-                        ex["resp_body_preview"].as_str().unwrap_or("")
-                    ));
-                    let _ = write!(
-                        &mut html,
-                        r#"    <div>
-      <div style="font-size:12px;margin-bottom:6px"><strong>HTTP Proof ({role}):</strong> <code>{method} {url}</code> -> HTTP <strong>{code}</strong></div>
-      <div class="proof-grid"><pre>{req}</pre><pre>{resp}</pre></div>
-    </div>
-"#
-                    );
-                }
-            }
-            if let Some(twins) = f["twin_logs"].as_array()
-                && !twins.is_empty()
-            {
-                for tw in twins {
-                    let role = html_escape(tw["role"].as_str().unwrap_or("reproducer"));
-                    let recipe = html_escape(tw["recipe"].as_str().unwrap_or("twin"));
-                    let exit = tw["exit_code"]
-                        .as_i64()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "n/a".to_owned());
-                    let prev = html_escape(tw["log_preview"].as_str().unwrap_or(""));
-                    let _ = writeln!(
-                        &mut html,
-                        "    <div><div style=\"font-size:12px;margin-bottom:6px\"><strong>Digital Twin Proof (--network none | {recipe} | {role} | exit {exit})</strong></div><pre>{prev}</pre></div>"
-                    );
-                }
-            }
-            if !report_md.trim().is_empty() {
-                let _ = writeln!(
-                    &mut html,
-                    "    <div><strong>Analysis &amp; Trace</strong><pre>{}</pre></div>",
-                    html_escape(report_md)
-                );
-            }
-            let _ = writeln!(&mut html, "  </div>\n</article>");
-        }
-    }
-
-    let _ = writeln!(&mut html, "</div>\n</body>\n</html>");
-    Ok(html)
 }
 
 #[cfg(test)]
@@ -1859,6 +1529,120 @@ mod tests {
         assert_eq!(replay_fp.status, 409);
         assert!(replay_fp.body.contains("no saved zero-cost proof recipe"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_ui_request_with_token_rejects_missing_or_wrong_token_and_cross_origin() {
+        let tok = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let host = ("host".to_owned(), "127.0.0.1:7777".to_owned());
+        let same_origin = ("origin".to_owned(), "http://127.0.0.1:7777".to_owned());
+        let good_tok = ("x-sekiwake-token".to_owned(), tok.to_owned());
+        let bad_tok = ("x-sekiwake-token".to_owned(), "wrong".to_owned());
+
+        // GET does not require session token.
+        assert!(
+            validate_ui_request_with_token("GET", std::slice::from_ref(&host), 7777, Some(tok))
+                .is_ok()
+        );
+
+        // POST requires matching token.
+        assert!(
+            validate_ui_request_with_token(
+                "POST",
+                &[host.clone(), same_origin.clone()],
+                7777,
+                Some(tok),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_ui_request_with_token(
+                "POST",
+                &[host.clone(), same_origin.clone(), bad_tok],
+                7777,
+                Some(tok),
+            )
+            .is_err()
+        );
+        // Cross-origin POST is rejected even with valid token.
+        assert!(
+            validate_ui_request_with_token(
+                "POST",
+                &[
+                    host.clone(),
+                    ("origin".to_owned(), "https://evil.example".to_owned()),
+                    good_tok.clone(),
+                ],
+                7777,
+                Some(tok),
+            )
+            .is_err()
+        );
+        // Same-origin POST with valid token succeeds.
+        assert!(
+            validate_ui_request_with_token(
+                "POST",
+                &[host.clone(), same_origin, good_tok.clone()],
+                7777,
+                Some(tok),
+            )
+            .is_ok()
+        );
+        // Missing Origin POST succeeds when valid session token is present.
+        assert!(
+            validate_ui_request_with_token("POST", &[host.clone(), good_tok], 7777, Some(tok))
+                .is_ok()
+        );
+        // Without token enforcement, POST lacking both Origin and Sec-Fetch-Site is rejected.
+        assert!(validate_ui_request_headers("POST", &[host], 7777).is_err());
+
+        // Workbench HTML embeds the token into the meta tag.
+        let page = HttpResponse::workbench_with_token(Some(tok));
+        assert!(page.body.contains(&format!(
+            "<meta name=\"sekiwake-token\" content=\"{tok}\" />"
+        )));
+    }
+
+    #[tokio::test]
+    async fn live_api_endpoints_control_active_run_and_return_409_when_detached() {
+        let root = temp_test_dir("live-api");
+        let store = Store::open(&root.join("data")).unwrap();
+        let r = handle_api_request_with_live(&store, None, None, "GET", "/api/live", "").await;
+        assert_eq!((r.status, r.body.contains("\"active\":false")), (200, true));
+        for p in ["pause", "resume", "steer", "cancel"] {
+            let ep = format!("/api/live/{p}");
+            let resp = handle_api_request_with_live(&store, None, None, "POST", &ep, "{}").await;
+            assert_eq!(resp.status, 409);
+        }
+        let mut st = crate::investigation::LiveState {
+            run_id: Some(42),
+            ..Default::default()
+        };
+        st.active_workers.push(crate::investigation::ActiveWorker {
+            name: "w1".into(),
+            intent_id: 9,
+            summary: "Audit".into(),
+            state: "running".into(),
+        });
+        let live: LiveHandle = Arc::new(std::sync::Mutex::new(st));
+        let g =
+            handle_api_request_with_live(&store, None, Some(&live), "GET", "/api/live", "").await;
+        assert_eq!(g.status, 200);
+        assert!(g.body.contains("\"active\":true") && g.body.contains("\"run_id\":42"));
+        for (ep, b) in [
+            ("/api/live/pause", "{}"),
+            ("/api/live/resume", "{}"),
+            ("/api/live/steer", r#"{"note":"auth"}"#),
+            ("/api/live/cancel", r#"{"worker":"w1"}"#),
+            ("/api/live/cancel", "{}"),
+        ] {
+            let resp = handle_api_request_with_live(&store, None, Some(&live), "POST", ep, b).await;
+            assert_eq!(resp.status, 200, "{ep}");
+        }
+        let s = live.lock().unwrap();
+        assert!(!s.paused && s.cancel_run && s.pending_steering == ["auth"]);
+        assert_eq!(s.cancelled_workers, vec!["w1"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

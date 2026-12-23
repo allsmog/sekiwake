@@ -1,9 +1,15 @@
+mod auth_profile;
 mod framing;
 mod path_gate;
 mod redact;
 mod sandbox;
 mod target_gate;
 
+pub use auth_profile::{
+    AuthProfile, RoleCredential, delete_auth_profile, list_auth_profiles, load_auth_profile,
+    load_auth_profile_with_passphrase, load_profile_into_vault, save_auth_profile,
+    save_auth_profile_with_passphrase,
+};
 pub use framing::{frame_untrusted, fresh_nonce};
 pub use path_gate::{confine_indexed, confine_path};
 pub use redact::{
@@ -15,5 +21,6 @@ pub use sandbox::{
 };
 pub(crate) use sandbox::{pipe_to_operator_program, run_operator_program};
 pub use target_gate::{
-    CredentialVault, ProbeRequest, RawExchange, ScopedTarget, admit_url, send_probe,
+    CredentialVault, ProbeRequest, RawExchange, ScopedTarget, admit_url, is_denied_ip,
+    is_forbidden_header, send_probe, send_probe_with_roots,
 };

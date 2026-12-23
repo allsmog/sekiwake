@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Serialize;
 use strands::hooks::{
-    AfterModelCallEvent, BeforeModelCallEvent, BeforeToolCallEvent, ModelStreamUpdateEvent,
+    AfterModelCallEvent, BeforeModelCallEvent, BeforeToolCallEvent, HookCallbackOptions, HookOrder,
+    ModelStreamUpdateEvent,
 };
 use strands::models::Model;
 use strands::{Agent, Error, ModelStreamEvent, Usage};
@@ -12,10 +13,11 @@ use strands::{Agent, Error, ModelStreamEvent, Usage};
 use crate::investigation::repo::save_run_spend;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
+use crate::runtime::{CustomPrice, lookup_failover};
 
-/// Default `--limit`. Six saved benchmark runs that swept every code file of an app with 283
-/// of them took 251 to 266 model turns, so this leaves room for larger repositories.
-pub const DEFAULT_LIMIT_TURNS: u64 = 600;
+/// Default `--limit`. Before the limit was a real counter, saved benchmark runs at the old
+/// default of 60 took 56 to 205 model turns, and up to 261 with live or twin verification.
+pub const DEFAULT_LIMIT_TURNS: u64 = 300;
 
 const WRAPUP_RESERVE_PERCENT: f64 = 0.05;
 const WRAPUP_RESERVE_MIN_TOKENS: u64 = 20_000;
@@ -49,6 +51,15 @@ pub struct RunBudget {
 impl RunBudget {
     /// Refuses caps that cannot be enforced, before any work starts.
     pub fn validate(&self, models: &[&str]) -> Result<(), String> {
+        self.validate_with_prices(models, &BTreeMap::new())
+    }
+
+    /// Refuses caps that cannot be enforced, allowing operator-configured custom model prices.
+    pub fn validate_with_prices(
+        &self,
+        models: &[&str],
+        custom_prices: &BTreeMap<String, CustomPrice>,
+    ) -> Result<(), String> {
         for (flag, cap) in [
             ("--limit", self.max_turns),
             ("--max-tokens", self.max_tokens),
@@ -68,7 +79,10 @@ impl RunBudget {
                     .to_owned(),
             );
         }
-        match models.iter().find(|m| price_for(m).is_none()) {
+        match models
+            .iter()
+            .find(|m| custom_price_for(custom_prices, m).is_none() && price_for(m).is_none())
+        {
             Some(model) => Err(format!(
                 "--max-cost cannot be enforced for '{model}' because Sekiwake has no verified price for it: use --max-tokens instead, or pick a priced model such as claude-haiku-5-5"
             )),
@@ -78,10 +92,11 @@ impl RunBudget {
 }
 
 /// USD per million tokens as (model, input, output, cache read). A five-minute cache write
-/// costs 1.25 times input on every model. Checked 2026-12-21 against
-/// https://platform.claude.com/docs/en/about-claude/pricing. OpenAI models are left out
-/// because their prices have not been verified.
-const PRICES: [(&str, f64, f64, f64); 23] = [
+/// costs 1.25 times input on Anthropic models; OpenAI reports zero cache write tokens.
+/// Anthropic list prices checked 2026-12-21 against
+/// https://platform.claude.com/docs/en/about-claude/pricing; OpenAI list prices checked
+/// against OpenAI API pricing.
+const PRICES: [(&str, f64, f64, f64); 31] = [
     ("claude-fable-5-2", 8.0, 40.0, 0.20),
     ("claude-mythos-5-2", 8.0, 40.0, 0.20),
     ("claude-fable-5-1", 10.0, 50.0, 0.25),
@@ -105,6 +120,14 @@ const PRICES: [(&str, f64, f64, f64); 23] = [
     ("claude-sonnet-4", 3.0, 15.0, 0.30),
     (LONG_PROMPT_MODEL, 0.10, 0.50, 0.01),
     ("claude-haiku-4-5", 1.0, 5.0, 0.10),
+    ("gpt-5", 1.25, 10.0, 0.125),
+    ("gpt-5-mini", 0.25, 2.0, 0.025),
+    ("gpt-5.4", 2.50, 15.0, 0.25),
+    ("gpt-5.5", 5.0, 30.0, 0.50),
+    ("gpt-4.1", 2.0, 8.0, 0.50),
+    ("gpt-4o", 2.50, 10.0, 1.25),
+    ("o3", 2.0, 8.0, 0.50),
+    ("o4-mini", 1.10, 4.40, 0.275),
 ];
 
 /// The one model priced by prompt length: every price is five times higher for a request
@@ -113,14 +136,49 @@ const LONG_PROMPT_MODEL: &str = "claude-haiku-5-5";
 const LONG_PROMPT_TOKENS: u64 = 100_000;
 const LONG_PROMPT_MULTIPLIER: f64 = 5.0;
 
-/// Finds a price by exact model name, allowing a trailing `-YYYYMMDD` snapshot date.
+fn strip_snapshot_date(id: &str) -> &str {
+    if let Some((name, date)) = id.rsplit_once('-')
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+    {
+        return name;
+    }
+    let b = id.as_bytes();
+    let dated = b.len() > 11
+        && b[b.len() - 11] == b'-'
+        && b[b.len() - 6] == b'-'
+        && b[b.len() - 3] == b'-'
+        && b[b.len() - 10..]
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit());
+    if dated { &id[..b.len() - 11] } else { id }
+}
+
+/// Finds a price by exact model name, allowing a trailing `-YYYYMMDD` or `-YYYY-MM-DD` date.
 fn price_for(model: &str) -> Option<&'static (&'static str, f64, f64, f64)> {
     let id = model.trim().to_ascii_lowercase();
-    let name = match id.rsplit_once('-') {
-        Some((name, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => id.as_str(),
-    };
+    let name = strip_snapshot_date(&id);
     PRICES.iter().find(|price| price.0 == name)
+}
+
+fn custom_price_for(
+    custom_prices: &BTreeMap<String, CustomPrice>,
+    model: &str,
+) -> Option<CustomPrice> {
+    let id = model.trim().to_ascii_lowercase();
+    custom_prices
+        .get(&id)
+        .copied()
+        .or_else(|| custom_prices.get(strip_snapshot_date(&id)).copied())
+}
+
+fn compute_cost_usd(input: f64, output: f64, cache_read: f64, usage: TokenUsage) -> f64 {
+    (usage.input_tokens as f64 * input
+        + usage.output_tokens as f64 * output
+        + usage.cache_read_tokens as f64 * cache_read
+        + usage.cache_write_tokens as f64 * input * 1.25)
+        / 1_000_000.0
 }
 
 /// Prices summed usage at list prices, or `None` when the model has no verified price.
@@ -128,13 +186,7 @@ fn price_for(model: &str) -> Option<&'static (&'static str, f64, f64, f64)> {
 /// can be low. A run's own cost is priced per request instead, see `BudgetTracker`.
 pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> Option<f64> {
     let (_, input, output, cache_read) = price_for(model)?;
-    Some(
-        (usage.input_tokens as f64 * input
-            + usage.output_tokens as f64 * output
-            + usage.cache_read_tokens as f64 * cache_read
-            + usage.cache_write_tokens as f64 * input * 1.25)
-            / 1_000_000.0,
-    )
+    Some(compute_cost_usd(*input, *output, *cache_read, usage))
 }
 
 /// Prices one request, applying the long-prompt price where the model has one.
@@ -223,6 +275,7 @@ pub struct BudgetTracker {
     budget: RunBudget,
     live: Option<LiveHandle>,
     ledger: Arc<Mutex<Ledger>>,
+    custom_prices: Arc<Mutex<BTreeMap<String, CustomPrice>>>,
     saved_run: Arc<OnceLock<(Store, i64)>>,
 }
 
@@ -233,8 +286,76 @@ impl BudgetTracker {
             budget,
             live: None,
             ledger: Arc::default(),
+            custom_prices: Arc::default(),
             saved_run: Arc::default(),
         }
+    }
+
+    /// Registers a custom USD-per-1M-token price override (e.g. `0.0, 0.0, 0.0` for local models).
+    pub fn with_custom_price(
+        self,
+        model_id: impl Into<String>,
+        input: f64,
+        output: f64,
+        cache_read: f64,
+    ) -> Self {
+        self.register_custom_price(model_id, input, output, cache_read);
+        self
+    }
+
+    /// Registers a map of custom prices (e.g. from `ResolvedModel::custom_prices`).
+    pub fn with_custom_prices(
+        self,
+        prices: impl IntoIterator<Item = (String, CustomPrice)>,
+    ) -> Self {
+        for (model_id, p) in prices {
+            self.register_custom_price(
+                model_id,
+                p.input_per_mtok,
+                p.output_per_mtok,
+                p.cache_read_per_mtok,
+            );
+        }
+        self
+    }
+
+    /// Adds or replaces a custom USD-per-1M-token price override shared across clones.
+    pub fn register_custom_price(
+        &self,
+        model_id: impl Into<String>,
+        input: f64,
+        output: f64,
+        cache_read: f64,
+    ) {
+        if ![input, output, cache_read]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return;
+        }
+        let key = model_id.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.custom_prices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    key,
+                    CustomPrice {
+                        input_per_mtok: input,
+                        output_per_mtok: output,
+                        cache_read_per_mtok: cache_read,
+                    },
+                );
+        }
+    }
+
+    /// Validates budget caps against both built-in list prices and registered custom prices.
+    pub fn validate(&self, models: &[&str]) -> Result<(), String> {
+        let prices = self
+            .custom_prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.budget.validate_with_prices(models, &prices)
     }
 
     /// Keeps the totals of `run_id` current in the store, so a killed run still shows what it
@@ -268,15 +389,36 @@ impl BudgetTracker {
         self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records the usage of one model request.
+    /// Records the usage of one model request for this tracker's model.
     pub fn record(&self, usage: TokenUsage) {
+        self.record_for(&self.model_id, usage);
+    }
+
+    /// Records the usage of one model request priced for `model_id` (checking custom prices first).
+    pub fn record_for(&self, model_id: &str, usage: TokenUsage) {
+        let custom = {
+            let prices = self
+                .custom_prices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            custom_price_for(&prices, model_id)
+        };
+        let cost = match custom {
+            Some(p) => Some(compute_cost_usd(
+                p.input_per_mtok,
+                p.output_per_mtok,
+                p.cache_read_per_mtok,
+                usage,
+            )),
+            None => request_cost_usd(model_id, usage),
+        };
         {
             let mut ledger = self.ledger();
             ledger.usage.add(usage);
-            match request_cost_usd(&self.model_id, usage) {
-                Some(cost) => ledger.cost_usd += cost,
+            match cost {
+                Some(c) => ledger.cost_usd += c,
                 None => {
-                    ledger.unpriced_models.insert(self.model_id.clone());
+                    ledger.unpriced_models.insert(model_id.to_owned());
                 }
             }
         }
@@ -361,7 +503,8 @@ impl BudgetTracker {
     fn check(&self, ledger: &mut Ledger, reserves: u64) -> Result<(), String> {
         match self.reached(ledger, reserves) {
             Some(reason) => {
-                ledger.stopped.get_or_insert_with(|| reason.clone());
+                // This also replaces the note that the sweep ended early.
+                ledger.stopped = Some(reason.clone());
                 Err(reason)
             }
             None => Ok(()),
@@ -372,6 +515,63 @@ impl BudgetTracker {
     /// round, worker, sweep batch, and verifier.
     pub fn can_dispatch_work(&self) -> Result<(), String> {
         self.check(&mut self.ledger(), 1)
+    }
+
+    /// How much of what new work may use is used, where 1 means that none is left, and the flag
+    /// that sets the cap. The fullest cap counts.
+    pub(crate) fn used(&self) -> (f64, &'static str) {
+        let ledger = self.ledger();
+        let share = |used: f64, cap: Option<f64>, reserve: f64| {
+            cap.map_or(0.0, |cap| used / (cap - reserve))
+        };
+        let caps = &self.budget;
+        let (turns, tokens) = (self.wrapup_reserve_turns(), self.wrapup_reserve_tokens());
+        let turns = share(
+            ledger.turns as f64,
+            caps.max_turns.map(|n| n as f64),
+            turns as f64,
+        );
+        let used = ledger.usage.total() as f64;
+        let tokens = share(used, caps.max_tokens.map(|n| n as f64), tokens as f64);
+        let cost = share(
+            ledger.cost_usd,
+            caps.max_cost_usd,
+            self.wrapup_reserve_cost_usd(),
+        );
+        let used = [
+            (turns, "--limit"),
+            (tokens, "--max-tokens"),
+            (cost, "--max-cost"),
+        ];
+        used.into_iter()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or_default()
+    }
+
+    /// Turns until `enough` of the turn limit is used, to plan with. A cost or token limit
+    /// can end the work earlier.
+    pub(crate) fn turns_until(&self, enough: f64) -> usize {
+        let used = self.ledger().turns as f64;
+        self.budget.max_turns.map_or(usize::MAX, |cap| {
+            let usable = (cap - self.wrapup_reserve_turns()) as f64;
+            // Rounding must not add a turn that the share does not hold.
+            (usable * enough - used - 1e-9).ceil() as usize
+        })
+    }
+
+    /// Refuses more work of the sweep once `enough` is used, so that the checks get the rest.
+    /// The run then ends as incomplete and names the flag that lets it read more.
+    pub(crate) fn can_dispatch_until(&self, enough: f64) -> Result<(), String> {
+        let (used, flag) = self.used();
+        // Both are rounded fractions, so a share that is just used up can look a hair short.
+        if used + 1e-9 >= enough {
+            let reason = format!(
+                "the sweep ended early to keep part of the limit for the checks; raise {flag} to review more"
+            );
+            self.ledger().stopped.get_or_insert_with(|| reason.clone());
+            return Err(reason);
+        }
+        self.can_dispatch_work()
     }
 
     /// Takes one turn for a model call, or refuses it once a cap is used up. Overshoot is
@@ -437,10 +637,21 @@ impl MeteredModel {
         &self.budget
     }
 
+    /// Counts a call that ran out of time, because the provider can still charge for it.
+    pub(crate) fn give_up(&self, meter: &AgentMeter) {
+        if std::mem::take(&mut meter.calls().awaiting_usage) {
+            self.budget.ledger().unreported_calls += 1;
+        }
+    }
+
     /// Checks and records every model call `agent` makes. Usage is read from the response
     /// stream, so a call that fails after reporting usage is still counted.
     pub(crate) fn attach(&self, agent: &mut Agent) -> AgentMeter {
         let meter = AgentMeter::default();
+        let failover = lookup_failover(&self.model);
+        if let Some(ref fo) = failover {
+            fo.attach_to_agent(agent);
+        }
 
         let (budget, calls) = (self.budget.clone(), meter.clone());
         agent.add_hook(move |ev: &mut BeforeModelCallEvent| {
@@ -453,13 +664,16 @@ impl MeteredModel {
             }
         });
 
-        let (budget, calls) = (self.budget.clone(), meter.clone());
+        let (budget, calls, stream_fo) = (self.budget.clone(), meter.clone(), failover);
         agent.add_hook(move |ev: &mut ModelStreamUpdateEvent| {
             if let ModelStreamEvent::Metadata(metadata) = ev.event()
                 && let Some(usage) = &metadata.usage
             {
                 let usage = split_usage(usage);
-                budget.record(usage);
+                match &stream_fo {
+                    Some(fo) => budget.record_for(fo.active_model_id(), usage),
+                    None => budget.record(usage),
+                }
                 let mut calls = calls.calls();
                 calls.usage.add(usage);
                 calls.awaiting_usage = false;
@@ -467,13 +681,18 @@ impl MeteredModel {
         });
 
         let (budget, calls) = (self.budget.clone(), meter.clone());
-        agent.add_hook(move |ev: &mut AfterModelCallEvent| {
-            let missing = std::mem::take(&mut calls.calls().awaiting_usage);
-            // A throttled request was turned away, so it has no usage to miss.
-            if missing && !matches!(ev.error(), Some(Error::ModelThrottled(_))) {
-                budget.ledger().unreported_calls += 1;
-            }
-        });
+        agent.add_hook_with(
+            move |ev: &mut AfterModelCallEvent| {
+                let missing = std::mem::take(&mut calls.calls().awaiting_usage);
+                // A throttled or failing-over request will be retried, so it has no missed usage.
+                if missing && !ev.retry() && !matches!(ev.error(), Some(Error::ModelThrottled(_))) {
+                    budget.ledger().unreported_calls += 1;
+                }
+            },
+            HookCallbackOptions {
+                order: HookOrder::MODEL_ROUTING + 1,
+            },
+        );
 
         let budget = self.budget.clone();
         agent.add_hook(move |ev: &mut BeforeToolCallEvent| {
@@ -485,5 +704,63 @@ impl MeteredModel {
         });
 
         meter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fullest_cap_ends_the_sweep_and_is_named() {
+        let caps = [
+            (Some(100), None, None, "--limit"),
+            (Some(1000), Some(100_000), None, "--max-tokens"),
+            (Some(1000), Some(9_000_000), Some(0.1), "--max-cost"),
+        ];
+        for (max_turns, max_tokens, max_cost_usd, flag) in caps {
+            let budget = RunBudget {
+                max_turns,
+                max_tokens,
+                max_cost_usd,
+            };
+            let tracker = BudgetTracker::new("claude-haiku-5-5", budget);
+            tracker.ledger().turns = 80;
+            tracker.record(TokenUsage {
+                input_tokens: 40_000,
+                output_tokens: 10_000,
+                ..Default::default()
+            });
+            let (used, fullest) = tracker.used();
+            assert_eq!(fullest, flag);
+            assert!((0.1..1.0).contains(&used), "{flag} {used}");
+            assert!(tracker.can_dispatch_until(used + 0.01).is_ok());
+            let refused = tracker.can_dispatch_until(used).unwrap_err();
+            assert!(refused.contains(flag), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_share_of_the_sweep_is_used_up_after_the_planned_turns() {
+        for limit in 10..=300 {
+            let budget = RunBudget {
+                max_turns: Some(limit),
+                ..RunBudget::default()
+            };
+            let tracker = BudgetTracker::new("claude-haiku-5-5", budget);
+            for turns in 0..limit - tracker.wrapup_reserve_turns() {
+                tracker.ledger().turns = turns;
+                let enough = 1.0 - (1.0 - tracker.used().0) / 3.0;
+                let planned = tracker.turns_until(enough) as u64;
+                assert!(tracker.can_dispatch_until(enough).is_ok());
+                tracker.ledger().turns = turns + planned - 1;
+                assert!(tracker.can_dispatch_until(enough).is_ok());
+                tracker.ledger().turns = turns + planned;
+                assert!(
+                    tracker.can_dispatch_until(enough).is_err(),
+                    "--limit {limit}, {turns} turns used, {planned} planned"
+                );
+            }
+        }
     }
 }

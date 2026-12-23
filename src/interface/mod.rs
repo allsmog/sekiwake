@@ -2,6 +2,7 @@ mod mcp;
 mod tui;
 mod web;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::IsTerminal;
@@ -14,29 +15,36 @@ use rusqlite::params;
 use serde_json::json;
 
 use crate::finding::{
-    NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec, assert_fixed_proofs,
-    commit_http_proof, format_quality_badge, list_findings, list_findings_detailed,
-    load_saved_proof, record_finding, replay_saved_proof, to_html_report,
-    to_judge_findings_with_store, to_markdown_report, to_sarif_json,
+    FindingRecord, NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec,
+    assert_fixed_proofs, check_fail_on_gate, commit_http_proof, format_quality_badge,
+    list_findings, list_findings_detailed, load_saved_proof, parse_severity_threshold,
+    record_finding, replay_saved_proof, to_html_report, to_judge_findings_with_store,
+    to_markdown_report, to_sarif_json,
 };
 use crate::governance::{
-    ProbeRequest, RawExchange, ScopedTarget, TwinOutput, admit_url, git_diff_changed_files,
-    has_local_image,
+    AuthProfile, CredentialVault, ProbeRequest, RawExchange, RoleCredential, ScopedTarget,
+    TwinOutput, admit_url, delete_auth_profile, git_diff_changed_files, has_local_image,
+    list_auth_profiles, load_auth_profile, load_profile_into_vault, save_auth_profile,
 };
 use crate::investigation::{
     DEFAULT_LIMIT_TURNS, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
-    LiveHandle, LiveState, RunBudget, RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig,
-    assert_fixed_twins, commit_twin_proof, default_goal, replay_run_twins, run_review_with_diff,
-    stop_run, verify_existing_run_live, verify_existing_run_twin,
+    LOCAL_TWIN_C_IMAGE, LOCAL_TWIN_FOUNDRY_IMAGE, LiveHandle, LiveState, ReviewOptions, RunBudget,
+    RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig, assert_fixed_twins,
+    commit_twin_proof, default_goal, replay_run_twins, resolve_twin_image, run_review_with_options,
+    stop_run, verify_existing_run_live_with_options, verify_existing_run_twin,
 };
 use crate::platform::{Store, default_data_dir};
-use crate::runtime::{DEFAULT_MODEL, build_live_model};
+use crate::runtime::{
+    DEFAULT_MODEL, ResolvedModel, build_live_model, build_model_from_profile, load_config,
+    profile_health_summary,
+};
 use crate::surface::{index_repo, mark_lines_read};
 
-pub use mcp::{handle_mcp_request, serve_mcp};
+pub use mcp::{handle_mcp_request, handle_mcp_request_with_model, serve_mcp};
 pub use tui::{BrowseContext, browse, run_tui};
 pub use web::{
-    HttpResponse, handle_api_request, handle_api_request_for, serve_ui, validate_ui_request_headers,
+    HttpResponse, handle_api_request, handle_api_request_for, handle_api_request_with_live,
+    serve_ui, serve_ui_with_live, validate_ui_request_headers, validate_ui_request_with_token,
 };
 
 /// Shown for `sekiwake` alone: the first four things to try.
@@ -91,9 +99,8 @@ enum Command {
     Open {
         /// Run number, as listed by `sekiwake runs`.
         run: Option<i64>,
-        /// Running copy of the app to replay proofs against, for example http://127.0.0.1:3000.
-        #[arg(long)]
-        url: Option<String>,
+        #[command(flatten)]
+        target: LiveTargetArgs,
         #[command(flatten)]
         data: DataArgs,
     },
@@ -124,21 +131,56 @@ enum Command {
         /// Port to listen on.
         #[arg(long, default_value_t = 7777)]
         port: u16,
-        /// Running copy of the app to replay proofs against, for example http://127.0.0.1:3000.
-        #[arg(long)]
-        url: Option<String>,
+        #[command(flatten)]
+        target: LiveTargetArgs,
         #[command(flatten)]
         data: DataArgs,
     },
     /// Serve saved runs to coding agents over MCP (stdin and stdout, no API key).
     Mcp {
+        /// Non-loopback or HTTPS host that agents may verify findings against (repeatable).
+        #[arg(long, value_name = "HOST")]
+        allow_host: Vec<String>,
+
         #[command(flatten)]
         data: DataArgs,
     },
-    /// Show what is ready here: version, API keys, Digital Twin images, CodeQL.
+    /// Manage encrypted local authentication profiles for --url verification.
+    AuthProfile {
+        #[command(subcommand)]
+        action: AuthProfileCmd,
+    },
+    /// Show what is ready here: version, API keys, model profiles, Digital Twin images, CodeQL.
     Check,
     /// Save a sample run to look around in (free, no API key).
     Demo {
+        #[command(flatten)]
+        data: DataArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthProfileCmd {
+    /// Create or update a role inside an encrypted local auth profile.
+    Set {
+        name: String,
+        #[arg(long)]
+        role: String,
+        #[arg(long = "header", value_name = "NAME:VALUE")]
+        headers: Vec<String>,
+        #[arg(long = "cookie", value_name = "NAME=VALUE")]
+        cookies: Vec<String>,
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// List saved encrypted auth profiles and their role counts.
+    List {
+        #[command(flatten)]
+        data: DataArgs,
+    },
+    /// Delete a saved encrypted auth profile.
+    Delete {
+        name: String,
         #[command(flatten)]
         data: DataArgs,
     },
@@ -288,20 +330,55 @@ impl LimitArgs {
 }
 
 #[derive(Args)]
-struct ProofArgs {
-    /// Address of a running copy of the app on this machine, for example http://127.0.0.1:3000.
-    #[arg(long, help_heading = "Proof")]
+struct LiveTargetArgs {
+    /// Address of a running copy of the app, for example http://127.0.0.1:3000.
+    #[arg(long)]
     url: Option<String>,
+
+    /// Explicit non-loopback or HTTPS target host allowlist for --url (repeatable).
+    #[arg(long, value_name = "HOST")]
+    allow_host: Vec<String>,
+}
+
+impl LiveTargetArgs {
+    /// Admits --url BEFORE any API key check or DB work so invalid/non-allowlisted URLs fail at $0.
+    fn admit(&self) -> Result<Option<ScopedTarget>, String> {
+        let Some(raw) = self.url.as_deref() else {
+            return Ok(None);
+        };
+        let admitted = admit_url(raw, &self.allow_host)?;
+        let (orig, addr) = (admitted.origin(), admitted.addr());
+        if addr.ip().is_loopback() && !admitted.is_tls() {
+            eprintln!(
+                "warning: --url sends verification probes to {orig}; run the target inside Docker/OrbStack if testing code/command injection."
+            );
+        } else {
+            eprintln!(
+                "warning: --url sends verification probes to allowlisted target {orig} ({addr}); use only an authorized staging environment with disposable data."
+            );
+        }
+        Ok(Some(admitted))
+    }
+}
+
+#[derive(Args)]
+struct ProofArgs {
+    #[command(flatten, next_help_heading = "Proof")]
+    target: LiveTargetArgs,
+
+    /// Encrypted local auth profile name for authenticated --url verification.
+    #[arg(long, value_name = "NAME", help_heading = "Proof")]
+    auth_profile: Option<String>,
 
     /// Use the offline Digital Twin sandbox (Docker, no network).
     #[arg(long, help_heading = "Proof")]
     twin: bool,
 
-    /// Local Docker image for C/C++ Digital Twin checks.
+    /// Docker image for C/C++ Digital Twin checks.
     #[arg(long, value_name = "IMAGE", default_value = DEFAULT_TWIN_C_IMAGE, help_heading = "Proof")]
     twin_c_image: String,
 
-    /// Local Docker image for Solidity Digital Twin checks.
+    /// Docker image for Solidity Digital Twin checks.
     #[arg(long, value_name = "IMAGE", default_value = DEFAULT_TWIN_FOUNDRY_IMAGE, help_heading = "Proof")]
     twin_foundry_image: String,
 }
@@ -315,22 +392,14 @@ impl ProofArgs {
         }
     }
 
-    fn live_url(&self) -> Result<Option<ScopedTarget>, String> {
-        live_url(self.url.as_deref())
+    fn load_vault(&self, data_dir: &Path) -> Result<Option<CredentialVault>, String> {
+        let Some(name) = self.auth_profile.as_deref() else {
+            return Ok(None);
+        };
+        let mut vault = CredentialVault::default();
+        load_profile_into_vault(&load_auth_profile(data_dir, name)?, &mut vault)?;
+        Ok(Some(vault))
     }
-}
-
-/// Admits --url BEFORE any API key check or DB work so invalid/non-loopback URLs fail at $0.
-fn live_url(raw: Option<&str>) -> Result<Option<ScopedTarget>, String> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let admitted = admit_url(raw, &[])?;
-    eprintln!(
-        "warning: --url sends verification probes to {}; run the target inside Docker/OrbStack if testing code/command injection.",
-        admitted.origin()
-    );
-    Ok(Some(admitted))
 }
 
 #[derive(Args)]
@@ -359,9 +428,13 @@ impl SourceArgs {
 
 #[derive(Args)]
 struct ModelArgs {
-    /// Model name (Anthropic claude-* or OpenAI gpt-*/o*).
-    #[arg(long, default_value = DEFAULT_MODEL, help_heading = "Model and method")]
-    model: String,
+    /// Model name (Anthropic claude-* or OpenAI gpt-*/o*; defaults to claude-haiku-5-5).
+    #[arg(long, value_name = "MODEL", help_heading = "Model and method")]
+    model: Option<String>,
+
+    /// Named model profile from ~/.sekiwake/config.toml.
+    #[arg(long, value_name = "NAME", help_heading = "Model and method")]
+    profile: Option<String>,
 }
 
 #[derive(Args)]
@@ -373,6 +446,10 @@ struct OutputArgs {
     /// Print findings as SARIF 2.1.0 JSON.
     #[arg(long, help_heading = "Output")]
     sarif: bool,
+
+    /// Exit non-zero if any finding meets or exceeds this severity: critical, high, medium, low, or info.
+    #[arg(long, value_name = "SEVERITY", help_heading = "Output")]
+    fail_on: Option<String>,
 }
 
 impl OutputArgs {
@@ -381,6 +458,18 @@ impl OutputArgs {
             return Err(
                 "--json and --sarif cannot be combined; choose one output format".to_owned(),
             );
+        }
+        if let Some(raw) = self.fail_on.as_deref() {
+            parse_severity_threshold(raw)?;
+        }
+        Ok(())
+    }
+
+    fn check_gate(&self, findings: &[FindingRecord]) -> Result<(), String> {
+        if let Some(raw) = self.fail_on.as_deref()
+            && let Some(msg) = check_fail_on_gate(findings, raw)?
+        {
+            return Err(msg);
         }
         Ok(())
     }
@@ -434,9 +523,9 @@ pub async fn run_cli() -> Result<(), String> {
         return review(cli.review).await;
     };
     match command {
-        Command::Open { run, url, data } => {
+        Command::Open { run, target, data } => {
             // Checked here so a wrong address is an error before the screen opens.
-            live_url(url.as_deref())?;
+            target.admit()?;
             let store = data.store()?;
             let run_id = match run {
                 Some(id) => {
@@ -452,7 +541,14 @@ pub async fn run_cli() -> Result<(), String> {
                     "`sekiwake open` needs a terminal. For text, run `sekiwake report {run_id}`"
                 ));
             }
-            browse(BrowseContext { store, url }, run_id).await
+            browse(
+                BrowseContext {
+                    store,
+                    url: target.url,
+                },
+                run_id,
+            )
+            .await
         }
         Command::Runs { data } => print_runs(&data.store()?),
         Command::Verify(args) => verify(args).await,
@@ -483,11 +579,9 @@ pub async fn run_cli() -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Ui { port, url, data } => {
-            let target = live_url(url.as_deref())?;
-            serve_ui(data.store()?, port, target).await
-        }
-        Command::Mcp { data } => serve_mcp(data.store()?).await,
+        Command::Ui { port, target, data } => serve_ui(data.store()?, port, target.admit()?).await,
+        Command::Mcp { allow_host, data } => serve_mcp(data.store()?, allow_host).await,
+        Command::AuthProfile { action } => auth_profile_cmd(action),
         Command::Check => {
             print!("{}", format_environment_check());
             Ok(())
@@ -596,58 +690,260 @@ fn demo(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn selected_profile<'a>(
+    cfg: &'a crate::runtime::SekiwakeConfig,
+    model: Option<&str>,
+    profile: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    if model.is_some() && profile.is_some() {
+        return Err("--model and --profile cannot be combined; pass one or the other".into());
+    }
+    Ok(profile.or_else(|| {
+        model
+            .is_none()
+            .then_some(cfg.default_profile.as_deref())
+            .flatten()
+    }))
+}
+
+/// Resolves `--model` / `--profile` against `~/.sekiwake/config.toml` without silent switches.
+pub fn resolve_cli_model(
+    model_arg: Option<&str>,
+    profile_arg: Option<&str>,
+) -> Result<ResolvedModel, String> {
+    let cfg = load_config(None)?;
+    if let Some(name) = selected_profile(&cfg, model_arg, profile_arg)? {
+        return build_model_from_profile(&cfg, name);
+    }
+    let id = model_arg.unwrap_or(DEFAULT_MODEL);
+    let (provider, model) = build_live_model(id)?;
+    Ok(ResolvedModel {
+        profile_name: String::new(),
+        provider,
+        model_id: id.to_owned(),
+        model,
+        fallback_models: Vec::new(),
+        custom_prices: BTreeMap::new(),
+    })
+}
+
+fn validate_cli_budget(
+    budget: &RunBudget,
+    args: &ModelArgs,
+    planner_model: Option<&str>,
+) -> Result<(), String> {
+    let cfg = load_config(None)?;
+    if let Some(name) = selected_profile(&cfg, args.model.as_deref(), args.profile.as_deref())? {
+        let chain = cfg.fallback_chain(name)?;
+        let prices: BTreeMap<_, _> = chain
+            .iter()
+            .filter_map(|p| Some((p.model.to_ascii_lowercase(), p.custom_price()?)))
+            .collect();
+        // A fallback can take over mid-run, so the cap must hold for every model in the chain.
+        let models: Vec<&str> = chain
+            .iter()
+            .map(|p| p.model.as_str())
+            .chain(planner_model)
+            .collect();
+        return budget.validate_with_prices(&models, &prices);
+    }
+    let id = args.model.as_deref().unwrap_or(DEFAULT_MODEL);
+    budget.validate(&[id, planner_model.unwrap_or(id)])
+}
+
+fn parse_kvs(items: &[String], sep: char, flag: &str) -> Result<Vec<(String, String)>, String> {
+    let fmt = if sep == ':' {
+        "NAME:VALUE"
+    } else {
+        "NAME=VALUE"
+    };
+    let err = || format!("invalid {flag} format; expected {fmt}");
+    items
+        .iter()
+        .map(|raw| {
+            let (k, v) = raw.split_once(sep).ok_or_else(err)?;
+            let (k, v) = (k.trim(), v.trim());
+            (!k.is_empty() && (sep != ':' || !v.is_empty()))
+                .then(|| (k.to_owned(), v.to_owned()))
+                .ok_or_else(err)
+        })
+        .collect()
+}
+
+fn auth_profile_cmd(action: AuthProfileCmd) -> Result<(), String> {
+    match action {
+        AuthProfileCmd::Set {
+            name,
+            role,
+            headers,
+            cookies,
+            data,
+        } => {
+            if headers.is_empty() && cookies.is_empty() {
+                return Err("pass at least one --header NAME:VALUE or --cookie NAME=VALUE".into());
+            }
+            let (headers, cookies, dir) = (
+                parse_kvs(&headers, ':', "--header")?,
+                parse_kvs(&cookies, '=', "--cookie")?,
+                data.path()?,
+            );
+            let mut profile = if list_auth_profiles(&dir)?.iter().any(|n| n == &name) {
+                load_auth_profile(&dir, &name)?
+            } else {
+                AuthProfile {
+                    name,
+                    roles: BTreeMap::new(),
+                }
+            };
+            let (hn, cn, r) = (headers.len(), cookies.len(), role.trim());
+            profile
+                .roles
+                .insert(r.to_owned(), RoleCredential { headers, cookies });
+            load_profile_into_vault(&profile, &mut CredentialVault::default())?;
+            save_auth_profile(&dir, &profile)?;
+            println!(
+                "saved auth profile '{}' (role '{r}', {hn} header(s), {cn} cookie(s); {} role(s) total)",
+                profile.name,
+                profile.roles.len()
+            );
+            Ok(())
+        }
+        AuthProfileCmd::List { data } => {
+            let dir = data.path()?;
+            let names = list_auth_profiles(&dir)?;
+            if names.is_empty() {
+                println!("No saved auth profiles.");
+            }
+            for name in names {
+                match load_auth_profile(&dir, &name) {
+                    Ok(p) => println!("{} ({} role(s))", p.name, p.roles.len()),
+                    Err(_) => println!("{name} (locked; set SEKIWAKE_AUTH_PASSPHRASE to inspect)"),
+                }
+            }
+            Ok(())
+        }
+        AuthProfileCmd::Delete { name, data } => {
+            if delete_auth_profile(&data.path()?, &name)? {
+                println!("deleted auth profile '{name}'");
+                return Ok(());
+            }
+            Err(format!(
+                "auth profile '{name}' not found; run `sekiwake auth-profile list` to see saved profiles"
+            ))
+        }
+    }
+}
+
 /// Tries to prove the findings of a saved run, live or in the Digital Twin.
 async fn verify(args: VerifyArgs) -> Result<(), String> {
     args.output.check()?;
     let run_id = args.run;
-    if args.proof.url.is_some() == args.proof.twin {
+    if args.proof.target.url.is_some() == args.proof.twin {
         return Err(format!(
             "choose one way to verify: `sekiwake verify {run_id} --url http://127.0.0.1:3000` for a running copy of the app, or `sekiwake verify {run_id} --twin` for the offline sandbox"
         ));
     }
-    let model_id = args.model.model;
     let budget = args.limits.budget();
-    budget.validate(&[&model_id])?;
-    let live_url = args.proof.live_url()?;
-    let (_, model) = build_live_model(&model_id)?;
-    let store = args.data.store()?;
+    validate_cli_budget(&budget, &args.model, None)?;
+    let live_url = args.proof.target.admit()?;
+    let data_dir = args.data.path()?;
+    let initial_vault = args.proof.load_vault(&data_dir)?;
+    let resolved = resolve_cli_model(args.model.model.as_deref(), args.model.profile.as_deref())?;
+    let store = Store::open(&data_dir)?;
     let repo_path = args.source.path(&store, run_id)?;
     if let Some(target_url) = &live_url {
-        let lv = verify_existing_run_live(
-            &store, run_id, &repo_path, &model_id, model, target_url, budget,
+        let lv = verify_existing_run_live_with_options(
+            &store,
+            run_id,
+            &repo_path,
+            &resolved.model_id,
+            resolved.model,
+            target_url,
+            budget,
+            initial_vault.as_ref(),
+            &resolved.custom_prices,
         )
         .await?;
         eprintln!(
-            "live verify run #{run_id} | attempted: {} | executed_proofs: {} | skipped_static_only: {} | tokens: {} in / {} out (cache: {}r / {}w)",
+            "live verify run #{run_id} | attempted: {} of {} | executed_proofs: {} | skipped_static_only: {} | {}",
             lv.attempted,
+            lv.eligible,
             lv.executed_proofs,
             lv.skipped_static_only,
-            lv.usage.input_tokens,
-            lv.usage.output_tokens,
-            lv.usage.cache_read_tokens,
-            lv.usage.cache_write_tokens
+            usage_line(&lv.usage)
         );
         warn_failed_proofs(lv.attempted, &lv.failures);
     } else {
         let twin_cfg = args.proof.twin_config();
         let tv = verify_existing_run_twin(
-            &store, run_id, &repo_path, &model_id, model, &twin_cfg, budget,
+            &store,
+            run_id,
+            &repo_path,
+            &resolved.model_id,
+            resolved.model,
+            &twin_cfg,
+            budget,
         )
         .await?;
         eprintln!(
-            "digital twin run #{run_id} | attempted: {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | tokens: {} in / {} out (cache: {}r / {}w)",
+            "digital twin run #{run_id} | attempted: {} of {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | {}",
             tv.attempted,
+            tv.eligible,
             tv.executed_proofs,
             tv.blocked,
             tv.skipped_static_only,
-            tv.usage.input_tokens,
-            tv.usage.output_tokens,
-            tv.usage.cache_read_tokens,
-            tv.usage.cache_write_tokens
+            usage_line(&tv.usage)
         );
         warn_failed_proofs(tv.attempted, &tv.failures);
     }
-    args.output.print(&store, run_id)
+    args.output.print(&store, run_id)?;
+    args.output.check_gate(&list_findings(&store, run_id)?)
+}
+
+fn usage_line(u: &crate::investigation::TokenUsage) -> String {
+    format!(
+        "tokens: {} in / {} out (cache: {}r / {}w)",
+        u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens
+    )
+}
+
+fn open_replay_store(proof: &ProofArgs, data: DataArgs) -> Result<Store, String> {
+    let dir = data.path()?;
+    if proof.load_vault(&dir)?.is_some() {
+        eprintln!(
+            "note: replay uses sessions saved inside each proof; --auth-profile applies to review and verify."
+        );
+    }
+    Store::open(&dir)
+}
+
+fn print_twin_outcomes(
+    prefix: &str,
+    repro_label: &str,
+    findings: &[FindingRecord],
+    outcomes: &[crate::investigation::TwinReplayOutcome],
+) -> (usize, usize, usize) {
+    let (mut passed, mut fixed) = (0, 0);
+    for res in outcomes {
+        let label = if res.reproduced {
+            passed += 1;
+            repro_label
+        } else if res.verified_fixed {
+            fixed += 1;
+            "VERIFIED_FIXED"
+        } else {
+            "INCONCLUSIVE"
+        };
+        let fname = findings
+            .iter()
+            .find(|f| f.id == res.finding_id)
+            .map_or("finding", |f| f.name.as_str());
+        println!(
+            "{prefix} twin finding #{} [{}] ({fname}): {label} ({})",
+            res.finding_id, res.recipe, res.reason
+        );
+    }
+    (outcomes.len(), passed, fixed)
 }
 
 fn warn_failed_proofs(attempted: usize, failures: &[String]) {
@@ -663,64 +959,43 @@ fn warn_failed_proofs(attempted: usize, failures: &[String]) {
 async fn replay(args: ReplayArgs) -> Result<(), String> {
     let replay_id = args.run;
     let twin_cfg = args.proof.twin_config();
-    let live_url = args.proof.live_url()?;
-    let store = args.data.store()?;
+    let live_url = args.proof.target.admit()?;
+    let store = open_replay_store(&args.proof, args.data)?;
     let repo_path = args.source.path(&store, replay_id)?;
     let findings = list_findings(&store, replay_id)?;
-    let mut replayed = 0usize;
-    let mut passed = 0usize;
-    let mut fixed = 0usize;
-    let mut errors = 0usize;
+    let (mut replayed, mut passed, mut fixed, mut errors) = (0, 0, 0, 0);
     for f in &findings {
-        let (label, reason) =
-            match replay_http_proof(&store, f.id, live_url.as_ref(), &repo_path).await {
-                None => continue,
-                Some(Err(e)) => {
-                    errors += 1;
-                    ("ERROR", e)
-                }
-                Some(Ok(res)) => {
-                    replayed += 1;
-                    let label = if res.reproduced {
-                        passed += 1;
-                        "REPRODUCED"
-                    } else if res.verified_fixed {
-                        fixed += 1;
-                        "VERIFIED_FIXED"
-                    } else {
-                        "INCONCLUSIVE"
-                    };
-                    (label, res.reason)
-                }
-            };
+        let Some(outcome) = replay_http_proof(&store, f.id, live_url.as_ref(), &repo_path).await
+        else {
+            continue;
+        };
+        let (label, reason) = match outcome {
+            Err(e) => {
+                errors += 1;
+                ("ERROR", e)
+            }
+            Ok(res) => {
+                replayed += 1;
+                let label = if res.reproduced {
+                    passed += 1;
+                    "REPRODUCED"
+                } else if res.verified_fixed {
+                    fixed += 1;
+                    "VERIFIED_FIXED"
+                } else {
+                    "INCONCLUSIVE"
+                };
+                (label, res.reason)
+            }
+        };
         println!("replay finding #{} ({}): {label} ({reason})", f.id, f.name);
     }
     if args.proof.twin || live_url.is_none() {
         let outcomes = replay_run_twins(&store, replay_id, &repo_path, &twin_cfg).await?;
-        for res in outcomes {
-            replayed += 1;
-            if res.reproduced {
-                passed += 1;
-            } else if res.verified_fixed {
-                fixed += 1;
-            }
-            let fname = findings
-                .iter()
-                .find(|f| f.id == res.finding_id)
-                .map(|f| f.name.as_str())
-                .unwrap_or("finding");
-            let label = if res.reproduced {
-                "EXECUTED"
-            } else if res.verified_fixed {
-                "VERIFIED_FIXED"
-            } else {
-                "INCONCLUSIVE"
-            };
-            println!(
-                "replay twin finding #{} [{}] ({}): {} ({})",
-                res.finding_id, res.recipe, fname, label, res.reason
-            );
-        }
+        let (n, p, fx) = print_twin_outcomes("replay", "EXECUTED", &findings, &outcomes);
+        replayed += n;
+        passed += p;
+        fixed += fx;
     }
     println!(
         "replayed {replayed} saved proof(s): {passed} still vulnerable, {fixed} verified_fixed ($0 LLM cost)"
@@ -740,12 +1015,11 @@ async fn replay(args: ReplayArgs) -> Result<(), String> {
 async fn assert_fixed(args: ReplayArgs) -> Result<(), String> {
     let assert_id = args.run;
     let twin_cfg = args.proof.twin_config();
-    let live_url = args.proof.live_url()?;
-    let store = args.data.store()?;
+    let live_url = args.proof.target.admit()?;
+    let store = open_replay_store(&args.proof, args.data)?;
     let repo_path = args.source.path(&store, assert_id)?;
     let findings = list_findings(&store, assert_id)?;
-    let mut replayed = 0usize;
-    let mut fixed_count = 0usize;
+    let (mut replayed, mut fixed_count) = (0usize, 0usize);
     let run_twins = args.proof.twin || live_url.is_none();
     for f in &findings {
         let results =
@@ -769,26 +1043,10 @@ async fn assert_fixed(args: ReplayArgs) -> Result<(), String> {
     }
     if run_twins {
         let outcomes = assert_fixed_twins(&store, assert_id, &repo_path, &twin_cfg).await?;
-        for res in outcomes {
-            replayed += 1;
-            let label = if res.verified_fixed {
-                fixed_count += 1;
-                "VERIFIED_FIXED"
-            } else if res.reproduced {
-                "STILL_VULNERABLE"
-            } else {
-                "INCONCLUSIVE"
-            };
-            let fname = findings
-                .iter()
-                .find(|f| f.id == res.finding_id)
-                .map(|f| f.name.as_str())
-                .unwrap_or("finding");
-            println!(
-                "assert-fixed twin finding #{} [{}] ({}): {} ({})",
-                res.finding_id, res.recipe, fname, label, res.reason
-            );
-        }
+        let (n, _, fx) =
+            print_twin_outcomes("assert-fixed", "STILL_VULNERABLE", &findings, &outcomes);
+        replayed += n;
+        fixed_count += fx;
     }
     println!(
         "assert-fixed run #{assert_id}: {fixed_count}/{replayed} VERIFIED_FIXED ($0 LLM cost)"
@@ -811,11 +1069,8 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
     let data_dir = cli.data.path()?;
     cli.output.check()?;
     let budget = cli.limits.budget();
-    budget.validate(&[
-        &cli.model.model,
-        cli.planner_model.as_deref().unwrap_or(&cli.model.model),
-    ])?;
-    let live_url = cli.proof.live_url()?;
+    validate_cli_budget(&budget, &cli.model, cli.planner_model.as_deref())?;
+    let live_url = cli.proof.target.admit()?;
     let twin = cli.proof.twin.then(|| cli.proof.twin_config());
     let Some(repo) = cli.repo else {
         return Err("name the repository to review, for example `sekiwake ./my-app`".to_owned());
@@ -833,11 +1088,12 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
     }
 
     let threat_model = ThreatModelMode::parse(&cli.threat_model)?;
+    let initial_vault = cli.proof.load_vault(&data_dir)?;
 
     // Check provider key(s) before opening DB or starting any work.
-    let (provider, model) = build_live_model(&cli.model.model)?;
+    let resolved = resolve_cli_model(cli.model.model.as_deref(), cli.model.profile.as_deref())?;
     let planner_model = match cli.planner_model.as_deref() {
-        Some(pm) if pm.trim() != cli.model.model.trim() => Some(build_live_model(pm)?.1),
+        Some(pm) if pm.trim() != resolved.model_id.trim() => Some(build_live_model(pm)?.1),
         _ => None,
     };
 
@@ -851,8 +1107,36 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
         None
     };
 
+    let opts = ReviewOptions {
+        diff_scope,
+        initial_vault,
+        custom_prices: resolved.custom_prices,
+    };
     let store = Store::open(&data_dir)?;
     let goal = cli.goal.unwrap_or_else(|| default_goal(&repo));
+    let target_name = repo
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| repo.display().to_string());
+    let model_id = resolved.model_id.clone();
+    let live_origin = live_url.as_ref().map(|u| u.origin().to_owned());
+    let mut cfg = RunConfig {
+        repo_root: repo,
+        goal,
+        model_id: resolved.model_id,
+        provider_name: resolved.provider.as_str().to_owned(),
+        model: resolved.model,
+        planner_model,
+        threat_model,
+        enable_sweep: !cli.no_sweep,
+        enable_variant_analysis: !cli.no_variant_analysis,
+        max_parallel_workers: cli.workers,
+        limit_turns: cli.limits.limit,
+        budget,
+        live_url,
+        twin,
+        live: None,
+    };
     let use_tui =
         !cli.output.json && !cli.output.sarif && !cli.plain && std::io::stdout().is_terminal();
 
@@ -861,35 +1145,14 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
             status: "starting".to_owned(),
             ..Default::default()
         }));
-        let target_name = repo
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| repo.display().to_string());
-        let model_id = cli.model.model.clone();
-        let cfg = RunConfig {
-            repo_root: repo,
-            goal,
-            model_id: cli.model.model,
-            provider_name: provider.as_str().to_owned(),
-            model,
-            planner_model,
-            threat_model,
-            enable_sweep: !cli.no_sweep,
-            enable_variant_analysis: !cli.no_variant_analysis,
-            max_parallel_workers: cli.workers,
-            limit_turns: cli.limits.limit,
-            budget,
-            live_url: live_url.clone(),
-            twin: twin.clone(),
-            live: Some(live.clone()),
-        };
+        cfg.live = Some(live.clone());
         let run_store = store.clone();
         let review =
-            tokio::spawn(async move { run_review_with_diff(&run_store, cfg, diff_scope).await });
+            tokio::spawn(async move { run_review_with_options(&run_store, cfg, opts).await });
         let tui_live = live.clone();
         let ctx = BrowseContext {
             store: store.clone(),
-            url: live_url.as_ref().map(|u| u.origin().to_owned()),
+            url: live_origin,
         };
         let tui_res =
             tokio::task::spawn_blocking(move || run_tui(ctx, &target_name, &model_id, tui_live))
@@ -897,92 +1160,36 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
                 .map_err(|e| format!("tui task failed: {e}"));
         let closing = close_tui_run(&store, &live, review, &data_dir).await?;
         println!("{closing}");
-        return tui_res?;
+        tui_res??;
+        if let Some(run_id) = live.lock().ok().and_then(|s| s.run_id) {
+            cli.output.check_gate(&list_findings(&store, run_id)?)?;
+        }
+        return Ok(());
     }
 
-    let summary = run_until_ctrl_c(
-        &store,
-        RunConfig {
-            repo_root: repo,
-            goal,
-            model_id: cli.model.model,
-            provider_name: provider.as_str().to_owned(),
-            model,
-            planner_model,
-            threat_model,
-            enable_sweep: !cli.no_sweep,
-            enable_variant_analysis: !cli.no_variant_analysis,
-            max_parallel_workers: cli.workers,
-            limit_turns: cli.limits.limit,
-            budget,
-            live_url,
-            twin,
-            live: None,
-        },
-        diff_scope,
-    )
-    .await?;
+    let summary = run_until_ctrl_c_with_options(&store, cfg, opts).await?;
     print_warning(&summary);
 
     if !summary.skipped.is_empty() {
         eprintln!("not reviewed: {}", summary.skipped.join("; "));
     }
-    if cli.output.sarif {
-        eprintln!(
-            "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
-            summary.run_id,
-            summary.indexed_files,
-            summary.coverage,
-            summary.findings.len(),
-            summary.usage.input_tokens,
-            summary.usage.output_tokens,
-            summary.usage.cache_read_tokens,
-            summary.usage.cache_write_tokens,
-            summary.spend,
-            summary.stop_reason
-        );
-        let detailed = list_findings_detailed(&store, summary.run_id)?;
-        let sarif = to_sarif_json(&store, summary.run_id, &detailed);
-        let text = serde_json::to_string_pretty(&sarif)
-            .map_err(|e| format!("cannot serialize SARIF findings: {e}"))?;
-        println!("{text}");
-        return Ok(());
-    }
-
-    if cli.output.json {
-        eprintln!(
-            "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
-            summary.run_id,
-            summary.indexed_files,
-            summary.coverage,
-            summary.findings.len(),
-            summary.usage.input_tokens,
-            summary.usage.output_tokens,
-            summary.usage.cache_read_tokens,
-            summary.usage.cache_write_tokens,
-            summary.spend,
-            summary.stop_reason
-        );
-        let judge_rows = to_judge_findings_with_store(&store, &summary.findings);
-        let text = serde_json::to_string_pretty(&judge_rows)
-            .map_err(|e| format!("cannot serialize findings: {e}"))?;
-        println!("{text}");
-        return Ok(());
-    }
-
-    println!(
-        "run #{} | files: {} | {} | findings: {} | tokens: {} in / {} out (cache: {}r / {}w) | {} | stop: {}",
+    let line = format!(
+        "run #{} | files: {} | {} | findings: {} | {} | {} | stop: {}",
         summary.run_id,
         summary.indexed_files,
         summary.coverage,
         summary.findings.len(),
-        summary.usage.input_tokens,
-        summary.usage.output_tokens,
-        summary.usage.cache_read_tokens,
-        summary.usage.cache_write_tokens,
+        usage_line(&summary.usage),
         summary.spend,
         summary.stop_reason
     );
+    if cli.output.sarif || cli.output.json {
+        eprintln!("{line}");
+        cli.output.print(&store, summary.run_id)?;
+        return cli.output.check_gate(&summary.findings);
+    }
+
+    println!("{line}");
     let detailed = list_findings_detailed(&store, summary.run_id)?;
     for f in &detailed {
         println!(
@@ -1000,7 +1207,7 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
             f.summary
         );
     }
-    Ok(())
+    cli.output.check_gate(&summary.findings)
 }
 
 /// Runs a review without a live view. Ctrl-C ends the run now: dropping the review settles
@@ -1010,8 +1217,20 @@ pub async fn run_until_ctrl_c(
     cfg: RunConfig,
     diff_scope: Option<Vec<String>>,
 ) -> Result<RunSummary, String> {
+    let opts = ReviewOptions {
+        diff_scope,
+        ..Default::default()
+    };
+    run_until_ctrl_c_with_options(store, cfg, opts).await
+}
+
+async fn run_until_ctrl_c_with_options(
+    store: &Store,
+    cfg: RunConfig,
+    opts: ReviewOptions,
+) -> Result<RunSummary, String> {
     tokio::select! {
-        res = run_review_with_diff(store, cfg, diff_scope) => res,
+        res = run_review_with_options(store, cfg, opts) => res,
         Ok(()) = tokio::signal::ctrl_c() => Err(
             "stopped by Ctrl-C. Findings recorded so far are kept; open them with `sekiwake open`".to_owned(),
         ),
@@ -1115,39 +1334,62 @@ fn env_key_present(name: &str) -> bool {
 /// Formats the zero-key `sekiwake check` environment readiness report.
 /// Reports ONLY `set`/`unset` for API keys (never key values).
 pub fn format_environment_check() -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "sekiwake {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out);
-
-    let anth_set = env_key_present("ANTHROPIC_API_KEY");
-    let oai_set = env_key_present("OPENAI_API_KEY");
-    let _ = writeln!(out, "Provider API keys:");
-    let _ = writeln!(
-        out,
-        "  ANTHROPIC_API_KEY: {}",
-        if anth_set { "set" } else { "unset" }
+    let mut out = format!("sekiwake {}\n\n", env!("CARGO_PKG_VERSION"));
+    let (anth_set, oai_set) = (
+        env_key_present("ANTHROPIC_API_KEY"),
+        env_key_present("OPENAI_API_KEY"),
     );
-    let _ = writeln!(
+    let yn = |b| if b { "set" } else { "unset" };
+    let _ = write!(
         out,
-        "  OPENAI_API_KEY:    {}",
-        if oai_set { "set" } else { "unset" }
+        "Provider API keys:\n  ANTHROPIC_API_KEY: {}\n  OPENAI_API_KEY:    {}\n\nOffline Digital Twin images (local Docker):\n",
+        yn(anth_set),
+        yn(oai_set)
     );
-    let _ = writeln!(out);
-
-    let _ = writeln!(out, "Offline Digital Twin images (local Docker):");
-    for img in [
-        DEFAULT_TWIN_C_IMAGE,
-        DEFAULT_TWIN_FOUNDRY_IMAGE,
-        DEFAULT_TWIN_NODE_IMAGE,
+    for (img, local) in [
+        (DEFAULT_TWIN_C_IMAGE, LOCAL_TWIN_C_IMAGE),
+        (DEFAULT_TWIN_FOUNDRY_IMAGE, LOCAL_TWIN_FOUNDRY_IMAGE),
+        (DEFAULT_TWIN_NODE_IMAGE, ""),
     ] {
-        let status = if has_local_image(img) {
-            "available"
-        } else {
-            "not found"
+        let resolved = resolve_twin_image(img, local);
+        let status = match (has_local_image(img), resolved != img) {
+            (true, _) => "available".to_owned(),
+            (false, true) => format!("using local fallback {resolved}"),
+            (false, false) => "not found".to_owned(),
         };
         let _ = writeln!(out, "  {img}: {status}");
     }
     let _ = writeln!(out);
+
+    let mut any_profile_ready = false;
+    match load_config(None) {
+        Ok(cfg) if !cfg.profiles.is_empty() => {
+            let _ = writeln!(out, "Model profiles:");
+            for st in profile_health_summary(&cfg) {
+                any_profile_ready |= st.ready;
+                let (n, p, m, note) = (&st.name, &st.provider, &st.model, &st.note);
+                let def = if st.is_default { " (default)" } else { "" };
+                let _ = write!(out, "  {n}{def}: {p}/{m} ({note})");
+                if !st.fallback.is_empty() {
+                    let _ = write!(out, " [fallback: {}]", st.fallback.join(", "));
+                }
+                let _ = writeln!(out);
+            }
+            let _ = writeln!(out);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let _ = write!(out, "Model profiles:\n  config error: {err}\n\n");
+        }
+    }
+
+    if let Ok(dir) = default_data_dir()
+        && let Ok(aps) = list_auth_profiles(&dir)
+        && !aps.is_empty()
+    {
+        let names = aps.join(", ");
+        let _ = write!(out, "Saved auth profiles: {} ({names})\n\n", aps.len());
+    }
 
     let _ = writeln!(out, "Optional static analyzers:");
     match detect_codeql() {
@@ -1167,7 +1409,7 @@ pub fn format_environment_check() -> String {
         }
     }
 
-    if !anth_set && !oai_set {
+    if !anth_set && !oai_set && !any_profile_ready {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
