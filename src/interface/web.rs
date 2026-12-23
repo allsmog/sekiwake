@@ -959,7 +959,7 @@ fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
                             created_at
                      FROM exploration_nodes
                      WHERE run_id = ?1 AND kind = 'fact'
-                     ORDER BY id DESC LIMIT 200",
+                     ORDER BY state = 'dismissed', id DESC LIMIT 200",
                 )
                 .map_err(|e| format!("query facts failed: {e}"))?;
             let rows = st

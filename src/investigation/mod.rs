@@ -652,7 +652,7 @@ async fn review(
                     );
                 });
                 if !sw.candidates.is_empty() && wait_if_paused(&cfg.live, None).await {
-                    match verify_candidates(
+                    verify_candidates(
                         store,
                         &cfg.repo_root,
                         worker_model.clone(),
@@ -667,13 +667,7 @@ async fn review(
                         max_workers,
                         "sweep",
                     )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(err) => {
-                            log_step_error(store, run_id, goal_node_id, "verification", &err);
-                        }
-                    }
+                    .await;
                 }
             }
             Err(err) => log_step_error(store, run_id, goal_node_id, "sweep", &err),

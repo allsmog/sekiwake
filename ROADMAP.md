@@ -62,6 +62,18 @@ matched two more files on average, but the ranges overlap, so four runs cannot s
 do not show that it finds less. It read 51 to 69 of 283 code files in full, which
 is the first thing to improve.
 
+#### One call for each group of suspects, 2026-12-23
+
+472 suspects from three Juice Shop sweeps. Blind graders marked 201 as real. The
+model was `gemini-helium-low` through a local bridge, not the default one. Costs
+are estimates at Claude Haiku 5.5 prices with prompt caching, which the default
+model uses, and without it in brackets.
+
+| Checks | Real ones kept | Others let through | Cost for 157 suspects |
+|---|---|---|---|
+| `6094f0e`: an agent with tools for every 4 suspects | 81% | 51% | $0.14 ($0.20) |
+| `6094f0e` with one call for up to 8 suspects and their code | 85% | 48% | $0.04 ($0.04) |
+
 ### Multi-Domain Offline Digital Twin (`--twin-run`)
 
 Sandboxed `--network none --read-only --cap-drop ALL --user 65534:65534`,

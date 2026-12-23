@@ -11,6 +11,10 @@ Each release gets an entry a user can read: what changed for them and why.
 - **An answer that cannot be read is reported.** The missing-guard comparison and the
   search for related findings took such an answer for "nothing found". Now the run
   says so and ends as incomplete.
+- **Checking a suspected bug costs a third to a bit more than half of what it did.** One
+  model call gets up to eight suspects with their code. On Juice Shop this keeps as many
+  real bugs and lets no more wrong ones through. Up to 200 suspects of the sweep are
+  checked, up from 40, and `sekiwake ui` shows why a check ruled one out.
 
 ## v0.4.0
 

@@ -616,9 +616,9 @@ async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
     // 1. Planner round 1 tries to finish with no work and is refused, so a fallback worker runs
     //    (it reads nothing). Round 2 may finish -> both files remain unread.
     // 2. Sweep single-shot extract emits 1 candidate on src/a.js:2.
-    // 3. Fresh Verifier confirms src/a.js:2 via record_finding.
+    // 3. A fresh check confirms src/a.js:2.
     // 4. Variant analysis emits ast-grep pattern `eval($X)` (js), Rust finds src/b.js:2!
-    // 5. Fresh Verifier confirms src/b.js:2 via record_finding.
+    // 5. A fresh check confirms src/b.js:2.
     let model = fake_model([
         MockTurn::content([ContentBlock::from(ToolUseBlock::new(
             "finish_review",
@@ -637,41 +637,11 @@ async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
         MockTurn::content([
             r#"{"handlers":[{"file":"src/a.js","name":"a","inputs":"req.query.x","guards":"none","sinks":"eval","state":"none"}],"candidates":[{"vuln_class":"code_injection","name":"eval of req.query.x","severity":"critical","file_path":"src/a.js","line_start":2,"line_end":2,"summary":"req.query.x flows to eval()","guard_gap":"no allowlist"}]}"#,
         ]),
-        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
-            "record_finding",
-            "v1",
-            json!({
-                "vuln_class": "code_injection",
-                "name": "eval of req.query.x",
-                "severity": "critical",
-                "file_path": "src/a.js",
-                "line_start": 2,
-                "line_end": 2,
-                "counterevidence": "Checked src/a.js; no validation before eval().",
-                "summary": "req.query.x passed straight to eval()",
-                "report_md": "Unvalidated req.query.x reaches eval()."
-            }),
-        ))]),
-        MockTurn::content(["Verified src/a.js."]),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
         MockTurn::content([
             r#"{"patterns":[{"lang":"js","pattern":"eval($X)","path_prefix":"src/","vuln_class":"code_injection","rationale":"Direct eval of untrusted input"}]}"#,
         ]),
-        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
-            "record_finding",
-            "v2",
-            json!({
-                "vuln_class": "code_injection",
-                "name": "eval of req.query.y",
-                "severity": "critical",
-                "file_path": "src/b.js",
-                "line_start": 2,
-                "line_end": 2,
-                "counterevidence": "Checked src/b.js; no validation before eval().",
-                "summary": "req.query.y passed straight to eval()",
-                "report_md": "Unvalidated req.query.y reaches eval()."
-            }),
-        ))]),
-        MockTurn::content(["Verified variant src/b.js."]),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
     ]);
 
     let store = Store::open(&data).unwrap();
@@ -706,6 +676,10 @@ async fn sweep_and_variant_analysis_extract_and_verify_candidates() {
         .collect();
     assert!(paths.contains(&"src/a.js"));
     assert!(paths.contains(&"src/b.js"));
+    let variant = &summary.findings[1];
+    assert_eq!(variant.name, "Direct eval of untrusted input");
+    let same = "Same pattern as a confirmed finding: eval(req.query.y)";
+    assert_eq!(variant.summary, same);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1686,7 +1660,8 @@ async fn workbench_web_ui_api_serves_evidence_triage_graph_and_offline_btw() {
             conn.execute(
                 "INSERT INTO exploration_nodes(run_id, kind, state, owner, payload)
                  VALUES (?1, 'fact', 'confirmed', 'w1',
-                         '{\"summary\":\"No auth rate limit on login\",\"file_path\":\"routes/login.ts\",\"guard_verified\":false,\"untested_dimensions\":\"bruteforce\"}')",
+                         '{\"summary\":\"No auth rate limit on login\",\"file_path\":\"routes/login.ts\",\"guard_verified\":false,\"untested_dimensions\":\"bruteforce\"}'),
+                        (?1, 'fact', 'dismissed', 'verify-sweep-1', '{\"summary\":\"eval (line 2): a constant\"}')",
                 [rid],
             )
             .unwrap();
@@ -1775,7 +1750,8 @@ async fn workbench_web_ui_api_serves_evidence_triage_graph_and_offline_btw() {
     assert_eq!(gr_resp.status, 200);
     let gr: serde_json::Value = serde_json::from_str(&gr_resp.body).unwrap();
     assert_eq!(gr["intents"].as_array().unwrap().len(), 1);
-    assert_eq!(gr["facts"].as_array().unwrap().len(), 1);
+    assert_eq!(gr["facts"].as_array().unwrap().len(), 2);
+    // Facts of the workers come before what a check ruled out later.
     assert_eq!(
         gr["facts"][0]["untested_dimensions"].as_str(),
         Some("bruteforce")
@@ -5621,16 +5597,9 @@ fn finish_turns() -> Vec<MockTurn> {
     turns
 }
 
-fn eval_finding(file: &str, line: u32) -> (&'static str, serde_json::Value) {
-    (
-        "record_finding",
-        json!({
-            "vuln_class": "code_injection", "name": "eval of query input", "severity": "critical",
-            "file_path": file, "line_start": line, "line_end": line,
-            "counterevidence": "Checked the handler; no validation before eval().",
-            "summary": "query input reaches eval()", "report_md": "Query input reaches eval()."
-        }),
-    )
+/// The reply of a check: one entry per candidate, numbered from 1.
+fn verdicts(checks: impl IntoIterator<Item = serde_json::Value>) -> String {
+    json!({"checks": checks.into_iter().collect::<Vec<_>>()}).to_string()
 }
 
 fn eval_candidate(file: &str, line: usize) -> serde_json::Value {
@@ -5697,8 +5666,7 @@ async fn partly_read_file_keeps_unread_lines_uncovered_and_the_sweep_reads_them(
         MockTurn::text(
             json!({"handlers": [], "candidates": [eval_candidate("src/big.js", 500)]}).to_string(),
         ),
-        tools_turn([eval_finding("src/big.js", 500)]),
-        MockTurn::text("Verified."),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
     ]);
     let model = fake_model(turns);
     let mut cfg = coverage_config(&repo, model.clone());
@@ -5789,6 +5757,192 @@ async fn refused_reads_and_gaps_are_not_reported_as_read() {
 }
 
 #[tokio::test]
+async fn a_check_reads_the_code_around_each_candidate() {
+    let root = temp_dir("check-context");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let filler = |lines: usize| "let x = 1;\n".repeat(lines);
+    let handler = |name: &str, lines: usize| {
+        let body = "  res.json(db.find(req.params.id));";
+        format!(
+            "function {name}(req, res) {{\n{}{body}\n}}\n",
+            filler(lines)
+        )
+    };
+    // A short file is shown whole, and a long suspect line is not cut.
+    let wide = format!("db.query('{}' + q);\n", "col, ".repeat(100));
+    let short = format!("{}{wide}{}// last\n", handler("show", 0), filler(95));
+    fs::write(repo.join("src/a.js"), short).unwrap();
+    fs::write(repo.join("src/bill.js"), handler("render", 0)).unwrap();
+    // Too long to show whole. The function starts more than 40 lines before the candidate.
+    let long = format!(
+        "// long\n{}{}{wide}{wide}{}",
+        filler(2999),
+        handler("late", 60),
+        filler(3000)
+    );
+    fs::write(repo.join("src/long.js"), long).unwrap();
+
+    let mut turns = finish_turns();
+    let candidates = [
+        ("src/a.js", 4),
+        ("src/a.js", 2),
+        ("src/bill.js", 2),
+        ("src/long.js", 3062),
+        ("src/long.js", 3065),
+    ];
+    let candidates = candidates.map(|(file, line)| eval_candidate(file, line));
+    turns.push(MockTurn::text(
+        json!({"handlers": [], "candidates": candidates}).to_string(),
+    ));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 20));
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let store = Store::open(&root.join("data")).unwrap();
+    run_review(&store, cfg).await.unwrap();
+
+    let requests = model.requests();
+    let check = requests.last().unwrap().messages[0].text();
+    for shown in [
+        "\n2:   res.json(db.find(req.params.id));",
+        "col, ' + q);\n",
+        "\n100: // last",
+        "\n1: // long\n",
+        "\n3001: function late(req, res) {",
+        "\n3062:   res.json(db.find(req.params.id));",
+        "\n3064: db.query('col, ",
+        " [line cut]\n",
+        "\n3100: let x",
+        "3. [sweep high code_injection] eval at src/bill.js:2-2",
+    ] {
+        assert!(check.contains(shown), "{shown} is missing in:\n{check}");
+    }
+    assert!(!check.contains("\n2900: let x"), "far lines are left out");
+    let uncut = check.matches("col, ' + q);\n").count();
+    assert_eq!(uncut, 2, "a suspect line is whole in a long file too");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_check_keeps_real_candidates_and_the_reason_for_each_other_one() {
+    let root = temp_dir("check-save");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let body: String = (0..17)
+        .map(|i| format!("function f{i}(q) {{\n  eval(q);\n}}\n"))
+        .collect();
+    fs::write(repo.join("src/a.js"), body).unwrap();
+    let candidates: Vec<_> = (0..17)
+        .map(|i| eval_candidate("src/a.js", 3 * i + 2))
+        .collect();
+    let mut turns = finish_turns();
+    turns.extend([
+        MockTurn::text(json!({"handlers": [], "candidates": candidates}).to_string()),
+        // The first check answers 7 of its 8 candidates, in a loose form. The second one
+        // answers none, and the third one its only candidate.
+        MockTurn::text(format!("My answers: {}", json!([
+            {"id": 1, "real": true, "severity": "low", "trace": "q reaches eval", "report": "Input runs as code."},
+            {"id": "2", "real": "true", "severity": "critical", "same_as": "1"},
+            {"id": 3, "real": false, "trace": "q is a constant"},
+            {"id": 4, "real": true, "severity": null, "trace": null, "same_as": 3},
+            {"id": 4, "real": false},
+            {"id": 5, "real": false, "severity": null, "report": null},
+            {"id": 6, "real": false},
+            {"id": 7, "real": "False"},
+        ]))),
+        MockTurn::text(verdicts([])),
+        MockTurn::text(r#"My answer: [{"id": 1, "real": false, "trace": "q is fixed"}]"#),
+    ]);
+    let store = Store::open(&root.join("data")).unwrap();
+    let mut cfg = coverage_config(&repo, fake_model(turns));
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 300;
+    let summary = run_review(&store, cfg).await.unwrap();
+
+    let found: Vec<_> = summary
+        .findings
+        .iter()
+        .map(|f| (f.line_start, f.severity.as_str()))
+        .collect();
+    assert_eq!(found, [(2, "critical"), (11, "high")]);
+    let finding = summary.findings.iter().find(|f| f.line_start == 2).unwrap();
+    assert_eq!(finding.counterevidence, "q reaches eval");
+    assert_eq!(finding.report_md, "Input runs as code.");
+    let places = "input reaches eval The same flaw also shows at src/a.js:5";
+    assert_eq!(finding.summary, places);
+    let facts = "SELECT COUNT(*) FROM exploration_nodes
+                 WHERE run_id = ?1 AND kind = 'fact' AND state = 'dismissed'";
+    assert_eq!(count_rows(&store, facts, summary.run_id), 5);
+    for reason in [
+        "eval (line 8): q is a constant",
+        "eval (line 50): q is fixed",
+    ] {
+        let stored = format!("{facts} AND payload LIKE '%{reason}%'");
+        assert_eq!(count_rows(&store, &stored, summary.run_id), 1);
+    }
+    let line = "SELECT COUNT(*) FROM activity
+                WHERE run_id = ?1 AND detail = '3 of 8 are real, 2 new finding(s)'";
+    assert_eq!(count_rows(&store, line, summary.run_id), 1);
+    let summary = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        summary["skipped"],
+        json!(["9 candidate(s) from the sweep pass that the check gave no answer for"])
+    );
+    let warning = summary["warning"].as_str().unwrap();
+    assert!(warning.contains("1 of 4 checks failed"), "{warning}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_small_limit_goes_to_the_most_severe_candidates() {
+    let root = temp_dir("small-limit");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 0..150 {
+        let body = format!("function f{i}(q) {{\n  return eval(q);\n}}\n");
+        fs::write(repo.join(format!("src/f{i}.js")), body).unwrap();
+    }
+    // More checks than the limit has turns left for. The critical candidate is in the last file.
+    let mut candidates: Vec<_> = (0..150)
+        .flat_map(|i| [1, 2].map(|line| eval_candidate(&format!("src/f{i}.js"), line)))
+        .collect();
+    candidates.truncate(200);
+    candidates.push(eval_candidate("src/f99.js", 3));
+    candidates.last_mut().unwrap()["severity"] = json!("critical");
+    let mut turns = finish_turns();
+    turns.push(MockTurn::text(
+        json!({"handlers": [], "candidates": candidates}).to_string(),
+    ));
+    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 9));
+    let first = json!({"id": 1, "real": false, "trace": "q is a constant"});
+    turns.extend(std::iter::repeat_n(MockTurn::text(verdicts([first])), 25));
+    let model = fake_model(turns);
+    let mut cfg = coverage_config(&repo, model.clone());
+    cfg.enable_sweep = true;
+    cfg.limit_turns = 40;
+    let store = Store::open(&root.join("data")).unwrap();
+    let summary = run_review(&store, cfg).await.unwrap();
+
+    // Planning took 5 turns and the sweep 10, so the next request is the first check.
+    let requests = model.requests();
+    let texts: Vec<_> = requests.iter().map(|r| r.messages[0].text()).collect();
+    let sweep = |t: &&String| t.contains("Extract handlers");
+    assert_eq!(texts.iter().filter(sweep).count(), 10);
+    assert!(texts[15].contains("src/f99.js:3-3"), "{}", texts[15]);
+    let warning = summary.warning.unwrap();
+    assert!(
+        warning.contains("planned checks never started"),
+        "{warning}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn work_dropped_by_a_cap_is_stored_and_reported() {
     let root = temp_dir("skipped-work");
     let repo = root.join("repo");
@@ -5801,14 +5955,17 @@ async fn work_dropped_by_a_cap_is_stored_and_reported() {
         .unwrap();
     }
     fs::write(repo.join("src/huge.js"), "let a = 1;\n".repeat(50_000)).unwrap();
-    let candidates: Vec<_> = (0..44)
-        .map(|i| eval_candidate(&format!("src/f{i}.js"), 2))
+    let candidates: Vec<_> = (0..204)
+        .map(|i| eval_candidate(&format!("src/f{}.js", i % 50), i / 50 + 1))
         .collect();
     let mut turns = finish_turns();
     turns.push(MockTurn::text(
         json!({"handlers": [], "candidates": candidates}).to_string(),
     ));
-    turns.extend(std::iter::repeat_n(MockTurn::text(EMPTY_EXTRACT), 25));
+    // The answer to every other sweep request and to every check.
+    let ruled_out = (1..=8).map(|id| json!({"id": id, "real": false, "trace": "q is a constant"}));
+    let ruled_out = MockTurn::text(verdicts(ruled_out));
+    turns.extend(std::iter::repeat_n(ruled_out, 90));
     let store = Store::open(&root.join("data")).unwrap();
     let mut cfg = coverage_config(&repo, fake_model(turns));
     cfg.enable_sweep = true;
@@ -5899,13 +6056,11 @@ async fn diff_scope_limits_sweep_and_variants_to_changed_files_and_neighbors() {
             json!({"handlers": [], "candidates": [eval_candidate("src/changed.js", 2)]})
                 .to_string(),
         ),
-        tools_turn([eval_finding("src/changed.js", 2)]),
-        MockTurn::text("Verified."),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
         MockTurn::text(
             r#"{"patterns":[{"lang":"js","pattern":"eval($X)","vuln_class":"code_injection","rationale":"eval"}]}"#,
         ),
-        tools_turn([eval_finding("src/other.js", 2)]),
-        MockTurn::text("Verified."),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
     ]);
     let store = Store::open(&root.join("data")).unwrap();
     let model = fake_model(turns);
@@ -6013,7 +6168,7 @@ async fn repo_reads_and_findings_stay_inside_the_index() {
         MockTurn::content(["Done."]),
     ]);
     let store = Store::open(&root.join("data")).unwrap();
-    let summary = run_review(&store, secrets_run_config(repo, model.clone()))
+    let summary = run_review(&store, secrets_run_config(repo.clone(), model.clone()))
         .await
         .unwrap();
 
@@ -6027,6 +6182,24 @@ async fn repo_reads_and_findings_stay_inside_the_index() {
     assert!(sent.contains("committed-canary"));
     let paths: Vec<_> = summary.findings.iter().map(|f| &f.file_path).collect();
     assert_eq!(paths, ["app.js"]);
+
+    // A sweep reply cannot bring a file outside the index into a check either.
+    let mut turns = intent_turns("app.js").to_vec();
+    let candidates = [eval_candidate(".env", 1), eval_candidate("app.js", 2)];
+    turns.extend([
+        MockTurn::text("Nothing found."),
+        MockTurn::text(json!({"handlers": [], "candidates": candidates}).to_string()),
+        MockTurn::text(verdicts([json!({"id": 1, "real": false})])),
+    ]);
+    let model = fake_model(turns);
+    let mut cfg = secrets_run_config(repo, model.clone());
+    cfg.enable_sweep = true;
+    let store = Store::open(&root.join("other-data")).unwrap();
+    let summary = run_review(&store, cfg).await.unwrap();
+    assert!(!format!("{:?}", model.requests()).contains("unindexed-canary"));
+    let skipped = serde_json::to_value(&summary).unwrap()["skipped"].to_string();
+    let left_out = "1 candidate(s) from the sweep pass in files that were not indexed or are gone";
+    assert!(skipped.contains(left_out), "{skipped}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -6325,18 +6498,6 @@ async fn repo_text_is_framed_and_repo_rules_cannot_hide_findings_quietly() {
         "function a(r) {\n  return eval(r.query.x); // snippet-canary\n}\n",
     )
     .unwrap();
-    let finding = |id: &str| {
-        call(
-            "record_finding",
-            id,
-            json!({
-                "vuln_class": "code_injection", "name": "eval", "severity": "critical",
-                "file_path": "hostile-dir/a.js", "line_start": 2, "line_end": 2,
-                "counterevidence": "No validation.", "summary": "summary-canary",
-                "report_md": "eval"
-            }),
-        )
-    };
     let model = fake_model([
         MockTurn::content([call(
             "save_threat_model",
@@ -6352,10 +6513,9 @@ async fn repo_text_is_framed_and_repo_rules_cannot_hide_findings_quietly() {
         MockTurn::content(["Dispatched."]),
         MockTurn::content(["Nothing found."]),
         MockTurn::content([
-            r#"{"handlers":[],"candidates":[{"vuln_class":"code_injection","name":"candidate-canary","severity":"critical","file_path":"hostile-dir/a.js","line_start":2,"line_end":2,"summary":"eval","guard_gap":"none"}]}"#,
+            r#"{"handlers":[],"candidates":[{"vuln_class":"code_injection","name":"candidate-canary","severity":"critical","file_path":"hostile-dir/a.js","line_start":2,"line_end":2,"summary":"summary-canary","guard_gap":"none"}]}"#,
         ]),
-        MockTurn::content([finding("v1")]),
-        MockTurn::content(["Verified."]),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
         MockTurn::content([r#"{"patterns":[]}"#]),
     ]);
     let mut cfg = secrets_run_config(repo, model.clone());
@@ -6367,7 +6527,7 @@ async fn repo_text_is_framed_and_repo_rules_cannot_hide_findings_quietly() {
     assert_eq!(summary.findings.len(), 1);
 
     let requests = model.requests();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 8);
     let canaries =
         ["snippet", "summary", "digest", "candidate", "rules"].map(|c| c.to_owned() + "-canary");
     for (i, req) in requests.iter().enumerate() {
@@ -6393,7 +6553,7 @@ async fn repo_text_is_framed_and_repo_rules_cannot_hide_findings_quietly() {
             assert!(!outside.contains(canary), "request {i}: {canary} unframed");
         }
     }
-    let variant = &requests[8];
+    let variant = &requests[7];
     assert!(variant.messages[0].text().contains("snippet-canary"));
     assert!(!format!("{:?}", variant.system_prompt).contains("sequelize"));
 
@@ -8457,16 +8617,7 @@ async fn paths_and_titles_from_the_repository_stay_inside_the_frame() {
         MockTurn::content(["Prose."]),
         MockTurn::content(["Nothing."]),
         MockTurn::content([candidate.to_string().as_str()]),
-        MockTurn::content([call(
-            "record_finding",
-            "v1",
-            json!({
-                "vuln_class": "code_injection", "name": title, "severity": "high",
-                "file_path": file, "line_start": 1, "line_end": 1, "counterevidence": "None.",
-                "summary": "eval", "report_md": "eval"
-            }),
-        )]),
-        MockTurn::content(["Verified."]),
+        MockTurn::text(verdicts([json!({"id": 1, "real": true})])),
         MockTurn::content(["Not provable."]),
     ]);
     let mut cfg = secrets_run_config(repo, model.clone());
@@ -8477,7 +8628,7 @@ async fn paths_and_titles_from_the_repository_stay_inside_the_frame() {
     let summary = run_review(&store, cfg).await.unwrap();
     assert_eq!(summary.findings.len(), 1);
     let requests = model.requests();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 6);
     for (i, req) in requests.iter().enumerate() {
         let prompt = req.messages[0].text();
         assert!(
@@ -8485,7 +8636,7 @@ async fn paths_and_titles_from_the_repository_stay_inside_the_frame() {
             "request {i}: {prompt}"
         );
     }
-    assert!(requests[6].messages[0].text().contains("escape-canary"));
+    assert!(requests[5].messages[0].text().contains("escape-canary"));
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -126,12 +126,11 @@ async fn push_live_steering_reaches_planner_prompt_unframed_and_drains_queue() {
             }),
         ))]),
         MockTurn::text("Dispatched."),
-        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
-            "read_file",
-            "w1",
-            json!({"file_path": "src/auth.js", "line_start": 1, "line_end": 5}),
-        ))]),
         MockTurn::text("Done."),
+        MockTurn::text(
+            r#"{"candidates":[{"vuln_class":"sqli","name":"SQL","file_path":"src/auth.js"}]}"#,
+        ),
+        MockTurn::text(r#"{"checks":[{"id":1,"real":false}]}"#),
     ]);
     let spy = model.clone();
 
@@ -146,7 +145,7 @@ async fn push_live_steering_reaches_planner_prompt_unframed_and_drains_queue() {
             model,
             planner_model: None,
             threat_model: ThreatModelMode::None,
-            enable_sweep: false,
+            enable_sweep: true,
             enable_variant_analysis: false,
             max_parallel_workers: 1,
             limit_turns: 16,
@@ -176,6 +175,9 @@ async fn push_live_steering_reaches_planner_prompt_unframed_and_drains_queue() {
             "operator steering must appear above untrusted_data framing"
         );
     }
+    let check = request_text(reqs.last().unwrap());
+    let note = "Operator guidance:\n- Prioritize auth bypass in src/auth.js first";
+    assert!(check.contains(note), "{check}");
     assert!(
         take_pending_steering(&Some(live.clone())).is_empty(),
         "pending_steering queue must be drained by planner"
@@ -375,6 +377,67 @@ async fn cancel_live_run_stops_cleanly_and_preserves_saved_findings() {
     assert!(live.lock().unwrap().done);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Reviews small files one request at a time and stops the run at the request after `sweep`.
+/// Returns how many requests went out.
+async fn review_until_stop(tag: &str, files: usize, sweep: Vec<MockTurn>) -> usize {
+    let root = temp_dir(tag);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for i in 0..files {
+        let body = format!("eval(req.query.q{i});\n");
+        fs::write(repo.join(format!("src/f{i}.js")), body).unwrap();
+    }
+    let live: LiveHandle = Arc::new(Mutex::new(LiveState::default()));
+    let stopped = live.clone();
+    let intent = json!({"summary": "Audit", "scope_paths": "src/f0.js", "rationale": "r"});
+    let intent = ContentBlock::from(ToolUseBlock::new("add_intent", "p1", intent));
+    let mut turns = vec![
+        MockTurn::content([intent]),
+        MockTurn::text("Planned."),
+        MockTurn::text("Nothing found."),
+    ];
+    turns.extend(sweep);
+    turns.push(MockTurn::error(move || {
+        cancel_live_run(&stopped);
+        strands::Error::other("connection closed")
+    }));
+    turns.extend([MockTurn::text("{}"), MockTurn::text("{}")]);
+    let model = fake_model(turns);
+    let store = Store::open(&root.join("data")).unwrap();
+    let review = RunConfig {
+        repo_root: repo,
+        goal: "Stop in the middle".to_owned(),
+        model_id: "claude-haiku-5-5".to_owned(),
+        provider_name: "anthropic".to_owned(),
+        model: model.clone(),
+        planner_model: None,
+        threat_model: ThreatModelMode::None,
+        enable_sweep: true,
+        enable_variant_analysis: false,
+        max_parallel_workers: 1,
+        limit_turns: 16,
+        budget: RunBudget::default(),
+        live_url: None,
+        twin: None,
+        live: Some(live),
+    };
+    let summary = run_review(&store, review).await.unwrap();
+    assert_eq!(summary.stop_reason, "stopped_by_user");
+    let _ = fs::remove_dir_all(&root);
+    model.requests().len()
+}
+
+#[tokio::test]
+async fn a_stop_during_the_checks_keeps_the_others_back() {
+    let candidates: Vec<_> = (0..9)
+        .map(|i| json!({"vuln_class": "x", "name": "eval", "file_path": format!("src/f{i}.js")}))
+        .collect();
+    let found = MockTurn::text(json!({"candidates": candidates}).to_string());
+    // Three requests before the sweep, two for its nine files, and the first of two checks.
+    let sweep = vec![found, MockTurn::text("{}")];
+    assert_eq!(review_until_stop("check-stop", 9, sweep).await, 6);
 }
 
 #[tokio::test]
