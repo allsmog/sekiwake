@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::platform::Store;
-use crate::surface::symbols::is_code_file;
+use crate::surface::symbols::{SymbolIndex, is_code_file};
 use crate::surface::{AssetObservation, CoverageCounts, UntestedAsset, is_low_priority_path};
 
 pub(crate) fn upsert_repo_modules(
@@ -67,6 +67,40 @@ pub(crate) fn upsert_repo_modules(
         )
         .map_err(|e| format!("retire old modules failed: {e}"))?;
         Ok((target_id, repo_asset_id))
+    })
+}
+
+/// Persists deterministic tree-sitter structural features (`FileFeatureStats` +
+/// `structural_score`) into `assets.metadata` on each indexed `module` row.
+pub fn save_module_features(
+    store: &Store,
+    target_id: i64,
+    symbols: &SymbolIndex,
+    files: &[String],
+) -> Result<usize, String> {
+    store.with_conn(|conn| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin module features tx failed: {e}"))?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE assets SET metadata = ?1
+                     WHERE target_id = ?2 AND kind = 'module' AND canonical_key = ?3",
+                )
+                .map_err(|e| format!("prepare module features update failed: {e}"))?;
+            for rel in files {
+                if let Some(meta) = symbols.module_metadata_json(rel) {
+                    updated += stmt
+                        .execute(params![meta, target_id, rel])
+                        .map_err(|e| format!("update module features failed: {e}"))?;
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("commit module features tx failed: {e}"))?;
+        Ok(updated)
     })
 }
 
