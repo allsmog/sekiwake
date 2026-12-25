@@ -1261,17 +1261,32 @@ async fn planner_stops_repeat_finish_review_churn_and_persists_ast_metadata() {
         .find(|(p, _)| p == "routes/orders.js")
         .map(|(_, m)| serde_json::from_str(m).unwrap())
         .expect("routes/orders.js metadata missing");
-    assert!(orders_meta["fn_count"].as_u64().unwrap_or(0) >= 1, "{orders_meta}");
-    assert!(orders_meta["calls_total"].as_u64().unwrap_or(0) >= 2, "{orders_meta}");
-    assert!(orders_meta["cross_file_fanout"].as_u64().unwrap_or(0) >= 1, "{orders_meta}");
-    assert!(orders_meta["structural_score"].as_u64().unwrap_or(0) > 0, "{orders_meta}");
+    assert!(
+        orders_meta["fn_count"].as_u64().unwrap_or(0) >= 1,
+        "{orders_meta}"
+    );
+    assert!(
+        orders_meta["calls_total"].as_u64().unwrap_or(0) >= 2,
+        "{orders_meta}"
+    );
+    assert!(
+        orders_meta["cross_file_fanout"].as_u64().unwrap_or(0) >= 1,
+        "{orders_meta}"
+    );
+    assert!(
+        orders_meta["structural_score"].as_u64().unwrap_or(0) > 0,
+        "{orders_meta}"
+    );
 
     let guards_meta: serde_json::Value = rows
         .iter()
         .find(|(p, _)| p == "lib/guards.js")
         .map(|(_, m)| serde_json::from_str(m).unwrap())
         .expect("lib/guards.js metadata missing");
-    assert!(guards_meta["cross_file_fanin"].as_u64().unwrap_or(0) >= 1, "{guards_meta}");
+    assert!(
+        guards_meta["cross_file_fanin"].as_u64().unwrap_or(0) >= 1,
+        "{guards_meta}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
