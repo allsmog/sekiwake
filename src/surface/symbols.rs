@@ -4,6 +4,7 @@ use std::path::Path;
 
 use ast_grep_core::{Language, Node, tree_sitter::StrDoc};
 use ast_grep_language::{LanguageExt, SupportLang};
+use serde::{Deserialize, Serialize};
 
 use crate::governance::confine_indexed;
 use crate::surface::{DiffScope, is_in_submodule, is_low_priority_path};
@@ -40,7 +41,7 @@ pub struct SymbolCall {
     pub snippet: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileFeatureStats {
     pub is_generated: bool,
     pub def_count: usize,
@@ -305,6 +306,37 @@ impl SymbolIndex {
 
     pub fn file_features(&self, rel: &str) -> FileFeatureStats {
         self.file_features.get(rel).cloned().unwrap_or_default()
+    }
+
+    /// Serializes deterministic tree-sitter structural features and score for `rel`
+    /// as JSON for persistence in `assets.metadata` on each indexed `module` row.
+    pub fn module_metadata_json(&self, rel: &str) -> Option<String> {
+        let stats = self.file_features.get(rel)?;
+        let structural_score = self.file_score(rel);
+        Some(
+            serde_json::json!({
+                "structural_score": structural_score,
+                "is_generated": stats.is_generated,
+                "def_count": stats.def_count,
+                "fn_count": stats.fn_count,
+                "class_count": stats.class_count,
+                "type_count": stats.type_count,
+                "macro_count": stats.macro_count,
+                "state_var_count": stats.state_var_count,
+                "body_lines": stats.body_lines,
+                "max_fn_lines": stats.max_fn_lines,
+                "calls_total": stats.calls_total,
+                "unique_callees": stats.unique_callees,
+                "ext_calls": stats.ext_calls,
+                "unique_ext_callees": stats.unique_ext_callees,
+                "rare_ext_callees": stats.rare_ext_callees,
+                "cross_file_fanin": stats.cross_file_fanin,
+                "cross_file_fanout": stats.cross_file_fanout,
+                "uncalled_fns": stats.uncalled_fns,
+                "branch_nodes": stats.branch_nodes,
+            })
+            .to_string(),
+        )
     }
 
     pub fn defs_in_file(&self, rel: &str) -> &[SymbolDef] {

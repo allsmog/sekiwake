@@ -44,7 +44,9 @@ use crate::investigation::verifier::verify_candidates;
 use crate::investigation::worker::run_worker;
 use crate::platform::{Store, hex_sha256};
 use crate::runtime::CustomPrice;
-use crate::surface::{CoverageCounts, SymbolIndex, coverage_counts, index_repo};
+use crate::surface::{
+    CoverageCounts, SymbolIndex, coverage_counts, index_repo, save_module_features,
+};
 
 pub use budget::{
     BudgetTracker, DEFAULT_LIMIT_TURNS, RunBudget, SpendSummary, estimate_usage_cost_usd,
@@ -578,6 +580,7 @@ async fn review(
         &files,
         &submodules,
     ));
+    let _ = save_module_features(store, indexed.target_id, &symbols, &files);
 
     let scope = diff_scope.map(|_| symbols.diff_scope(&normalized_diff_scope));
     if let Some(s) = &scope

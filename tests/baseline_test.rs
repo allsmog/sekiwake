@@ -1121,7 +1121,7 @@ async fn planner_rejects_round1_finish_after_dispatch_and_retries_fresh_on_zero_
     .unwrap();
     assert_eq!(summary.stop_reason, "planner_finished");
 
-    let (retry_stops, rejected_early_finish): (i64, i64) = store
+    let (retry_stops, errored_early_finish, ok_early_finish): (i64, i64, i64) = store
         .with_conn(|conn| {
             let r: i64 = conn
                 .query_row(
@@ -1130,20 +1130,162 @@ async fn planner_rejects_round1_finish_after_dispatch_and_retries_fresh_on_zero_
                     |row| row.get(0),
                 )
                 .unwrap();
-            let f: i64 = conn
+            let f_err: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'tool_result' AND tool = 'finish_review' AND is_error = 1",
                     [summary.run_id],
                     |row| row.get(0),
                 )
                 .unwrap();
-            Ok((r, f))
+            let f_ok: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM activity WHERE run_id = ?1 AND kind = 'tool_result' AND tool = 'finish_review' AND is_error = 0",
+                    [summary.run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            Ok((r, f_err, f_ok))
         })
         .unwrap();
     assert_eq!(retry_stops, 1, "expected fresh retry planner session");
     assert_eq!(
-        rejected_early_finish, 1,
-        "expected Round-1 finish_review after add_intent to be rejected"
+        errored_early_finish, 0,
+        "expected Round-1 finish_review after add_intent to soft-yield without a tool error"
+    );
+    assert_eq!(
+        ok_early_finish, 2,
+        "expected Round-1 soft-yield plus Round-2 final finish_review to both succeed cleanly"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn planner_stops_repeat_finish_review_churn_and_persists_ast_metadata() {
+    let root = temp_dir("oss-loop-ast-meta");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    fs::create_dir_all(repo.join("routes")).unwrap();
+    fs::create_dir_all(repo.join("lib")).unwrap();
+    fs::write(
+        repo.join("lib/guards.js"),
+        "export function sanitizePath(p) { return p; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("routes/orders.js"),
+        "import { sanitizePath } from '../lib/guards.js';\n\
+         export function download(req, res) {\n\
+           const p = sanitizePath(req.query.f);\n\
+           return res.send(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Round 1: model dispatches 1 intent + calls finish_review (soft-yield), then tries
+    // to call finish_review a SECOND time anyway -> loop guard cancels and launches workers
+    // without consuming any further planner turns; Round 2 then cleanly finishes.
+    let model = fake_model([
+        MockTurn::content([
+            ContentBlock::from(ToolUseBlock::new(
+                "add_intent",
+                "r1a",
+                json!({
+                    "scope_paths": "routes/orders.js, lib/guards.js",
+                    "summary": "Audit download path handling",
+                    "rationale": "Untrusted query param"
+                }),
+            )),
+            ContentBlock::from(ToolUseBlock::new(
+                "finish_review",
+                "r1f1",
+                json!({"reason": "round 1 dispatched"}),
+            )),
+        ]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "r1f2",
+            json!({"reason": "redundant second finish_review"}),
+        ))]),
+        MockTurn::content(["Worker audited orders.js."]),
+        MockTurn::content([ContentBlock::from(ToolUseBlock::new(
+            "finish_review",
+            "r2f",
+            json!({"reason": "review complete"}),
+        ))]),
+        MockTurn::content(["Done."]),
+    ]);
+
+    let store = Store::open(&data).unwrap();
+    let summary = run_review(
+        &store,
+        RunConfig {
+            repo_root: repo,
+            goal: "Verify OSS loop guard and AST metadata".to_owned(),
+            model_id: "qwen3-14b-awq".to_owned(),
+            provider_name: "openai-compatible".to_owned(),
+            model,
+            planner_model: None,
+            threat_model: ThreatModelMode::None,
+            enable_sweep: false,
+            enable_variant_analysis: false,
+            max_parallel_workers: 1,
+            limit_turns: 40,
+            budget: RunBudget::default(),
+            live_url: None,
+            twin: None,
+            live: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.stop_reason, "planner_finished");
+
+    // Verify deterministic tree-sitter structural features persisted in assets.metadata.
+    let rows: Vec<(String, String)> = store
+        .with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT file_path, metadata FROM assets WHERE kind = 'module' ORDER BY file_path")
+                .unwrap();
+            let list = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            Ok(list)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let orders_meta: serde_json::Value = rows
+        .iter()
+        .find(|(p, _)| p == "routes/orders.js")
+        .map(|(_, m)| serde_json::from_str(m).unwrap())
+        .expect("routes/orders.js metadata missing");
+    assert!(
+        orders_meta["fn_count"].as_u64().unwrap_or(0) >= 1,
+        "{orders_meta}"
+    );
+    assert!(
+        orders_meta["calls_total"].as_u64().unwrap_or(0) >= 2,
+        "{orders_meta}"
+    );
+    assert!(
+        orders_meta["cross_file_fanout"].as_u64().unwrap_or(0) >= 1,
+        "{orders_meta}"
+    );
+    assert!(
+        orders_meta["structural_score"].as_u64().unwrap_or(0) > 0,
+        "{orders_meta}"
+    );
+
+    let guards_meta: serde_json::Value = rows
+        .iter()
+        .find(|(p, _)| p == "lib/guards.js")
+        .map(|(_, m)| serde_json::from_str(m).unwrap())
+        .expect("lib/guards.js metadata missing");
+    assert!(
+        guards_meta["cross_file_fanin"].as_u64().unwrap_or(0) >= 1,
+        "{guards_meta}"
     );
 
     let _ = fs::remove_dir_all(&root);

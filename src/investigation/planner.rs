@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use strands::{Agent, Error, InvokeLimits, InvokeOptions, ToolError, tools};
+use strands::{
+    Agent, BeforeModelCallEvent, BeforeToolCallEvent, Error, InvokeLimits, InvokeOptions,
+    ToolError, tools,
+};
 
 use crate::governance::frame_untrusted;
 use crate::investigation::budget::MeteredModel;
@@ -38,6 +41,7 @@ struct PlannerTools {
     nonce: String,
     added_this_round: Arc<Mutex<Vec<IntentTask>>>,
     finished: Arc<AtomicBool>,
+    round_yielded: Arc<AtomicBool>,
 }
 
 #[tools]
@@ -209,6 +213,9 @@ impl PlannerTools {
                 scope_paths: scope_clean,
                 rationale: rationale.trim().to_owned(),
             });
+            if guard.len() >= MAX_INTENTS_PER_ROUND {
+                self.round_yielded.store(true, Ordering::SeqCst);
+            }
         }
         Ok(format!("dispatched intent #{node_id}"))
     }
@@ -224,11 +231,14 @@ impl PlannerTools {
             ));
         }
         if self.round < self.max_rounds && dispatched > 0 {
-            return Err(ToolError::msg(format!(
-                "Cannot call finish_review in round {}/{} after dispatching {dispatched} intent(s): \
-                 stop now without calling finish_review so workers execute them and report before the next round.",
+            // Soft-yield the current planning round instead of returning a ToolError:
+            // open-weight models often call finish_review to end a dispatch round, and
+            // rejecting it triggers multi-turn retry churn while workers wait to start.
+            self.round_yielded.store(true, Ordering::SeqCst);
+            return Ok(format!(
+                "planning round {}/{} complete ({dispatched} intent(s) queued); workers will run now; stop without calling more tools",
                 self.round, self.max_rounds
-            )));
+            ));
         }
         self.finished.store(true, Ordering::SeqCst);
         Ok(format!("review marked complete: {}", reason.trim()))
@@ -401,6 +411,7 @@ pub(crate) async fn run_planner_round(
 ) -> Result<PlannerOutcome, String> {
     let added = Arc::new(Mutex::new(Vec::<IntentTask>::new()));
     let finished = Arc::new(AtomicBool::new(false));
+    let round_yielded = Arc::new(AtomicBool::new(false));
     let planner_tools = Arc::new(PlannerTools {
         store: store.clone(),
         repo_root: repo_root.to_path_buf(),
@@ -412,6 +423,7 @@ pub(crate) async fn run_planner_round(
         nonce: nonce.to_owned(),
         added_this_round: added.clone(),
         finished: finished.clone(),
+        round_yielded: round_yielded.clone(),
     });
 
     let mut overview = build_graph_overview(store, target_id, run_id, symbols, submodules)?;
@@ -427,13 +439,20 @@ pub(crate) async fn run_planner_round(
             steering_notes.join("\n- ")
         )
     };
-    let round_hint = if round < max_rounds {
+    let round_hint = if round == 1 {
+        "After dispatching intents, stop immediately so workers can run first."
+    } else if round < max_rounds {
         "After dispatching intents, stop WITHOUT calling `finish_review` so workers can run first."
     } else {
         "This is the final planning round; dispatch up to 4 intents or call `finish_review` if done."
     };
+    let finish_clause = if round == 1 {
+        ""
+    } else {
+        ", or call `finish_review` if no high-value surfaces remain"
+    };
     let first_prompt = format!(
-        "{steering_block}Planning round {round} of {max_rounds}.\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers, or call `finish_review` if no high-value surfaces remain. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
+        "{steering_block}Planning round {round} of {max_rounds}.\nGoal: {goal}{diff_block}{rules_block}\n\n{overview}\n\nYou MUST call the `add_intent` tool (up to {MAX_INTENTS_PER_ROUND} disjoint, concrete calls) to dispatch workers{finish_clause}. Writing intents as plain text without tool calls dispatches nothing. {round_hint}"
     );
     let opts = InvokeOptions {
         limits: Some(InvokeLimits {
@@ -462,6 +481,8 @@ pub(crate) async fn run_planner_round(
         if !wait_if_paused(live, None).await {
             break;
         }
+        round_yielded.store(false, Ordering::SeqCst);
+        let post_yield_attempts = Arc::new(AtomicUsize::new(0));
         let mut planner = Agent::builder()
             .model(model.model())
             .printer(false)
@@ -469,15 +490,33 @@ pub(crate) async fn run_planner_round(
             .tools(planner_tools.tools())
             .build()
             .map_err(|e| format!("cannot build planner agent: {e}"))?;
+        let yielded_tool = round_yielded.clone();
+        let attempts_tool = post_yield_attempts.clone();
+        planner.add_hook(move |ev: &mut BeforeToolCallEvent| {
+            if yielded_tool.load(Ordering::SeqCst) {
+                attempts_tool.fetch_add(1, Ordering::SeqCst);
+                ev.set_cancel(
+                    "Planning round already complete; stop calling tools so workers can execute.",
+                );
+            }
+        });
+        let attempts_model = post_yield_attempts.clone();
+        planner.add_hook(move |ev: &mut BeforeModelCallEvent| {
+            if attempts_model.load(Ordering::SeqCst) > 0 {
+                ev.set_cancel("Planning round complete; launching workers.");
+            }
+        });
         let meter = model.attach(&mut planner);
         attach_activity_hooks(&mut planner, store, live, run_id, goal_node_id, "planner");
         attach_fail_loop_guard(&mut planner);
         let res = planner.invoke_with(prompt, opts.clone()).await;
         let _ = planner.shutdown().await;
         intents = added.lock().map(|g| g.clone()).unwrap_or_default();
-        let (kind, detail) = match &res {
+        let stopped_by_guard = post_yield_attempts.load(Ordering::SeqCst) > 0;
+        let (kind, is_err, detail) = match &res {
             Ok(r) => (
                 "planner_stop",
+                false,
                 format!(
                     "{label} {:?} intents={} text={}",
                     r.stop_reason(),
@@ -485,7 +524,12 @@ pub(crate) async fn run_planner_round(
                     r.to_string().chars().take(200).collect::<String>()
                 ),
             ),
-            Err(e) => ("planner_error", format!("{label} err={e}")),
+            Err(_) if stopped_by_guard => (
+                "planner_stop",
+                false,
+                format!("{label} RoundYielded intents={}", intents.len()),
+            ),
+            Err(e) => ("planner_error", true, format!("{label} err={e}")),
         };
         let _ = log_activity_with_usage(
             store,
@@ -495,7 +539,7 @@ pub(crate) async fn run_planner_round(
             kind,
             "",
             "",
-            res.is_err(),
+            is_err,
             &detail,
             meter.usage(),
         );
