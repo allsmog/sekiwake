@@ -12,7 +12,7 @@ says when it is done.
 | 4 | Review states (`open`, `confirmed`, `false_positive`, `fixed`), deduplication, SARIF 2.1.0, `--ui` workbench, tag `v0.1.0` | Someone else installs `v0.1.0` from the README without help | Done (`v0.1.0` to `v0.3.0`) |
 | 5 | Saved model profiles with failover and health, provider-matched spend analytics, one install command | Reported spend matches the provider's own usage report | Shipped in `v0.4.0` (`config.toml`, `--profile`, failover, `sekiwake check` health, OpenAI + custom pricing, `install.sh` + Homebrew + Windows + SBOM) |
 | 6 to 7 | Real-world runs on authorized open-source projects, prompt fixes from real failures, context caps | One real, reportable bug with a complete executed evidence trail | In progress (real-world gate open) |
-| 8 | Live view of each active worker with steer and stop, explicit host allowlist for authorized non-loopback targets | A running review can be redirected without restarting it | Shipped in `v0.4.0` (TUI + Web UI live steering, `--allow-host` HTTPS with pinned IP) |
+| 8 | Live view of each active worker with steer and stop, explicit host allowlist for authorized non-loopback targets | A running review can be redirected without restarting it | Terminal controls and `--allow-host` shipped in `v0.4.0`. Steering from a separate workbench process is deferred. |
 | 9 | Large repositories: hierarchical summaries and list caps so million-line monorepos complete cleanly | A run on a large monorepo finishes inside its limit | Planned |
 | 10 to 11 | Per-target test accounts, operator pause prompts, report export | Production release readiness | In progress (`sekiwake auth-profile`, pause/steer, Markdown/HTML/SARIF export, `--fail-on`, active MCP tools shipped in `v0.4.0`) |
 

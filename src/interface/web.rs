@@ -397,52 +397,45 @@ pub async fn handle_api_request_with_live(
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
-        ("GET", ["api", "runs", id_s, "overview"]) => {
-            let Ok(run_id) = id_s.parse::<i64>() else {
-                return HttpResponse::err_json(400, "invalid run_id");
+        ("GET", ["api", "runs", id, view]) => {
+            let read: fn(&Store, i64) -> Result<HttpResponse, String> = match *view {
+                "overview" => |s, id| query_run_overview(s, id).map(HttpResponse::ok_json),
+                "graph" => |s, id| query_run_graph(s, id).map(HttpResponse::ok_json),
+                "sarif" => |s, id| {
+                    let value = query_run_sarif(s, id)?;
+                    let body =
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                    Ok(HttpResponse::new(
+                        200,
+                        "application/sarif+json; charset=utf-8",
+                        body,
+                    ))
+                },
+                "report.md" => |s, id| {
+                    to_markdown_report(s, id)
+                        .map(|body| HttpResponse::new(200, "text/markdown; charset=utf-8", body))
+                },
+                "report.html" => |s, id| {
+                    to_html_report(s, id)
+                        .map(|body| HttpResponse::new(200, "text/html; charset=utf-8", body))
+                },
+                _ => return HttpResponse::err_json(404, format!("not found: {method} {path}")),
             };
-            match query_run_overview(store, run_id) {
-                Ok(v) => HttpResponse::ok_json(v),
-                Err(e) => HttpResponse::err_json(404, e),
+            match id.parse() {
+                Ok(id) => read(store, id).unwrap_or_else(|e| HttpResponse::err_json(404, e)),
+                Err(_) => HttpResponse::err_json(400, "invalid run_id"),
             }
         }
-        ("GET", ["api", "runs", id_s, "graph"]) => {
-            let Ok(run_id) = id_s.parse::<i64>() else {
-                return HttpResponse::err_json(400, "invalid run_id");
+        ("POST", ["api", "runs", id_s, "files"]) => {
+            let (Ok(id), Ok(req)) = (id_s.parse(), serde_json::from_str::<FileQuery>(body)) else {
+                return HttpResponse::err_json(400, "Expected a run ID, file filter and offset.");
             };
-            match query_run_graph(store, run_id) {
-                Ok(v) => HttpResponse::ok_json(v),
-                Err(e) => HttpResponse::err_json(404, e),
+            // Match the maxlength of the HTML search field.
+            if req.filter.encode_utf16().nth(256).is_some() {
+                return HttpResponse::err_json(400, "Shorten the file filter to 256 characters.");
             }
-        }
-        ("GET", ["api", "runs", id_s, "sarif"]) => {
-            let Ok(run_id) = id_s.parse::<i64>() else {
-                return HttpResponse::err_json(400, "invalid run_id");
-            };
-            match query_run_sarif(store, run_id) {
-                Ok(v) => HttpResponse::new(
-                    200,
-                    "application/sarif+json; charset=utf-8",
-                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
-                ),
-                Err(e) => HttpResponse::err_json(404, e),
-            }
-        }
-        ("GET", ["api", "runs", id_s, "report.md"]) => {
-            let Ok(run_id) = id_s.parse::<i64>() else {
-                return HttpResponse::err_json(400, "invalid run_id");
-            };
-            match to_markdown_report(store, run_id) {
-                Ok(md) => HttpResponse::new(200, "text/markdown; charset=utf-8", md),
-                Err(e) => HttpResponse::err_json(404, e),
-            }
-        }
-        ("GET", ["api", "runs", id_s, "report.html"]) => {
-            let Ok(run_id) = id_s.parse::<i64>() else {
-                return HttpResponse::err_json(400, "invalid run_id");
-            };
-            match to_html_report(store, run_id) {
-                Ok(html) => HttpResponse::new(200, "text/html; charset=utf-8", html),
+            match store.with_conn(|conn| indexed_files(conn, id, Some(req))) {
+                Ok(page) => HttpResponse::ok_json(json!(page)),
                 Err(e) => HttpResponse::err_json(404, e),
             }
         }
@@ -451,10 +444,7 @@ pub async fn handle_api_request_with_live(
                 return HttpResponse::err_json(400, "invalid finding_id");
             };
             let Ok(req) = serde_json::from_str::<TriageRequest>(body) else {
-                return HttpResponse::err_json(
-                    400,
-                    "invalid JSON body; expected {\"status\": ...}",
-                );
+                return HttpResponse::err_json(400, "Expected a JSON object with status.");
             };
             match update_finding_status(store, finding_id, &req.status) {
                 Ok(()) => HttpResponse::ok_json(json!({
@@ -493,10 +483,7 @@ pub async fn handle_api_request_with_live(
                 return HttpResponse::err_json(400, "invalid run_id");
             };
             let Ok(req) = serde_json::from_str::<SideQuestionRequest>(body) else {
-                return HttpResponse::err_json(
-                    400,
-                    "invalid JSON body; expected {\"question\": ...}",
-                );
+                return HttpResponse::err_json(400, "Expected a JSON object with question.");
             };
             if req.question.trim().is_empty() {
                 return HttpResponse::err_json(400, "question must not be empty");
@@ -511,10 +498,7 @@ pub async fn handle_api_request_with_live(
                 return HttpResponse::err_json(400, "invalid run_id");
             };
             let Ok(req) = serde_json::from_str::<AuditFileRequest>(body) else {
-                return HttpResponse::err_json(
-                    400,
-                    "invalid JSON body; expected {\"file_path\": ...}",
-                );
+                return HttpResponse::err_json(400, "Expected a JSON object with file_path.");
             };
             match start_file_audit(store, run_id, &req.file_path, None).await {
                 Ok((new_run_id, limit)) => HttpResponse::ok_json(json!({
@@ -870,212 +854,183 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
 }
 
 fn query_run_sarif(store: &Store, run_id: i64) -> Result<Value, String> {
-    store.with_conn(|conn| {
-        conn.query_row("SELECT id FROM runs WHERE id = ?1", params![run_id], |r| {
-            r.get::<_, i64>(0)
-        })
-        .map_err(|_| format!("run #{run_id} not found"))
-    })?;
+    super::mcp::ensure_run_exists(store, run_id)?;
     let findings = list_findings_detailed(store, run_id)?;
     Ok(to_sarif_json(store, run_id, &findings))
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    filter: String,
+    offset: usize,
+}
+
+#[derive(Default, Serialize)]
+struct FilePage {
+    modules: Vec<Value>,
+    matches: usize,
+    total: usize,
+}
+
+// The graph only needs a short list for mentions. The Files tab searches the
+// entire current index, keeping a single page of matches in memory.
+fn indexed_files(
+    conn: &rusqlite::Connection,
+    run_id: i64,
+    query: Option<FileQuery>,
+) -> Result<FilePage, String> {
+    let target_id: i64 = conn
+        .query_row("SELECT target_id FROM runs WHERE id = ?1", [run_id], |r| {
+            r.get(0)
+        })
+        .map_err(|_| format!("run #{run_id} not found"))?;
+    let (filter, offset, limit, page_size) = match query {
+        Some(q) => (q.filter.to_lowercase(), q.offset, -1, 200),
+        None => (String::new(), 0, 600, 600),
+    };
+    let terms: Vec<_> = filter.split_whitespace().collect();
+    let mut page = FilePage::default();
+    let count_unread = crate::surface::unread_counter(conn, target_id, run_id)?;
+    // Retain the original listing order for mentions. A saved anchor is only a
+    // sort key. The file may have grown since the run read it.
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.file_path, a.line_end FROM assets a
+         WHERE a.target_id = ?1 AND a.kind = 'module' AND a.line_end IS NOT NULL
+         ORDER BY EXISTS(
+            SELECT 1 FROM exploration_anchors ea JOIN exploration_nodes n ON n.id = ea.node_id
+            WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
+         ), a.line_end DESC, a.file_path LIMIT ?3",
+        )
+        .map_err(|e| format!("query files failed: {e}"))?;
+    let rows = stmt
+        .query_map(params![target_id, run_id, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("read files failed: {e}"))?;
+    for row in rows {
+        let (file, lines) = row.map_err(|e| format!("read file failed: {e}"))?;
+        let audited = lines > 0 && count_unread(&file, lines) == 0;
+        page.total += 1;
+        if !terms.is_empty() {
+            let lower = file.to_lowercase();
+            if !terms.iter().all(|term| match term.split_once(':') {
+                Some(("audited", value)) => value.parse::<bool>() == Ok(audited),
+                Some(("dir", dir)) => lower.starts_with(dir),
+                _ => lower.contains(term),
+            }) {
+                continue;
+            }
+        }
+        if page.matches >= offset && page.modules.len() < page_size {
+            page.modules
+                .push(json!({"file_path": file, "lines": lines, "audited": audited}));
+        }
+        page.matches += 1;
+    }
+    Ok(page)
 }
 
 fn query_run_graph(store: &Store, run_id: i64) -> Result<Value, String> {
     let activity = recent_activity(store, run_id, 200)?;
     store.with_conn(|conn| {
-        let target_id: i64 = conn
-            .query_row("SELECT target_id FROM runs WHERE id = ?1", params![run_id], |r| {
-                r.get(0)
-            })
-            .map_err(|_| format!("run #{run_id} not found"))?;
-
-        let mut goals = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT id, state, owner,
-                            COALESCE(json_extract(payload, '$.goal'), json_extract(payload, '$.summary'), ''),
-                            created_at
-                     FROM exploration_nodes
-                     WHERE run_id = ?1 AND kind = 'goal'
-                     ORDER BY id ASC",
-                )
-                .map_err(|e| format!("query goals failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "state": r.get::<_, String>(1)?,
-                        "owner": r.get::<_, String>(2)?,
-                        "summary": r.get::<_, String>(3)?,
-                        "created_at": r.get::<_, String>(4)?,
-                    }))
-                })
-                .map_err(|e| format!("map goals failed: {e}"))?;
-            for r in rows.flatten() {
-                goals.push(r);
-            }
-        }
-
-        let mut intents = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT id, state, owner,
-                            COALESCE(json_extract(payload, '$.summary'), ''),
-                            COALESCE(json_extract(payload, '$.scope_paths'), ''),
-                            COALESCE(json_extract(payload, '$.rationale'), ''),
-                            created_at
-                     FROM exploration_nodes
-                     WHERE run_id = ?1 AND kind = 'intent' AND state <> 'deleted'
-                     ORDER BY id ASC",
-                )
-                .map_err(|e| format!("query intents failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "state": r.get::<_, String>(1)?,
-                        "owner": r.get::<_, String>(2)?,
-                        "summary": r.get::<_, String>(3)?,
-                        "scope_paths": r.get::<_, String>(4)?,
-                        "rationale": r.get::<_, String>(5)?,
-                        "created_at": r.get::<_, String>(6)?,
-                    }))
-                })
-                .map_err(|e| format!("map intents failed: {e}"))?;
-            for r in rows.flatten() {
-                intents.push(r);
-            }
-        }
-
-        let mut facts = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT id, state, owner,
-                            COALESCE(json_extract(payload, '$.summary'), ''),
-                            COALESCE(json_extract(payload, '$.file_path'), ''),
-                            COALESCE(json_extract(payload, '$.untested_dimensions'), ''),
-                            created_at
-                     FROM exploration_nodes
-                     WHERE run_id = ?1 AND kind = 'fact'
-                     ORDER BY state = 'dismissed', id DESC LIMIT 200",
-                )
-                .map_err(|e| format!("query facts failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "state": r.get::<_, String>(1)?,
-                        "owner": r.get::<_, String>(2)?,
-                        "summary": r.get::<_, String>(3)?,
-                        "file_path": r.get::<_, String>(4)?,
-                        "untested_dimensions": r.get::<_, String>(5)?,
-                        "created_at": r.get::<_, String>(6)?,
-                    }))
-                })
-                .map_err(|e| format!("map facts failed: {e}"))?;
-            for r in rows.flatten() {
-                facts.push(r);
-            }
-        }
-
-        let mut modules = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT a.file_path, COALESCE(a.line_end, 0),
-                            EXISTS(
-                                SELECT 1 FROM exploration_anchors ea
-                                JOIN exploration_nodes n ON n.id = ea.node_id
-                                WHERE ea.asset_id = a.id AND n.run_id = ?2 AND n.kind <> 'finding'
-                            ) AS audited
-                     FROM assets a
-                     WHERE a.target_id = ?1 AND a.kind = 'module' AND a.line_end IS NOT NULL
-                     ORDER BY audited ASC, COALESCE(a.line_end, 0) DESC, a.file_path ASC
-                     LIMIT 600",
-                )
-                .map_err(|e| format!("query modules failed: {e}"))?;
-            let rows = st
-                .query_map(params![target_id, run_id], |r| {
-                    Ok(json!({
-                        "file_path": r.get::<_, String>(0)?,
-                        "lines": r.get::<_, i64>(1)?,
-                        "audited": r.get::<_, i64>(2)? != 0,
-                    }))
-                })
-                .map_err(|e| format!("map modules failed: {e}"))?;
-            for r in rows.flatten() {
-                modules.push(r);
-            }
-        }
-
-        let mut finding_nodes = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT COALESCE(f.node_id, -f.id), f.id, f.name, f.severity, f.status,
-                            f.proof_level, f.vuln_class,
-                            COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0),
-                            COALESCE(n.state, 'confirmed'), COALESCE(n.owner, ''), f.summary
-                     FROM findings f
-                     LEFT JOIN exploration_nodes n ON n.id = f.node_id
-                     LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
-                     LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
-                     WHERE f.run_id = ?1
-                     ORDER BY f.id ASC",
-                )
-                .map_err(|e| format!("query finding nodes failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "finding_id": r.get::<_, i64>(1)?,
-                        "name": r.get::<_, String>(2)?,
-                        "severity": r.get::<_, String>(3)?,
-                        "status": r.get::<_, String>(4)?,
-                        "proof_level": r.get::<_, String>(5)?,
-                        "vuln_class": r.get::<_, String>(6)?,
-                        "file_path": r.get::<_, String>(7)?,
-                        "line_start": r.get::<_, i64>(8)?,
-                        "line_end": r.get::<_, i64>(9)?,
-                        "state": r.get::<_, String>(10)?,
-                        "owner": r.get::<_, String>(11)?,
-                        "summary": r.get::<_, String>(12)?,
-                    }))
-                })
-                .map_err(|e| format!("map finding nodes failed: {e}"))?;
-            for r in rows.flatten() {
-                finding_nodes.push(r);
-            }
-        }
-
-        let mut edges = Vec::new();
-        {
-            let mut st = conn
-                .prepare(
-                    "SELECT rowid, src_id, dst_id, rel
-                     FROM exploration_edges
-                     WHERE run_id = ?1
-                     ORDER BY rowid ASC",
-                )
-                .map_err(|e| format!("query exploration_edges failed: {e}"))?;
-            let rows = st
-                .query_map(params![run_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "from_node_id": r.get::<_, i64>(1)?,
-                        "to_node_id": r.get::<_, i64>(2)?,
-                        "relation": r.get::<_, String>(3)?,
-                    }))
-                })
-                .map_err(|e| format!("map exploration_edges failed: {e}"))?;
-            for r in rows.flatten() {
-                edges.push(r);
-            }
-        }
-
+        let modules = indexed_files(conn, run_id, None)?.modules;
+        let rows = |sql: &str, map: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Value>| {
+            conn.prepare(sql).and_then(|mut st| st.query_map([run_id], map)?.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| format!("read run graph failed: {e}"))
+        };
+        let goals = rows(
+            "SELECT id, state, owner,
+                    COALESCE(json_extract(payload, '$.goal'), json_extract(payload, '$.summary'), ''),
+                    created_at
+             FROM exploration_nodes
+             WHERE run_id = ?1 AND kind = 'goal'
+             ORDER BY id ASC",
+            |r| Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "state": r.get::<_, String>(1)?,
+                "owner": r.get::<_, String>(2)?,
+                "summary": r.get::<_, String>(3)?,
+                "created_at": r.get::<_, String>(4)?,
+            })),
+        )?;
+        let intents = rows(
+            "SELECT id, state, owner,
+                    COALESCE(json_extract(payload, '$.summary'), ''),
+                    COALESCE(json_extract(payload, '$.scope_paths'), ''),
+                    COALESCE(json_extract(payload, '$.rationale'), ''),
+                    created_at
+             FROM exploration_nodes
+             WHERE run_id = ?1 AND kind = 'intent' AND state <> 'deleted'
+             ORDER BY id ASC",
+            |r| Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "state": r.get::<_, String>(1)?,
+                "owner": r.get::<_, String>(2)?,
+                "summary": r.get::<_, String>(3)?,
+                "scope_paths": r.get::<_, String>(4)?,
+                "rationale": r.get::<_, String>(5)?,
+                "created_at": r.get::<_, String>(6)?,
+            })),
+        )?;
+        let facts = rows(
+            "SELECT id, state, owner,
+                    COALESCE(json_extract(payload, '$.summary'), ''),
+                    COALESCE(json_extract(payload, '$.file_path'), ''),
+                    COALESCE(json_extract(payload, '$.untested_dimensions'), ''),
+                    created_at
+             FROM exploration_nodes
+             WHERE run_id = ?1 AND kind = 'fact'
+             ORDER BY state = 'dismissed', id DESC LIMIT 200",
+            |r| Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "state": r.get::<_, String>(1)?,
+                "owner": r.get::<_, String>(2)?,
+                "summary": r.get::<_, String>(3)?,
+                "file_path": r.get::<_, String>(4)?,
+                "untested_dimensions": r.get::<_, String>(5)?,
+                "created_at": r.get::<_, String>(6)?,
+            })),
+        )?;
+        let finding_nodes = rows(
+            "SELECT COALESCE(f.node_id, -f.id), f.id, f.name, f.severity, f.status,
+                    f.proof_level, f.vuln_class,
+                    COALESCE(e.file_path, ''), COALESCE(e.line_start, 0), COALESCE(e.line_end, 0),
+                    COALESCE(n.state, 'confirmed'), COALESCE(n.owner, ''), f.summary
+             FROM findings f
+             LEFT JOIN exploration_nodes n ON n.id = f.node_id
+             LEFT JOIN finding_evidence_bindings b ON b.finding_id = f.id AND b.position = 0
+             LEFT JOIN evidence_snapshots e ON e.id = b.snapshot_id
+             WHERE f.run_id = ?1
+             ORDER BY f.id ASC",
+            |r| Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "finding_id": r.get::<_, i64>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "severity": r.get::<_, String>(3)?,
+                "status": r.get::<_, String>(4)?,
+                "proof_level": r.get::<_, String>(5)?,
+                "vuln_class": r.get::<_, String>(6)?,
+                "file_path": r.get::<_, String>(7)?,
+                "line_start": r.get::<_, i64>(8)?,
+                "line_end": r.get::<_, i64>(9)?,
+                "state": r.get::<_, String>(10)?,
+                "owner": r.get::<_, String>(11)?,
+                "summary": r.get::<_, String>(12)?,
+            })),
+        )?;
+        let edges = rows(
+            "SELECT rowid, src_id, dst_id, rel
+             FROM exploration_edges
+             WHERE run_id = ?1
+             ORDER BY rowid ASC",
+            |r| Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "from_node_id": r.get::<_, i64>(1)?,
+                "to_node_id": r.get::<_, i64>(2)?,
+                "relation": r.get::<_, String>(3)?,
+            })),
+        )?;
         Ok(json!({
             "goals": goals,
             "intents": intents,
@@ -1603,6 +1558,43 @@ mod tests {
         assert!(page.body.contains(&format!(
             "<meta name=\"sekiwake-token\" content=\"{tok}\" />"
         )));
+    }
+
+    #[tokio::test]
+    async fn workbench_distinguishes_invalid_ids_from_unknown_routes() {
+        let root = temp_test_dir("route-ids");
+        let store = Store::open(&root).unwrap();
+        for (method, kind, views) in [
+            ("GET", "runs", "overview graph sarif report.md report.html"),
+            ("POST", "runs", "files audit-file side-question"),
+            ("POST", "findings", "triage replay retest"),
+        ] {
+            for view in views.split_whitespace() {
+                let path = format!("/api/{kind}/bad/{view}/");
+                let r = handle_api_request(&store, method, &path, "{}").await;
+                assert_eq!(r.status, 400, "{method} {path}");
+                assert!(r.body.contains(match (kind, view) {
+                    (_, "files") => "file filter",
+                    ("runs", _) => "invalid run_id",
+                    _ => "invalid finding_id",
+                }));
+            }
+        }
+        for (method, path) in [
+            ("GET", "/api/runs/bad/unknown"),
+            ("POST", "/api/runs/bad/overview"),
+            ("GET", "/api/other/bad/overview"),
+            ("GET", "/api/runs/bad/overview/extra"),
+            ("GET", "/api/runs/-1/overview"),
+        ] {
+            assert_eq!(
+                handle_api_request(&store, method, path, "").await.status,
+                404,
+                "{path}"
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

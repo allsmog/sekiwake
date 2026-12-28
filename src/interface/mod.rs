@@ -127,7 +127,7 @@ enum Command {
         #[command(flatten)]
         data: DataArgs,
     },
-    /// Open the local web workbench on 127.0.0.1.
+    /// Open the workbench on 127.0.0.1. Steer a live review in its original terminal.
     Ui {
         /// Port to listen on.
         #[arg(long, default_value_t = 7777)]

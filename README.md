@@ -66,7 +66,7 @@ down, run the same command with `--continue`. It keeps what is done and does the
 | `sekiwake verify RUN` | Try to prove findings, with `--url` or `--twin` (paid). |
 | `sekiwake replay RUN` | Recheck saved proofs (free). Add `--assert-fixed` to fail unless every bug is fixed. |
 | `sekiwake report RUN` | Export as Markdown, or with `--format html` or `--format sarif`. |
-| `sekiwake ui` | Open the web workbench. |
+| `sekiwake ui` | Inspect runs, triage findings and export reports in the local workbench. |
 | `sekiwake mcp` | Serve saved runs, diff reviews, and proof checks to coding agents. |
 | `sekiwake auth-profile` | Manage encrypted local auth profiles (`set`, `list`, `delete`). |
 | `sekiwake check` | Show what is ready on this machine (keys, profiles, twin images, CodeQL). |
@@ -256,18 +256,23 @@ exits non-zero:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-### Triage and steer in the local web workbench
+### Review results in the local workbench
 
-Run `sekiwake ui` and open [the workbench](http://127.0.0.1:7777) to read one
-finding at a time: the code, what the proof sent, what came back, and how a
-normal request differed. Replay a saved proof for free, record your decision,
-and export Markdown, HTML, or SARIF. Files, activity, and the graph of a run are
-under Run details. Add `--url` (and `--allow-host` for non-loopback or HTTPS
-targets) to replay against a running copy of your app.
-A review running in another terminal shows up there as it goes, and attached
-live runs expose a Live Control bar to pause, resume, send steering guidance,
-or stop a worker. Run `sekiwake demo` first to explore with zero API keys. Set
-a different port with `--port`.
+Run `sekiwake ui` and open [the workbench](http://127.0.0.1:7777). Choose a
+finding to compare its evidence with the control, record your decision, or
+export Markdown, HTML or SARIF. Run `sekiwake demo` first to try it without a
+key. Use `--port` to change the port. For workbench replay, use `--url` with a
+loopback HTTP address. For an authorized HTTPS or non-loopback target, use
+`sekiwake replay` with `--url` and `--allow-host` in the terminal.
+
+The workbench shows updates from a running review. Use the terminal where you
+started the review to pause or resume (`p`), send guidance (`s`), or stop a
+worker (`x`). A separate `sekiwake ui` process cannot control that terminal.
+
+In source builds after v0.4.0, **Run details > Files** searches every path in
+the repository's latest index. Each page shows up to 200 matches. Try
+`dir:src/ audited:false` to find files this run has not read in full. The coverage
+numbers in Summary use the subset of files eligible for review.
 
 ## Benchmark Highlights
 

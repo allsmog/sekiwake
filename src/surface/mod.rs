@@ -16,6 +16,7 @@ pub use codeql::{
 };
 pub(crate) use indexer::find_git_dir;
 pub use indexer::{discover_submodule_prefixes, index_repo, is_in_submodule, is_low_priority_path};
+pub(crate) use repo::unread_counter;
 pub use repo::{
     UnreadFile, coverage_counts, dir_coverage_summary_ranked, hub_files_summary,
     hub_files_summary_ranked, lines_read_total, mark_lines_read, record_asset,

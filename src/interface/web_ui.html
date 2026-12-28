@@ -457,8 +457,10 @@ dialog li small { font-size: 12.5px; color: var(--text-3); flex: none; max-width
       </div>
       <div id="tab-activity" hidden><ol class="log" id="activityRows"></ol><button class="btn primary latest" data-action="latest" id="latest" hidden>Jump to latest</button></div>
       <div id="tab-files" hidden>
-        <div class="bar"><input type="search" class="field" id="fileFilter" placeholder="Filter by path. Also: audited:false, dir:routes/" aria-label="Filter files" /></div>
-        <p class="muted" id="fileCount"></p>
+        <div class="bar"><input type="search" class="field" id="fileFilter" maxlength="256" placeholder="Filter by path, audited:false or dir:routes/" aria-label="Filter files" />
+          <button class="btn plain" id="fileBack" disabled>Previous</button><button class="btn plain" id="fileMore" disabled>Next</button>
+        </div>
+        <p class="muted" id="fileCount" role="status"></p>
         <table class="files"><thead><tr><th>File</th><th class="num">Lines</th><th>State</th><th></th></tr></thead><tbody id="fileRows"></tbody></table>
       </div>
       <div id="tab-graph" hidden>
@@ -697,6 +699,7 @@ async function loadRun() {
 async function chooseRun(id, keepPlace = false) {
   state.runId = id;
   state.overview = state.graph = null;
+  changeFiles(0);
   if (!keepPlace) { state.openId = null; state.reading = false; }
   Object.assign(state, { talk: [], reportMd: '', nodeId: null, fitted: false, pinned: true });
   state.answers.clear();
@@ -1244,17 +1247,36 @@ function followActivity() {
   $('latest').hidden = state.pinned || state.tab !== 'activity';
 }
 
-function renderFiles() {
-  const all = state.graph?.modules || [];
-  const words = $('fileFilter').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const list = all.filter(m => words.every(w => {
-    if (w.startsWith('audited:')) return String(m.audited) === w.slice(8);
-    if (w.startsWith('dir:')) return m.file_path.toLowerCase().startsWith(w.slice(4));
-    return m.file_path.toLowerCase().includes(w);
-  }));
-  const shown = list.slice(0, 200);
-  $('fileCount').textContent = `Showing ${shown.length} of ${plural(all.length, 'file')}. Reviewing a file starts a separate run and costs money.`;
-  setHtml($('fileRows'), shown.map(m => `<tr><td>${esc(m.file_path)}</td><td class="num">${thousands(m.lines)}</td><td class="${m.audited ? '' : 'muted'}">${m.audited ? 'Opened' : 'Not opened'}</td><td class="num">${m.audited ? '' : `<button class="link" data-action="reviewFile" data-file="${esc(m.file_path)}">Review (paid)</button>`}</td></tr>`).join(''));
+let fileOffset = 0, fileRequest = 0, fileTimer;
+function changeFiles(offset, delay = 0) {
+  fileOffset = offset;
+  fileRequest++;
+  clearTimeout(fileTimer);
+  $('fileBack').disabled = $('fileMore').disabled = true;
+  $('fileCount').textContent = 'Searching files…';
+  setHtml($('fileRows'), '');
+  fileTimer = setTimeout(renderFiles, delay);
+}
+
+async function renderFiles() {
+  if (state.view !== 'details' || state.tab !== 'files' || !state.overview) return;
+  const id = state.runId, request = ++fileRequest, filter = $('fileFilter').value, offset = fileOffset;
+  const current = () => request === fileRequest && id === state.runId;
+  try {
+    const { modules: shown, matches, total } = await api(`/api/runs/${id}/files`, { filter, offset });
+    if (!current()) return;
+    if (offset && !shown.length) return changeFiles(0);
+    $('fileBack').disabled = offset === 0;
+    $('fileMore').disabled = offset + shown.length >= matches;
+    const range = matches <= 1 ? plural(matches, 'match', 'matches') : `Showing ${offset + 1} to ${offset + shown.length} of ${matches} matches`;
+    $('fileCount').textContent = `${range} across ${plural(total, 'indexed file')}. Reviewing a file starts a separate run and costs money.`;
+    setHtml($('fileRows'), shown.map(m => `<tr><td>${esc(m.file_path)}</td><td class="num">${thousands(m.lines)}</td><td class="${m.audited ? '' : 'muted'}">${m.audited ? 'Read in full' : 'Not read in full'}</td><td class="num">${m.audited ? '' : `<button class="link" data-action="reviewFile" data-file="${esc(m.file_path)}">Review (paid)</button>`}</td></tr>`).join(''));
+  } catch (e) {
+    if (!current()) return;
+    $('fileCount').textContent = `Could not load files. ${e.message}`;
+    $('fileBack').disabled = $('fileMore').disabled = true;
+    setHtml($('fileRows'), '');
+  }
 }
 
 /* Graph: goals, checks, facts and findings from left to right. */
@@ -1642,7 +1664,9 @@ $('findingSearch').addEventListener('input', renderFindings);
 $('statusFilter').addEventListener('change', renderFindings);
 $('proofFilter').addEventListener('change', renderFindings);
 $('gateSelect').addEventListener('change', renderGate);
-$('fileFilter').addEventListener('input', renderFiles);
+$('fileFilter').addEventListener('input', () => changeFiles(0, 180));
+$('fileBack').addEventListener('click', () => changeFiles(Math.max(0, fileOffset - 200)));
+$('fileMore').addEventListener('click', () => changeFiles(fileOffset + 200));
 $('view-details').addEventListener('scroll', followActivity);
 $('askForm').addEventListener('submit', e => { e.preventDefault(); sendQuestion(); });
 $('liveSteerForm').addEventListener('submit', e => { e.preventDefault(); liveSteer(); });

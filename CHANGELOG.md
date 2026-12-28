@@ -4,6 +4,9 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Find files throughout the project.** Run details now shows how many files
+  match your filter across the whole index. You can page through the results,
+  including files beyond the first 600.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts
@@ -113,10 +116,10 @@ release packaging, plus the v0.3.1 security hardening fixes.
   opaque credential vault.
 
 ### Live steering and active MCP tools
-- Added live worker visibility and steering controls: pause/resume (`p`), send
-  operator steering guidance (`s`), and cancel an active worker (`x`) in the
-  terminal UI or via the Live Control bar and `/api/live/*` endpoints in
-  `sekiwake ui`.
+- The review terminal shows active workers. Press `p` to pause or resume, `s`
+  to send guidance, or `x` to cancel a worker. The web controls require an
+  embedded workbench attached to the review. A separate `sekiwake ui` process
+  can follow the run but cannot steer it.
 - Added active MCP tools `review_changes` (diff-scoped security review) and
   `verify_finding` (`$0` replay or on-demand live/twin verification) to
   `sekiwake mcp`. Agents reach only loopback unless you start the server with

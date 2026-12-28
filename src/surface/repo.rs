@@ -358,6 +358,16 @@ pub fn untested_assets(
     })
 }
 
+/// Count unread lines against the current file length, including after a reindex.
+pub(crate) fn unread_counter(
+    conn: &Connection,
+    target_id: i64,
+    run_id: i64,
+) -> Result<impl Fn(&str, i64) -> i64, String> {
+    let read = lines_read_by_file(conn, target_id, run_id)?;
+    Ok(move |path: &str, total: i64| count_lines(&unread_ranges(read.get(path), total)))
+}
+
 /// The one source for every coverage number the user sees. Counts code files outside
 /// tests, or every readable file when the repository has none in a known language.
 pub fn coverage_counts(
@@ -383,7 +393,7 @@ pub fn coverage_counts(
         if files.iter().any(|(path, _)| is_code_file(path)) {
             files.retain(|(path, _)| is_code_file(path));
         }
-        let read = lines_read_by_file(conn, target_id, run_id)?;
+        let count_unread = unread_counter(conn, target_id, run_id)?;
         let mut counts = CoverageCounts {
             entry_points_audited: entry_points_audited as usize,
             entry_points_total: entry_points_total as usize,
@@ -391,7 +401,7 @@ pub fn coverage_counts(
             ..CoverageCounts::default()
         };
         for (path, total) in files {
-            let unread = count_lines(&unread_ranges(read.get(&path), total));
+            let unread = count_unread(&path, total);
             counts.lines_total += total as usize;
             counts.lines_read += (total - unread) as usize;
             if unread == 0 {

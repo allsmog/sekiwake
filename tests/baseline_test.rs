@@ -8273,6 +8273,102 @@ fn spawn_demo_workbench(data: &std::path::Path, open_files: u32) -> (std::proces
     panic!("workbench did not answer within 30 seconds");
 }
 
+#[test]
+fn workbench_searches_every_indexed_file_and_pages_matches() {
+    use std::io::{Read, Write};
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let root = temp_dir("webui-files");
+    let data = root.join("data");
+    let (child, port) = spawn_demo_workbench(&data, 256);
+    let server = Server(child);
+    let store = Store::open(&data).unwrap();
+    // A million lines of index metadata. Retired paths stay in the database.
+    store.with_conn(|conn| conn.execute_batch(
+        "UPDATE assets SET line_end = NULL WHERE kind = 'module';
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 1000)
+         INSERT INTO assets(target_id, kind, canonical_key, file_path, line_end)
+         SELECT (SELECT target_id FROM runs WHERE id=1), 'module', printf('lib/%04d.rs', i),
+                printf('lib/%04d.rs', i), 1000 FROM seq;
+         INSERT INTO assets(target_id, kind, canonical_key, file_path, line_end)
+         SELECT target_id, 'module', 'Z/É%_.rs', 'Z/É%_.rs', 1 FROM runs WHERE id=1;
+         INSERT INTO exploration_anchors(node_id,asset_id)
+         SELECT id, last_insert_rowid() FROM exploration_nodes WHERE run_id=1 AND kind='goal' LIMIT 1;
+         INSERT INTO lines_read(node_id,asset_id,line_start,line_end)
+         SELECT node_id, asset_id, 1, 1 FROM exploration_anchors
+         WHERE asset_id=(SELECT id FROM assets WHERE file_path='Z/É%_.rs');"
+    ).map_err(|e| e.to_string())).unwrap();
+    let home = workbench_get(port, "/").unwrap().1;
+    let token = home
+        .split_once("name=\"sekiwake-token\" content=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let page = |id: i64, query: &str, offset: i64, code: u16| {
+        let body = json!({"filter": query, "offset": offset}).to_string();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(socket, "POST /api/runs/{id}/files HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Sekiwake-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut raw = String::new();
+        socket.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {code} ")), "{head}");
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let graph: serde_json::Value =
+        serde_json::from_str(&workbench_get(port, "/api/runs/1/graph").unwrap().1).unwrap();
+    assert_eq!(graph["modules"].as_array().unwrap().len(), 600);
+    let first = page(1, "", 0, 200);
+    assert_eq!(first["total"], 1001);
+    assert_eq!(first["matches"], 1001);
+    assert_eq!(first["modules"].as_array().unwrap().len(), 200);
+    let after = page(1, "dir:LIB/ audited:false", 600, 200);
+    assert_eq!(after["matches"], 1000);
+    assert_eq!(after["modules"][0]["file_path"], "lib/0601.rs");
+    let last = page(1, "dir:z/ é%_ audited:true", 0, 200);
+    assert_eq!(last["total"], 1001);
+    assert_eq!(last["matches"], 1);
+    assert_eq!(last["modules"], page(1, "", 1000, 200)["modules"]);
+    assert_eq!(last["modules"][0]["file_path"], "Z/É%_.rs");
+    // The original full-read marker stays in storage when the next index sees more lines.
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE assets SET line_end=2 WHERE file_path='Z/É%_.rs'",
+                [],
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(page(1, "dir:z/ audited:true", 0, 200)["matches"], 0);
+    let partial = page(1, "dir:z/ audited:false", 0, 200);
+    assert_eq!(partial["modules"][0]["lines"], 2);
+    assert_eq!(partial["modules"][0]["audited"], false);
+    let summary: serde_json::Value =
+        serde_json::from_str(&workbench_get(port, "/api/runs/1/overview").unwrap().1).unwrap();
+    assert_eq!(summary["coverage"]["modules_in_part"], 1);
+    assert_eq!(summary["coverage"]["modules_audited"], 0);
+    assert_eq!(page(1, "absent", 0, 200)["matches"], 0);
+    page(1, "", -1, 400);
+    page(1, &"x".repeat(1025), 0, 400);
+    page(1, &"x".repeat(257), 0, 400);
+    page(1, &"é".repeat(256), 0, 200);
+    page(1, &"𐐀".repeat(129), 0, 400);
+    page(9999, "", 0, 404);
+    drop(server);
+    drop(store);
+    let _ = fs::remove_dir_all(root);
+}
+
 /// Names of inline event handler attributes (`onclick=` and friends) in `page`.
 fn inline_handlers(page: &str) -> Vec<String> {
     page.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '`')
