@@ -13,7 +13,7 @@ use strands::{Agent, Error, ModelStreamEvent, Usage};
 use crate::investigation::repo::save_run_spend;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
-use crate::runtime::{CustomPrice, lookup_failover};
+use crate::runtime::{CustomPrice, custom_price_for, lookup_failover, strip_snapshot_date};
 
 /// Default `--limit`. Before the limit was a real counter, saved benchmark runs at the old
 /// default of 60 took 56 to 205 model turns, and up to 261 with live or twin verification.
@@ -136,41 +136,11 @@ const LONG_PROMPT_MODEL: &str = "claude-haiku-5-5";
 const LONG_PROMPT_TOKENS: u64 = 100_000;
 const LONG_PROMPT_MULTIPLIER: f64 = 5.0;
 
-fn strip_snapshot_date(id: &str) -> &str {
-    if let Some((name, date)) = id.rsplit_once('-')
-        && date.len() == 8
-        && date.bytes().all(|b| b.is_ascii_digit())
-    {
-        return name;
-    }
-    let b = id.as_bytes();
-    let dated = b.len() > 11
-        && b[b.len() - 11] == b'-'
-        && b[b.len() - 6] == b'-'
-        && b[b.len() - 3] == b'-'
-        && b[b.len() - 10..]
-            .iter()
-            .enumerate()
-            .all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit());
-    if dated { &id[..b.len() - 11] } else { id }
-}
-
 /// Finds a price by exact model name, allowing a trailing `-YYYYMMDD` or `-YYYY-MM-DD` date.
 fn price_for(model: &str) -> Option<&'static (&'static str, f64, f64, f64)> {
     let id = model.trim().to_ascii_lowercase();
     let name = strip_snapshot_date(&id);
     PRICES.iter().find(|price| price.0 == name)
-}
-
-fn custom_price_for(
-    custom_prices: &BTreeMap<String, CustomPrice>,
-    model: &str,
-) -> Option<CustomPrice> {
-    let id = model.trim().to_ascii_lowercase();
-    custom_prices
-        .get(&id)
-        .copied()
-        .or_else(|| custom_prices.get(strip_snapshot_date(&id)).copied())
 }
 
 fn compute_cost_usd(input: f64, output: f64, cache_read: f64, usage: TokenUsage) -> f64 {

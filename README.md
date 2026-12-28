@@ -134,7 +134,15 @@ price_input_per_mtok = 0.0
 price_output_per_mtok = 0.0
 ```
 
-Run a review or check profile health without exposing keys:
+For a loopback `openai-compatible` profile such as `ollama`, source builds
+after v0.4.0 use a local placeholder by default. If that server requires a key,
+set `api_key_env = "LOCAL_MODEL_KEY"` in the profile and put the key in that
+environment variable. Keep keys out of the file. Set both input and output
+rates when you specify prices. Use explicit zeros for a free local model.
+Give models with different rates distinct IDs within a fallback chain.
+
+In these source builds, `sekiwake check` confirms that every configured fallback
+has the keys it needs. This local check does not contact the provider.
 
 ```bash
 sekiwake ../my-app --profile ollama
@@ -311,7 +319,7 @@ These belong to a review, `sekiwake <repo>`:
 | --- | --- |
 | `--model <MODEL>` | Select an Anthropic `claude-*` or OpenAI `gpt-*`, `o1*`, `o3*`, or `o4*` model. No automatic provider switch. |
 | `--profile <NAME>` | Use a named model profile (and any configured `fallback` chain) from `~/.sekiwake/config.toml`. Cannot be combined with `--model`. |
-| `--planner-model <MODEL>` | Choose a model for threat modeling and planning. Defaults to `--model` or `--profile`. |
+| `--planner-model <MODEL>` | Use the review model by default. A different planner uses its default provider. Source builds after v0.4.0 reject a separate planner whose ID matches a custom price in your profile or a fallback. |
 | `--goal <TEXT>` | Focus the review on a specific question. |
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
 | `--allow-host <HOST>` | Allowlist an exact non-loopback or HTTPS target host for `--url` (repeatable; no wildcards). |

@@ -115,7 +115,7 @@ pub fn build_model_with_base_url(
 ) -> Result<Arc<dyn Model>, String> {
     let url = base_url.map(str::trim).filter(|s| !s.is_empty());
     let custom_env = api_key_env.map(str::trim).filter(|s| !s.is_empty());
-    let api_key = resolve_api_key(kind, model_id, url, custom_env)?;
+    let api_key = resolve_api_key(kind, model_id, url, custom_env, read_env)?;
     match kind {
         ProviderKind::Anthropic => AnthropicModel::new(AnthropicModelOptions {
             model_id: Some(model_id.to_owned()),
@@ -157,17 +157,14 @@ fn resolve_api_key(
     model: &str,
     url: Option<&str>,
     custom_env: Option<&str>,
+    read_env: impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
     if kind == ProviderKind::OpenAICompatible {
         let u =
             url.ok_or_else(|| format!("openai-compatible model '{model}' requires base_url"))?;
-        if let Some(env) = custom_env {
-            return read_env(env).ok_or_else(|| missing_key_err(env, model));
+        if custom_env.is_none() && is_loopback_base_url(u) {
+            return Ok("local".to_owned());
         }
-        if is_loopback_base_url(u) {
-            return Ok(read_env("OPENAI_API_KEY").unwrap_or_else(|| "local".to_owned()));
-        }
-        return read_env(kind.key_env()).ok_or_else(|| missing_key_err(kind.key_env(), model));
     }
     let env = custom_env.unwrap_or_else(|| kind.key_env());
     if let Some(key) = read_env(env) {
@@ -206,14 +203,15 @@ pub fn build_model_from_profile(
     profile_name: &str,
 ) -> Result<ResolvedModel, String> {
     let chain = cfg.fallback_chain(profile_name)?;
-    let primary = chain
-        .first()
-        .copied()
-        .ok_or_else(|| missing_profile(cfg, profile_name))?;
+    let Some(&primary) = chain.first() else {
+        return Err(missing_profile(cfg, profile_name));
+    };
     let provider = ProviderKind::parse(&primary.provider)?;
-    let (mut built, mut custom_prices) = (Vec::with_capacity(chain.len()), BTreeMap::new());
+    let custom_prices = super::profile_prices(&chain)?;
+    let mut built = Vec::with_capacity(chain.len());
     for (idx, p) in chain.iter().enumerate() {
         let k = ProviderKind::parse(&p.provider)?;
+        let role = if idx == 0 { "profile" } else { "fallback" };
         let m = build_model_with_base_url(
             k,
             &p.model,
@@ -221,25 +219,12 @@ pub fn build_model_from_profile(
             p.api_key_env.as_deref(),
             p.max_tokens,
         )
-        .map_err(|e| {
-            format!(
-                "{} '{}': {e}",
-                if idx == 0 { "profile" } else { "fallback" },
-                p.name
-            )
-        })?;
-        if let Some(price) = p.custom_price() {
-            custom_prices.insert(p.model.to_ascii_lowercase(), price);
-        }
+        .map_err(|e| format!("{role} '{}': {e}", p.name))?;
         built.push((p.model.clone(), m));
     }
     let fallback_models: Vec<String> = built.iter().skip(1).map(|(id, _)| id.clone()).collect();
-    let model: Arc<dyn Model> = if built.len() == 1 {
-        built
-            .into_iter()
-            .next()
-            .map(|(_, m)| m)
-            .ok_or_else(|| missing_profile(cfg, profile_name))?
+    let model: Arc<dyn Model> = if let [(_, only)] = built.as_slice() {
+        only.clone()
     } else {
         FailoverModel::new(built)?
     };
@@ -272,37 +257,41 @@ pub fn profile_health_summary(cfg: &SekiwakeConfig) -> Vec<ProfileStatus> {
     cfg.profiles
         .values()
         .map(|p| {
-            let (key_env, key_present, ready, note) = match ProviderKind::parse(&p.provider).ok() {
-                None => (
-                    p.api_key_env.clone(),
-                    false,
-                    false,
-                    format!("unsupported provider '{}'", p.provider),
-                ),
-                Some(ProviderKind::OpenAICompatible)
-                    if p.api_key_env.is_none()
-                        && p.base_url.as_deref().is_some_and(is_loopback_base_url) =>
+            let kind = ProviderKind::parse(&p.provider);
+            let key_env = p.api_key_env.clone().or_else(|| match &kind {
+                Ok(ProviderKind::OpenAICompatible)
+                    if p.base_url.as_deref().is_some_and(is_loopback_base_url) =>
                 {
-                    (
-                        None,
-                        true,
-                        true,
-                        "ready (local loopback; no API key required)".to_owned(),
-                    )
+                    None
                 }
-                Some(k) => {
-                    let env = p
-                        .api_key_env
-                        .clone()
-                        .unwrap_or_else(|| k.key_env().to_owned());
-                    let ok = read_env(&env).is_some();
-                    let note = if ok {
-                        format!("ready ({env} set)")
-                    } else {
-                        format!("missing {env}")
-                    };
-                    (Some(env), ok, ok, note)
+                Ok(k) => Some(k.key_env().to_owned()),
+                Err(_) => None,
+            });
+            let key_present =
+                kind.is_ok() && key_env.as_deref().is_none_or(|env| read_env(env).is_some());
+            let check = kind.and_then(|_| {
+                let chain = cfg.fallback_chain(&p.name)?;
+                super::profile_prices(&chain)?;
+                if key_present {
+                    for backup in chain.into_iter().skip(1) {
+                        resolve_api_key(
+                            ProviderKind::parse(&backup.provider)?,
+                            &backup.model,
+                            backup.base_url.as_deref(),
+                            backup.api_key_env.as_deref(),
+                            read_env,
+                        )
+                        .map_err(|e| format!("fallback '{}': {e}", backup.name))?;
+                    }
                 }
+                Ok(())
+            });
+            let ready = key_present && check.is_ok();
+            let note = match (check, &key_env) {
+                (Err(error), _) => error,
+                (_, Some(env)) if key_present => format!("ready ({env} set)"),
+                (_, Some(env)) => format!("missing {env}"),
+                (_, None) => "ready (local loopback; no API key required)".to_owned(),
             };
             ProfileStatus {
                 name: p.name.clone(),
@@ -505,4 +494,29 @@ fn contains_code(haystack: &str, code: &str) -> bool {
         start = abs + 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_loopback_only_uses_an_explicit_key() {
+        let read = |name: &str| match name {
+            "OPENAI_API_KEY" => Some("ambient".to_owned()),
+            "LOCAL_KEY" => Some("selected".to_owned()),
+            _ => None,
+        };
+        let resolve = |url, key| {
+            resolve_api_key(ProviderKind::OpenAICompatible, "test", Some(url), key, read)
+        };
+        let local = "http://127.0.0.1:8080/v1";
+        assert_eq!(resolve(local, None).unwrap(), "local");
+        assert_eq!(resolve(local, Some("LOCAL_KEY")).unwrap(), "selected");
+        assert!(resolve(local, Some("MISSING")).is_err());
+        assert_eq!(
+            resolve("https://service.example/v1", None).unwrap(),
+            "ambient"
+        );
+    }
 }

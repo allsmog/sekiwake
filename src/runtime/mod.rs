@@ -5,6 +5,7 @@ mod provider;
 pub use config::{
     CustomPrice, ModelProfile, SekiwakeConfig, default_config_path, load_config, parse_config,
 };
+pub(crate) use config::{custom_price_for, profile_prices, strip_snapshot_date};
 pub use fake_model::fake_model;
 pub(crate) use provider::lookup_failover;
 pub use provider::{

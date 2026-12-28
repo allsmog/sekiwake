@@ -28,17 +28,73 @@ pub struct ModelProfile {
 
 impl ModelProfile {
     pub fn custom_price(&self) -> Option<CustomPrice> {
-        let (i, o, c) = (
-            self.price_input_per_mtok,
-            self.price_output_per_mtok,
-            self.price_cache_read_per_mtok,
-        );
-        (i.is_some() || o.is_some() || c.is_some()).then_some(CustomPrice {
-            input_per_mtok: i.unwrap_or(0.0),
-            output_per_mtok: o.unwrap_or(0.0),
-            cache_read_per_mtok: c.unwrap_or(0.0),
+        Some(CustomPrice {
+            input_per_mtok: self.price_input_per_mtok?,
+            output_per_mtok: self.price_output_per_mtok?,
+            cache_read_per_mtok: self.price_cache_read_per_mtok.unwrap_or(0.0),
         })
     }
+}
+
+pub(crate) fn strip_snapshot_date(id: &str) -> &str {
+    if let Some((name, date)) = id.rsplit_once('-')
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+    {
+        return name;
+    }
+    let b = id.as_bytes();
+    let dated = b.len() > 11
+        && b[b.len() - 11] == b'-'
+        && b[b.len() - 6] == b'-'
+        && b[b.len() - 3] == b'-'
+        && b[b.len() - 10..]
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit());
+    if dated { &id[..b.len() - 11] } else { id }
+}
+
+pub(crate) fn custom_price_for(
+    custom_prices: &BTreeMap<String, CustomPrice>,
+    model: &str,
+) -> Option<CustomPrice> {
+    let id = model.trim().to_ascii_lowercase();
+    custom_prices
+        .get(&id)
+        .copied()
+        .or_else(|| custom_prices.get(strip_snapshot_date(&id)).copied())
+}
+
+// The price lookup used by the meter must agree with every selected profile.
+// A normalized ID may refer to several endpoints, including a dated alias.
+pub(crate) fn profile_prices(
+    chain: &[&ModelProfile],
+) -> Result<BTreeMap<String, CustomPrice>, String> {
+    let mut prices = BTreeMap::new();
+    for p in chain {
+        if let Some(rate) = p.custom_price() {
+            prices.insert(p.model.trim().to_ascii_lowercase(), rate);
+        } else if p.price_input_per_mtok.is_some()
+            || p.price_output_per_mtok.is_some()
+            || p.price_cache_read_per_mtok.is_some()
+        {
+            return Err(format!(
+                "profile '{}' needs both price_input_per_mtok and price_output_per_mtok. Set both to 0 for a free model",
+                p.name
+            ));
+        }
+    }
+    if let Some(p) = chain
+        .iter()
+        .find(|p| p.custom_price() != custom_price_for(&prices, &p.model))
+    {
+        return Err(format!(
+            "conflicting prices for model '{}' in this fallback chain. Use distinct model IDs or matching rates",
+            p.model
+        ));
+    }
+    Ok(prices)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

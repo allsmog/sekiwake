@@ -466,6 +466,12 @@ api_key_env = "REMOTE_MODEL_KEY"
 price_input_per_mtok = 1.5
 price_output_per_mtok = 6.0
 
+[profiles.needs-key]
+provider = "openai-compatible"
+model = "local"
+base_url = "http://127.0.0.1:1/v1"
+fallback = ["remote-priced"]
+
 [profiles.priced-then-unpriced]
 provider = "openai-compatible"
 model = "custom-hosted-model"
@@ -481,6 +487,22 @@ base_url = "http://127.0.0.1:11434/v1"
 "#,
     )
     .expect("write config.toml");
+
+    let check = cli_cmd()
+        .arg("check")
+        .env("PATH", root.join("no-tools"))
+        .env("HOME", &root)
+        .env("SEKIWAKE_CONFIG", &cfg_path)
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        stdout.contains(
+            "needs-key: openai-compatible/local (fallback 'remote-priced': missing REMOTE_MODEL_KEY"
+        ),
+        "{stdout}"
+    );
 
     // Unknown profile lists available profiles.
     let bad_prof = cli_cmd()
@@ -568,6 +590,69 @@ base_url = "http://127.0.0.1:11434/v1"
     let conflict = resolve_cli_model(Some("gpt-5.4"), Some("ollama"));
     assert!(conflict.is_err());
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn standalone_planner_cannot_inherit_a_profile_price() {
+    let root = temp_dir("planner-prices");
+    let cfg_path = root.join("config.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[profiles.local]
+provider = "openai-compatible"
+model = "gpt-5.4"
+base_url = "http://127.0.0.1:1/v1"
+price_input_per_mtok = 0
+price_output_per_mtok = 0
+fallback = ["backup"]
+
+[profiles.backup]
+provider = "openai-compatible"
+model = "gpt-5-mini"
+base_url = "http://127.0.0.1:2/v1"
+price_input_per_mtok = 0
+price_output_per_mtok = 0
+"#,
+    )
+    .unwrap();
+
+    // The invalid range stops even a valid configuration before Git or the database.
+    let error = |planner: &str, limits: &[&str]| {
+        let out = cli_cmd()
+            .arg(&root)
+            .args(["--plain", "--profile", "local", "--planner-model", planner])
+            .args(limits)
+            .args(["--diff", "bad range"])
+            .env("HOME", &root)
+            .env("SEKIWAKE_CONFIG", &cfg_path)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for limits in [&[][..], &["--max-cost", "1"][..]] {
+        for planner in [
+            "GPT-5.4",
+            "gpt-5.4-20260101",
+            "gpt-5-mini",
+            "gpt-5-mini-2026-01-01",
+        ] {
+            let err = error(planner, limits);
+            assert!(
+                err.contains(&format!(
+                    "--planner-model '{planner}' conflicts with a custom profile price"
+                )),
+                "{err}"
+            );
+        }
+        let same = error(" gpt-5.4 ", limits);
+        assert!(same.contains("invalid git diff range"), "{same}");
+        let distinct = error("gpt-5", limits);
+        assert!(distinct.contains("missing OPENAI_API_KEY"), "{distinct}");
+    }
+    assert!(!root.join(".sekiwake").exists());
     let _ = fs::remove_dir_all(&root);
 }
 

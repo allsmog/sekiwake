@@ -4,6 +4,10 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Check the whole profile.** The local readiness check now covers fallback
+  keys and custom prices. A separate planner cannot inherit a profile rate.
+  Local OpenAI-compatible profiles use a placeholder unless you select a key
+  with `api_key_env`.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts

@@ -233,6 +233,18 @@ price_output_per_mtok = 0.0
 provider = "openai-compatible"
 model = "qwen2.5-coder:32b"
 base_url = "https://vllm.example.com/v1"
+
+[profiles.middle]
+provider = "openai-compatible"
+model = "middle"
+base_url = "http://127.0.0.1:1/v1"
+fallback = ["remote-vllm"]
+
+[profiles.primary]
+provider = "openai-compatible"
+model = "primary"
+base_url = "http://127.0.0.1:1/v1"
+fallback = ["middle"]
 "#,
     )
     .unwrap();
@@ -257,6 +269,14 @@ base_url = "https://vllm.example.com/v1"
     assert!(ollama_status.ready && ollama_status.is_default && ollama_status.key_env.is_none());
     let remote_status = health.iter().find(|s| s.name == "remote-vllm").unwrap();
     assert!(!remote_status.ready && remote_status.key_env.as_deref() == Some("OPENAI_API_KEY"));
+    let primary = health.iter().find(|s| s.name == "primary").unwrap();
+    assert!(primary.key_present && primary.key_env.is_none() && !primary.ready);
+    let err = build_model_from_profile(&cfg, "primary").err().unwrap();
+    assert!(
+        err.contains("fallback 'remote-vllm': missing OPENAI_API_KEY"),
+        "{err}"
+    );
+    assert_eq!(primary.note, err);
 
     // Direct helper check with custom env var
     let err = match build_model_with_base_url(
@@ -472,4 +492,78 @@ async fn metered_investigation_auto_attaches_failover_and_prices_active_fallback
     let cost = summary.spend.cost_usd.expect("cost priced for gpt-5.4");
     assert!(cost >= 0.39, "expected gpt-5.4 pricing, got {cost}");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn selected_chain_prices_must_match_the_meter_for_each_profile() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let mut cfg = parse_config(
+        r#"
+[profiles.local]
+provider = "openai-compatible"
+model = "private"
+base_url = "http://127.0.0.1:1/v1"
+price_input_per_mtok = 0
+price_output_per_mtok = 0
+fallback = ["backup"]
+
+[profiles.backup]
+provider = "openai-compatible"
+model = "PRIVATE"
+base_url = "http://127.0.0.1:2/v1"
+price_input_per_mtok = 3
+price_output_per_mtok = 4
+"#,
+    )
+    .unwrap();
+    assert!(build_model_from_profile(&cfg, "backup").is_ok());
+    let conflict = |cfg: &_| {
+        let error = build_model_from_profile(cfg, "local").err().unwrap();
+        assert!(error.contains("conflicting prices"), "{error}");
+    };
+    conflict(&cfg);
+    let status = |cfg: &_| {
+        profile_health_summary(cfg)
+            .into_iter()
+            .find(|p| p.name == "local")
+            .unwrap()
+    };
+    assert!(!status(&cfg).ready && status(&cfg).note.contains("conflicting prices"));
+    for profile in ["local", "backup"] {
+        for (input, output, cache) in [
+            (Some(1.0), None, None),
+            (None, Some(1.0), None),
+            (None, None, Some(1.0)),
+        ] {
+            let mut bad = cfg.clone();
+            let p = bad.profiles.get_mut(profile).unwrap();
+            p.price_input_per_mtok = input;
+            p.price_output_per_mtok = output;
+            p.price_cache_read_per_mtok = cache;
+            assert!(p.custom_price().is_none());
+            let error = build_model_from_profile(&bad, "local").err().unwrap();
+            assert!(
+                error.contains(profile)
+                    && error.contains("price_input_per_mtok")
+                    && error.contains("price_output_per_mtok"),
+                "{error}"
+            );
+            assert!(!status(&bad).ready && status(&bad).note == error);
+            if profile == "local" {
+                assert!(build_model_from_profile(&bad, "backup").is_ok());
+            }
+        }
+    }
+    let backup = cfg.profiles.get_mut("backup").unwrap();
+    backup.price_input_per_mtok = Some(0.);
+    backup.price_output_per_mtok = Some(0.);
+    assert!(build_model_from_profile(&cfg, "local").is_ok());
+    assert!(status(&cfg).ready);
+    for alias in ["PRIVATE", "private-20260101", "private-2026-01-01"] {
+        let backup = cfg.profiles.get_mut("backup").unwrap();
+        backup.model = alias.into();
+        backup.price_input_per_mtok = None;
+        backup.price_output_per_mtok = None;
+        conflict(&cfg);
+    }
 }

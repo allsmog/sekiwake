@@ -236,7 +236,7 @@ struct ReviewArgs {
     #[command(flatten)]
     model: ModelArgs,
 
-    /// Optional stronger model for threat modeling and planning (defaults to --model).
+    /// Threat modeling and planning use the primary model by default. A different ID uses its own default provider.
     #[arg(long, value_name = "MODEL", help_heading = "Model and method")]
     planner_model: Option<String>,
 
@@ -747,10 +747,7 @@ fn validate_cli_budget(
     let cfg = load_config(None)?;
     if let Some(name) = selected_profile(&cfg, args.model.as_deref(), args.profile.as_deref())? {
         let chain = cfg.fallback_chain(name)?;
-        let prices: BTreeMap<_, _> = chain
-            .iter()
-            .filter_map(|p| Some((p.model.to_ascii_lowercase(), p.custom_price()?)))
-            .collect();
+        let prices = crate::runtime::profile_prices(&chain)?;
         // A fallback can take over mid-run, so the cap must hold for every model in the chain.
         let models: Vec<&str> = chain
             .iter()
@@ -1105,7 +1102,14 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
     // Check provider key(s) before opening DB or starting any work.
     let resolved = resolve_cli_model(cli.model.model.as_deref(), cli.model.profile.as_deref())?;
     let planner_model = match cli.planner_model.as_deref() {
-        Some(pm) if pm.trim() != resolved.model_id.trim() => Some(build_live_model(pm)?.1),
+        Some(pm) if pm.trim() != resolved.model_id.trim() => {
+            if crate::runtime::custom_price_for(&resolved.custom_prices, pm).is_some() {
+                return Err(format!(
+                    "--planner-model '{pm}' conflicts with a custom profile price. Omit --planner-model or choose a different model ID"
+                ));
+            }
+            Some(build_live_model(pm)?.1)
+        }
         _ => None,
     };
 
