@@ -4,6 +4,8 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Use the installed command right away.** The quickstart adds the default
+  install folder to the current terminal before the free demo.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts
