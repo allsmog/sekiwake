@@ -4,6 +4,8 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Find the full report on the runner.** The Action summary now points to
+  the report path when there are more than 20 findings.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts

@@ -239,22 +239,56 @@ sekiwake report 1 --format sarif --output run-1.sarif
 
 ### Run in GitHub Actions
 
-Use the included reusable action for PR-diff reviews with SARIF Code Scanning
-upload, severity gating (`fail-on`), or `$0` fix-assertion gates. When
-`fail-on` is set, SARIF is still uploaded to Code Scanning before the step
-exits non-zero:
+This example runs manually on a trusted branch named `review`. Store
+`ANTHROPIC_API_KEY` as a repository secret. The review sends code to the
+provider and incurs model charges.
+
+The diff needs both `origin/main` and `HEAD`, so the example
+[fetches the full history](https://github.com/actions/checkout#fetch-all-history-for-all-tags-and-branches).
+For [SARIF uploads to Code Scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file),
+grant `security-events: write` and `contents: read`. Private repositories also
+need `actions: read`.
 
 ```yaml
-- uses: allsmog/sekiwake@v0.4.0
-  with:
-    mode: review
-    diff: origin/main..HEAD
-    max-cost: "0.50"
-    fail-on: high
-    sarif-upload: "true"
-  env:
-    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+on: workflow_dispatch
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/review'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read  # Private repositories only
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: allsmog/sekiwake@v0.4.0
+        with:
+          mode: review
+          diff: origin/main..HEAD
+          max-cost: "0.50"
+          fail-on: high
+          sarif-upload: "true"
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
+
+When a review produces SARIF and trips the severity gate, the action tries
+to upload the report before returning the failure. Set `sarif-upload: "false"`
+to skip the upload. The `sarif-file` output gives the file path on the runner.
+
+The ref after `@` selects the action code. By default the action downloads
+the binary for the version in its `Cargo.toml`. Use `version` to request a
+different release or `latest`. If the action's own release or `latest` has
+no binary for the runner, the action can build its own source with Cargo.
+Check the **Install Sekiwake** step for the version that ran. The v0.4.0
+binary counts every finding for `fail-on`, including fixed and dismissed ones.
+
+If the runner already has a saved run, use `mode: replay` with `run-id`
+and `assert-fixed: "true"` to check the fix without model charges.
 
 ### Triage and steer in the local web workbench
 

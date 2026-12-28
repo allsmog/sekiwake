@@ -301,7 +301,7 @@ runs:
                 )
             if len(rows) > 20:
                 summary_lines.append(
-                    f"\n_Showing first 20 of {len(rows)} findings. See uploaded SARIF for full results._"
+                    f"\n_Showing first 20 of {len(rows)} findings. The `sarif-file` output gives the full report path on the runner._"
                 )
         else:
             summary_lines.append("No findings reported.")
@@ -422,5 +422,5 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         GATE_EXIT_CODE: ${{ steps.run.outputs.gate-exit-code }}
       run: |
-        echo "::error::Sekiwake --fail-on '${INPUT_FAIL_ON}' severity gate failed (SARIF uploaded above)."
+        echo "::error::Sekiwake --fail-on '${INPUT_FAIL_ON}' severity gate failed."
         exit "${GATE_EXIT_CODE:-1}"

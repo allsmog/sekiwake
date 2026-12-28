@@ -241,7 +241,7 @@ fn release_ci_and_action_workflows_satisfy_distribution_invariants() {
     assert!(ci.contains("runs-on: windows-latest"));
     assert!(ci.contains("cargo check --all-targets"));
 
-    // action.yml: fail-on, allow-host, profile inputs + deferred failure after SARIF upload.
+    // Defer a severity failure until after the optional upload step.
     for needle in [
         "fail-on:",
         "allow-host:",
@@ -261,12 +261,22 @@ fn release_ci_and_action_workflows_satisfy_distribution_invariants() {
     let upload_idx = action
         .find("github/codeql-action/upload-sarif@v4")
         .expect("upload-sarif step");
+    let upload_step = action[..upload_idx].rsplit_once("- name:").unwrap().1;
+    assert!(upload_step.contains("inputs.sarif-upload == 'true'"));
+    assert!(upload_step.contains("inputs.mode == 'review'"));
+    assert!(upload_step.contains("steps.run.outputs.sarif-file != ''"));
+    for claim in ["uploaded SARIF", "SARIF uploaded above"] {
+        assert!(
+            !action.contains(claim),
+            "Upload can be disabled. Remove `{claim}`"
+        );
+    }
     let gate_idx = action
         .find("steps.run.outputs.gate-failed == 'true'")
         .expect("deferred gate step");
     assert!(
         gate_idx > upload_idx,
-        "deferred gate failure step must run AFTER SARIF upload"
+        "deferred gate failure must follow the optional SARIF upload step"
     );
     assert!(
         !action.contains(".tar.gz"),
