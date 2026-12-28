@@ -4,6 +4,10 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Resume as soon as the review ends.** A copied file handle no longer keeps
+  the run locked after its owner finishes. Closing an old terminal leaves a
+  resumed review running. A run that finishes while you request a resume
+  stays complete.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts
