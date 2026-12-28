@@ -16,13 +16,13 @@ use crate::governance::{
     ScopedTarget, frame_untrusted, fresh_nonce, has_local_image, redact_secrets,
 };
 use crate::investigation::{
-    BudgetTracker, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
-    LiveHandle, RunBudget, cancel_live_run, cancel_live_worker, list_runs, load_run, pause_live,
-    push_live_steering, recent_activity, replay_finding, resume_live, retest_with_model,
-    rounded_cost_usd, start_file_audit,
+    AuditModel, DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE,
+    LiveHandle, RunBudget, audit_with_selection, cancel_live_run, cancel_live_worker, list_runs,
+    load_run, pause_live, push_live_steering, recent_activity, replay_finding, resume_live,
+    retest_metered,
 };
 use crate::platform::Store;
-use crate::runtime::{DEFAULT_MODEL, build_live_model};
+use crate::runtime::ResolvedModel;
 use crate::surface::coverage_counts;
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
@@ -123,6 +123,17 @@ pub async fn serve_ui_with_live(
     target: Option<ScopedTarget>,
     live: Option<LiveHandle>,
 ) -> Result<(), String> {
+    serve_workbench(store, port, target, live, None).await
+}
+
+pub(super) async fn serve_workbench(
+    store: Store,
+    port: u16,
+    target: Option<ScopedTarget>,
+    live: Option<LiveHandle>,
+    paid: Option<ResolvedModel>,
+) -> Result<(), String> {
+    let paid = paid.map(Arc::new);
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr)
         .await
@@ -144,6 +155,7 @@ pub async fn serve_ui_with_live(
         let st = store.clone();
         let target = target.clone();
         let lv = live.clone();
+        let paid = paid.clone();
         let token = Arc::clone(&session_token);
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(8192);
@@ -224,8 +236,16 @@ pub async fn serve_ui_with_live(
             let resp = if method == "GET" && (path == "/" || path == "/index.html") {
                 HttpResponse::workbench_with_token(Some(&token))
             } else {
-                handle_api_request_with_live(&st, target.as_ref(), lv.as_ref(), method, path, &body)
-                    .await
+                route(
+                    &st,
+                    target.as_ref(),
+                    lv.as_ref(),
+                    paid.as_deref(),
+                    method,
+                    path,
+                    &body,
+                )
+                .await
             };
             let _ = write_http_response(&mut stream, &resp).await;
         });
@@ -379,6 +399,24 @@ pub async fn handle_api_request_with_live(
     path: &str,
     body: &str,
 ) -> HttpResponse {
+    route(store, target, live, None, method, path, body).await
+}
+
+async fn route(
+    store: &Store,
+    target: Option<&ScopedTarget>,
+    live: Option<&LiveHandle>,
+    paid: Option<&ResolvedModel>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> HttpResponse {
+    let selected = || {
+        paid.ok_or_else(|| {
+            "Restart `sekiwake ui` with --profile NAME or --model MODEL for paid actions".to_owned()
+        })
+        .and_then(ResolvedModel::for_action)
+    };
     if method == "GET" && (path == "/" || path == "/index.html") {
         return HttpResponse::workbench_with_token(None);
     }
@@ -389,7 +427,7 @@ pub async fn handle_api_request_with_live(
         };
     }
     if method == "GET" && path == "/api/preflight" {
-        return HttpResponse::ok_json(query_preflight().await);
+        return HttpResponse::ok_json(query_preflight(paid).await);
     }
     if path == "/api/live" || path.starts_with("/api/live/") {
         return handle_live_api(live, method, path, body);
@@ -479,10 +517,15 @@ pub async fn handle_api_request_with_live(
             if !req.force_llm {
                 return replay_response(store, target, finding_id).await;
             }
-            match retest_with_model(store, finding_id, None).await {
+            let model = match selected().and_then(|p| RunBudget::default().meter(&p)) {
+                Ok(m) => m,
+                Err(e) => return HttpResponse::err_json(409, e),
+            };
+            match retest_metered(store, finding_id, &model).await {
                 Ok((verdict, notes)) => HttpResponse::ok_json(json!({
                     "finding_id": finding_id,
                     "verdict": verdict,
+                    "cost_usd": model.budget().spend().reported_cost(),
                     "notes": notes,
                 })),
                 Err(e) => HttpResponse::err_json(409, e),
@@ -501,7 +544,7 @@ pub async fn handle_api_request_with_live(
             if req.question.trim().is_empty() {
                 return HttpResponse::err_json(400, "question must not be empty");
             }
-            match answer_side_question(store, run_id, &req).await {
+            match answer_side_question(store, run_id, &req, paid).await {
                 Ok(v) => HttpResponse::ok_json(v),
                 Err(e) => HttpResponse::err_json(500, e),
             }
@@ -516,7 +559,11 @@ pub async fn handle_api_request_with_live(
                     "invalid JSON body; expected {\"file_path\": ...}",
                 );
             };
-            match start_file_audit(store, run_id, &req.file_path, None).await {
+            let model = match selected() {
+                Ok(m) => AuditModel::Selected(m),
+                Err(e) => return HttpResponse::err_json(409, e),
+            };
+            match audit_with_selection(store, run_id, &req.file_path, model).await {
                 Ok((new_run_id, limit)) => HttpResponse::ok_json(json!({
                     "run_id": new_run_id,
                     "limit": limit,
@@ -626,13 +673,8 @@ fn detect_codeql() -> bool {
     false
 }
 
-async fn query_preflight() -> Value {
-    let anthropic_key_set = std::env::var("ANTHROPIC_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    let openai_key_set = std::env::var("OPENAI_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
+async fn query_preflight(paid: Option<&ResolvedModel>) -> Value {
+    let key_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
     let (twin_c_image, twin_foundry_image, twin_node_image, codeql_available) =
         tokio::task::spawn_blocking(|| {
             (
@@ -647,8 +689,14 @@ async fn query_preflight() -> Value {
 
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "anthropic_key_set": anthropic_key_set,
-        "openai_key_set": openai_key_set,
+        "paid_model": paid.map(|p| {
+            let mut label = format!("{}/{}", p.provider.as_str(), p.model_id);
+            if !p.profile_name.is_empty() { label.push_str(&format!(" (profile {})", p.profile_name)); }
+            if !p.fallback_models.is_empty() { label.push_str(&format!(" with fallback to {}", p.fallback_models.join(", "))); }
+            redact_secrets(&label)
+        }),
+        "anthropic_key_set": key_set("ANTHROPIC_API_KEY"),
+        "openai_key_set": key_set("OPENAI_API_KEY"),
         "twin_c_image": twin_c_image,
         "twin_foundry_image": twin_foundry_image,
         "twin_node_image": twin_node_image,
@@ -822,14 +870,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
         let lanes: Vec<Value> = by_lane
             .into_iter()
             .map(|(lane, a)| {
-                let cost = rounded_cost_usd(
-                    &run.model,
-                    a.input_tokens,
-                    a.output_tokens,
-                    a.cache_read_tokens,
-                    a.cache_write_tokens,
-                )
-                .filter(|_| run.est_cost_usd.is_some());
+                // Activity stores no per-call model or rate. The metered run total is authoritative.
                 json!({
                     "lane": lane,
                     "tool_calls": a.tool_calls,
@@ -838,7 +879,7 @@ fn query_run_overview(store: &Store, run_id: i64) -> Result<Value, String> {
                     "output_tokens": a.output_tokens,
                     "cache_read_tokens": a.cache_read_tokens,
                     "cache_write_tokens": a.cache_write_tokens,
-                    "est_cost_usd": cost,
+                    "est_cost_usd": null,
                 })
             })
             .collect();
@@ -1092,14 +1133,10 @@ async fn answer_side_question(
     store: &Store,
     run_id: i64,
     req: &SideQuestionRequest,
+    paid: Option<&ResolvedModel>,
 ) -> Result<Value, String> {
     let overview = query_run_overview(store, run_id)?;
     let graph = query_run_graph(store, run_id)?;
-    let model_id = overview["run"]["model"]
-        .as_str()
-        .unwrap_or(DEFAULT_MODEL)
-        .to_owned();
-
     // Assemble a bounded, immutable context snapshot from SQLite + SHA-256 blobs.
     // Never touches or mutates the run's exploration graph or active workers.
     let mut snapshot = format!(
@@ -1168,10 +1205,9 @@ async fn answer_side_question(
     }
     snapshot.truncate(snapshot.floor_char_boundary(16 * 1024));
 
-    // Try live LLM single-shot tool-free answer if an API key is configured; otherwise
-    // fall back to deterministic offline snapshot search so /btw works even offline ($0).
-    let mut offline_reason = "no API key set".to_owned();
-    if let Ok((_, model)) = build_live_model(&model_id) {
+    // A saved model ID never selects a destination for code.
+    if let Some(selected) = paid {
+        let selected = selected.for_action()?;
         let framed = frame_untrusted(&fresh_nonce(), "run snapshot", &snapshot);
         let mut prompt = format!("Immutable audit snapshot (read-only):\n{framed}\n\n");
         if !req.history.is_empty() {
@@ -1183,14 +1219,11 @@ async fn answer_side_question(
         }
         prompt.push_str(&format!("Operator question: {}", req.question.trim()));
 
-        let budget = BudgetTracker::new(
-            &model_id,
-            RunBudget {
-                max_turns: Some(SIDE_QUESTION_MAX_TURNS),
-                ..Default::default()
-            },
-        );
-        let model = budget.meter(model, &model_id);
+        let model = RunBudget {
+            max_turns: Some(SIDE_QUESTION_MAX_TURNS),
+            ..Default::default()
+        }
+        .meter(&selected)?;
         let mut agent = Agent::builder()
             .model(model.model())
             .printer(false)
@@ -1209,20 +1242,17 @@ async fn answer_side_question(
         };
         let res = agent.invoke_with(prompt, opts).await;
         let _ = agent.shutdown().await;
-        match res {
-            Ok(r) => {
-                return Ok(json!({
-                    "mode": "llm",
-                    "model": model_id,
-                    "cost_usd": budget.spend().cost_usd,
-                    "answer": r.to_string(),
-                }));
-            }
-            Err(e) => offline_reason = format!("model call failed: {e}"),
-        }
+        let answer = res.map_err(|_| "The model did not answer. Charges may apply.")?;
+        return Ok(json!({
+            "mode": "llm",
+            "model": crate::runtime::lookup_failover(&selected.model)
+                .map_or(selected.model_id, |m| m.active_model_id().to_owned()),
+            "cost_usd": model.budget().spend().reported_cost(),
+            "answer": answer.to_string(),
+        }));
     }
 
-    // Offline deterministic fallback over the immutable snapshot.
+    // Search the immutable snapshot when no model was selected.
     let q_low = req.question.to_ascii_lowercase();
     let terms: Vec<&str> = q_low
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '/' && c != '#')
@@ -1237,13 +1267,13 @@ async fn answer_side_question(
     }
     let answer = if matches.is_empty() {
         format!(
-            "(Free answer from the saved run, {offline_reason}.) Run #{run_id} has {} findings and {} recorded facts. Mention a finding like @#1 or a file path like @routes/login.ts to inspect its snapshot details.",
+            "(Free answer from the saved run.) Run #{run_id} has {} findings and {} recorded facts. Mention a finding like @#1 or a file path like @routes/login.ts to inspect its snapshot details.",
             overview["findings"].as_array().map(Vec::len).unwrap_or(0),
             graph["facts"].as_array().map(Vec::len).unwrap_or(0),
         )
     } else {
         format!(
-            "(Free answer from the saved run, {offline_reason}:)\n{}",
+            "(Free answer from the saved run.)\n{}",
             matches.into_iter().take(12).collect::<Vec<_>>().join("\n")
         )
     };
@@ -1274,6 +1304,122 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn workbench_uses_only_the_selected_model_and_reports_known_charges() {
+        use crate::runtime::{CustomPrice, FailoverModel, ProviderKind, fake_model};
+        use strands::{Usage, error::ModelError, testing::MockTurn};
+
+        let root = temp_test_dir("paid-actions");
+        let demo = crate::interface::seed_demo_run(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let ask = format!("/api/runs/{}/side-question", demo.run_id);
+        let retest = format!("/api/findings/{}/retest", demo.finding_ids[2]);
+        let file = format!("/api/runs/{}/audit-file", demo.run_id);
+        let pay = r#"{"force_llm":true,"profile":"office"}"#;
+        let question = r#"{"question":"How many files?", "model":"private"}"#;
+        let review = r#"{"file_path":"routes/eval.js"}"#;
+        let post = async |selection: Option<&ResolvedModel>, path: &str, body: &str| {
+            route(&store, None, None, selection, "POST", path, body).await
+        };
+        let json = |response: HttpResponse| {
+            assert_eq!(response.status, 200, "{}", response.body);
+            serde_json::from_str::<Value>(&response.body).unwrap()
+        };
+
+        assert_eq!(
+            json(post(None, &ask, question).await)["mode"],
+            "offline_snapshot"
+        );
+        for (path, body) in [(&retest, pay), (&file, review)] {
+            let blocked = post(None, path, body).await;
+            assert_eq!(blocked.status, 409);
+            assert!(blocked.body.contains("--profile") && blocked.body.contains("--model"));
+        }
+        assert!(
+            crate::investigation::retest_with_model(&store, demo.finding_ids[2], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::investigation::start_file_audit(&store, demo.run_id, "routes/eval.js", None)
+                .await
+                .is_err()
+        );
+
+        let usage = || Usage::new(1000, 0, 1000);
+        let client = fake_model([
+            MockTurn::text("Four").with_usage(usage()),
+            MockTurn::text(r#"{"verdict":"inconclusive","notes":"No change"}"#).with_usage(usage()),
+            MockTurn::error(|| ModelError::new("HTTP 401 denied").into()),
+        ]);
+        let primary = "private";
+        let backup = "backup";
+        let chain = FailoverModel::new(vec![
+            (primary.into(), client.clone()),
+            (backup.into(), fake_model([])),
+        ])
+        .unwrap();
+        let mut selected = ResolvedModel {
+            profile_name: "office".into(),
+            provider: ProviderKind::OpenAICompatible,
+            model_id: primary.into(),
+            model: chain.clone(),
+            fallback_models: vec![backup.into()],
+            custom_prices: BTreeMap::from([(
+                primary.into(),
+                CustomPrice {
+                    input_per_mtok: 3.,
+                    output_per_mtok: 2.,
+                    cache_read_per_mtok: 0.,
+                },
+            )]),
+        };
+        let action = selected.for_action().unwrap();
+        let current = crate::runtime::lookup_failover(&action.model).unwrap();
+        assert!(current.try_failover(&ModelError::new("HTTP 503").into()));
+        assert_eq!(chain.active_model_id(), primary);
+
+        let paid = Some(&selected);
+        assert_eq!(post(paid, &retest, "{}").await.status, 409);
+        let refused = post(paid, &file, review).await;
+        assert_eq!(refused.status, 409);
+        assert!(refused.body.contains(backup) && refused.body.contains("price_input_per_mtok"));
+        assert!(client.requests().is_empty());
+        let answer = json(post(paid, &ask, question).await);
+        assert_eq!(answer["model"], primary);
+        assert_eq!(answer["cost_usd"], 0.003);
+        let result = json(post(paid, &retest, pay).await);
+        assert_eq!(result["cost_usd"], 0.003);
+        let failed = post(paid, &ask, question).await;
+        assert_eq!(failed.status, 500);
+        assert!(failed.body.contains("Charges may apply") && !failed.body.contains("Free"));
+
+        selected.fallback_models.clear();
+        selected.model =
+            fake_model(
+                [MockTurn::text("Finished").with_usage(Usage::new(1_000_000, 0, 1_000_000))],
+            );
+        let started = json(post(Some(&selected), &file, review).await);
+        assert_eq!(started["limit"], "$1.00");
+        let id = started["run_id"].as_i64().unwrap();
+        assert_ne!(id, demo.run_id);
+        for _ in 0..200 {
+            if load_run(&store, id).unwrap().status != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let run = load_run(&store, id).unwrap();
+        assert_ne!(run.status, "running");
+        assert_eq!(run.model, primary);
+        assert_eq!(run.est_cost_usd, Some(3.0));
+
+        selected.custom_prices.clear();
+        selected.model = fake_model([MockTurn::text("Unpriced").with_usage(usage())]);
+        assert!(json(post(Some(&selected), &ask, question).await)["cost_usd"].is_null());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -1435,6 +1581,7 @@ mod tests {
         assert_eq!(pf.status, 200);
         let pf_json: Value = serde_json::from_str(&pf.body).unwrap();
         assert_eq!(pf_json["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(pf_json.get("paid_model"), Some(&Value::Null));
         assert!(pf_json["anthropic_key_set"].is_boolean());
         assert!(pf_json["openai_key_set"].is_boolean());
         assert!(pf_json["twin_c_image"].is_boolean());

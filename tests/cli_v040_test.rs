@@ -279,6 +279,27 @@ fn allow_host_enforces_url_admission_at_cli_boundary() {
     let denied_err = String::from_utf8_lossy(&denied.stderr);
     assert!(denied_err.contains("--allow-host"), "{denied_err}");
 
+    // Invalid destinations must fail before looking up a paid model or creating the database.
+    let paid = cli_cmd()
+        .args([
+            "ui",
+            "--url",
+            "https://127.0.0.1:8443",
+            "--profile",
+            "missing",
+            "--data-dir",
+            data_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(!paid.status.success());
+    let err = String::from_utf8_lossy(&paid.stderr);
+    assert!(
+        err.contains("--allow-host") && !err.contains("profile 'missing'"),
+        "{err}"
+    );
+    assert!(!data.exists());
+
     // 2. Wildcard --allow-host is rejected at CLI boundary.
     let wildcard = cli_cmd()
         .args([

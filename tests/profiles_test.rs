@@ -473,3 +473,77 @@ async fn metered_investigation_auto_attaches_failover_and_prices_active_fallback
     assert!(cost >= 0.39, "expected gpt-5.4 pricing, got {cost}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn standalone_twin_accepts_custom_prices_and_checks_fallbacks_before_work() {
+    let root = temp_dir("verify-price");
+    let repo = root.join("repo");
+    let data = root.join("data");
+    let path = root.join("profiles.toml");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("example.rs"), "pub fn number() -> u32 { 4 }\n").unwrap();
+    let store = Store::open(&data).unwrap();
+    let target = sekiwake::surface::index_repo(&store, &repo)
+        .unwrap()
+        .target_id;
+    // No findings means there is no sandbox to start and no model request.
+    let run = store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runs(target_id,goal,model,provider,status)
+                      VALUES(?1,'example','saved','other','completed')",
+                [target],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO exploration_nodes(run_id,kind,state) VALUES(?1,'goal','met')",
+                [id],
+            )
+            .unwrap();
+            Ok(id.to_string())
+        })
+        .unwrap();
+    let config = r#"
+[profiles.local]
+provider = "openai-compatible"
+model = "private"
+base_url = "http://127.0.0.1:1/v1"
+price_input_per_mtok = 2
+price_output_per_mtok = 5
+fallback = ["backup"]
+
+[profiles.backup]
+provider = "openai-compatible"
+model = "spare"
+base_url = "http://127.0.0.1:2/v1"
+"#;
+    let verify = |tail: &str| {
+        fs::write(&path, format!("{config}{tail}")).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_sekiwake"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("SEKIWAKE_CONFIG", &path)
+            .args([
+                "verify",
+                &run,
+                "--twin",
+                "--max-cost",
+                "1",
+                "--profile",
+                "local",
+                "--data-dir",
+            ])
+            .arg(&data)
+            .output()
+            .unwrap()
+    };
+    let refused = verify("");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("spare"));
+    let accepted = verify("price_input_per_mtok = 0\nprice_output_per_mtok = 0\n");
+    let stderr = String::from_utf8_lossy(&accepted.stderr);
+    assert!(accepted.status.success(), "{stderr}");
+    assert!(stderr.contains("attempted: 0 of 0"), "{stderr}");
+    let _ = fs::remove_dir_all(root);
+}

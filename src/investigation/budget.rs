@@ -13,7 +13,7 @@ use strands::{Agent, Error, ModelStreamEvent, Usage};
 use crate::investigation::repo::save_run_spend;
 use crate::investigation::{LiveHandle, TokenUsage, update_live};
 use crate::platform::Store;
-use crate::runtime::{CustomPrice, lookup_failover};
+use crate::runtime::{CustomPrice, ResolvedModel, lookup_failover};
 
 /// Default `--limit`. Before the limit was a real counter, saved benchmark runs at the old
 /// default of 60 took 56 to 205 model turns, and up to 261 with live or twin verification.
@@ -49,6 +49,13 @@ pub struct RunBudget {
 }
 
 impl RunBudget {
+    pub(crate) fn meter(self, selected: &ResolvedModel) -> Result<MeteredModel, String> {
+        self.validate_with_prices(&selected.model_ids(), &selected.custom_prices)?;
+        Ok(BudgetTracker::new(&selected.model_id, self)
+            .with_custom_prices(selected.custom_prices.clone())
+            .meter(selected.model.clone(), &selected.model_id))
+    }
+
     /// Refuses caps that cannot be enforced, before any work starts.
     pub fn validate(&self, models: &[&str]) -> Result<(), String> {
         self.validate_with_prices(models, &BTreeMap::new())
@@ -242,6 +249,12 @@ pub struct SpendSummary {
     pub unreported_calls: u64,
     /// Why the run stopped early, when a cap stopped it.
     pub stopped: Option<String>,
+}
+
+impl SpendSummary {
+    pub(crate) fn reported_cost(&self) -> Option<f64> {
+        self.cost_usd.filter(|_| self.unreported_calls == 0)
+    }
 }
 
 impl fmt::Display for SpendSummary {

@@ -200,6 +200,24 @@ pub struct ResolvedModel {
     pub custom_prices: BTreeMap<String, CustomPrice>,
 }
 
+impl ResolvedModel {
+    pub(crate) fn model_ids(&self) -> Vec<&str> {
+        std::iter::once(&self.model_id)
+            .chain(&self.fallback_models)
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Keep the clients selected at startup, with independent failover state per action.
+    pub(crate) fn for_action(&self) -> Result<Self, String> {
+        let mut choice = self.clone();
+        if let Some(chain) = lookup_failover(&self.model) {
+            choice.model = FailoverModel::new(chain.candidates().to_vec())?;
+        }
+        Ok(choice)
+    }
+}
+
 /// Builds the primary model and any operator-configured `fallback` chain for `profile_name`.
 pub fn build_model_from_profile(
     cfg: &SekiwakeConfig,

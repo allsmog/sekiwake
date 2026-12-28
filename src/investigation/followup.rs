@@ -14,14 +14,15 @@ use strands::{Agent, InvokeLimits, InvokeOptions};
 
 use crate::finding::{record_verification, replay_saved_proof};
 use crate::governance::{admit_url, frame_untrusted, fresh_nonce};
+use crate::investigation::budget::MeteredModel;
 use crate::investigation::repo::log_activity_with_usage;
 use crate::investigation::tools_common::indexed_path;
 use crate::investigation::{
-    BudgetTracker, LiveHandle, RunBudget, RunConfig, ThreatModelMode, TokenUsage, TwinVerifyConfig,
-    estimate_usage_cost_usd, replay_saved_twin_proof, run_review,
+    BudgetTracker, LiveHandle, ReviewOptions, RunBudget, RunConfig, ThreatModelMode, TokenUsage,
+    TwinVerifyConfig, estimate_usage_cost_usd, replay_saved_twin_proof, run_review_with_options,
 };
 use crate::platform::Store;
-use crate::runtime::build_live_model;
+use crate::runtime::ResolvedModel;
 use crate::surface::index_repo;
 
 /// Limits of one single-file audit. The token limit is for models with no verified price.
@@ -333,15 +334,26 @@ pub async fn replay_finding(
 
 /// Asks a model whether a finding is still present in the file on disk, records
 /// the verdict, and returns `(verdict, notes)`. This is a paid call, so callers
-/// run it only when the operator picked it. `None` uses the model of the run.
+/// run it only when the operator picked it. A caller must supply the model.
 pub async fn retest_with_model(
     store: &Store,
     finding_id: i64,
     model: Option<Arc<dyn Model>>,
 ) -> Result<(&'static str, String), String> {
-    let (run_id, node_id, repo_path, model_id, fp, ls, le, finding) = store.with_conn(|conn| {
+    let supplied = model.ok_or("choose a model for the paid check")?;
+    let id = supplied.model_id().unwrap_or_default();
+    let model = BudgetTracker::new(&id, RunBudget::default()).meter(supplied, &id);
+    retest_metered(store, finding_id, &model).await
+}
+
+pub(crate) async fn retest_metered(
+    store: &Store,
+    finding_id: i64,
+    model: &MeteredModel,
+) -> Result<(&'static str, String), String> {
+    let (run_id, node_id, repo_path, fp, ls, le, finding) = store.with_conn(|conn| {
         conn.query_row(
-            "SELECT f.run_id, f.node_id, t.repo_path, r.model, COALESCE(e.file_path, ''),
+            "SELECT f.run_id, f.node_id, t.repo_path, COALESCE(e.file_path, ''),
                     COALESCE(e.line_start, 1), COALESCE(e.line_end, 1),
                     '[' || f.vuln_class || '] ' || f.name || char(10) ||
                     'Prior summary: ' || f.summary || char(10) ||
@@ -359,10 +371,9 @@ pub async fn retest_with_model(
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         )
@@ -384,11 +395,6 @@ pub async fn retest_with_model(
         .map(|(i, line)| format!("{}: {line}\n", i + 1))
         .collect();
 
-    let model = match model {
-        Some(m) => m,
-        None => build_live_model(&model_id)?.1,
-    };
-    let model = BudgetTracker::new(&model_id, RunBudget::default()).meter(model, &model_id);
     let mut agent = Agent::builder()
         .model(model.model())
         .printer(false)
@@ -448,13 +454,27 @@ pub async fn retest_with_model(
 }
 
 /// Starts a separate run on one file of a recorded run's repository and returns
-/// `(run id, spend limit)` once that run exists. `None` uses the model of
-/// the recorded run.
+/// `(run id, spend limit)` once that run exists. A caller must supply the model.
 pub async fn start_file_audit(
     store: &Store,
     run_id: i64,
     file_path: &str,
     model: Option<Arc<dyn Model>>,
+) -> Result<(i64, String), String> {
+    let model = model.ok_or("choose a model for the paid file review")?;
+    audit_with_selection(store, run_id, file_path, AuditModel::Supplied(model)).await
+}
+
+pub(crate) enum AuditModel {
+    Supplied(Arc<dyn Model>),
+    Selected(ResolvedModel),
+}
+
+pub(crate) async fn audit_with_selection(
+    store: &Store,
+    run_id: i64,
+    file_path: &str,
+    selected: AuditModel,
 ) -> Result<(i64, String), String> {
     let (repo_path, model_id, provider): (String, String, String) = store.with_conn(|conn| {
         conn.query_row(
@@ -465,32 +485,41 @@ pub async fn start_file_audit(
         )
         .map_err(|_| format!("run #{run_id} not found"))
     })?;
+    let mut budget = RunBudget {
+        max_cost_usd: Some(FILE_AUDIT_LIMIT_USD),
+        ..RunBudget::default()
+    };
+    let mut limit = format!("${FILE_AUDIT_LIMIT_USD:.2}");
+    let mut opts = ReviewOptions::default();
+    let (model_id, provider_name, model) = match selected {
+        AuditModel::Selected(s) => {
+            if let Some(id) = s.model_ids().into_iter().find(|id| {
+                budget
+                    .validate_with_prices(&[id], &s.custom_prices)
+                    .is_err()
+            }) {
+                return Err(format!(
+                    "No price for '{id}'. Set price_input_per_mtok and price_output_per_mtok in config.toml and restart sekiwake ui with --profile NAME."
+                ));
+            }
+            opts.custom_prices = s.custom_prices;
+            (s.model_id, s.provider.as_str().to_owned(), s.model)
+        }
+        AuditModel::Supplied(model) => {
+            if budget.validate(&[&model_id]).is_err() {
+                budget.max_cost_usd = None;
+                budget.max_tokens = Some(FILE_AUDIT_LIMIT_TOKENS);
+                limit = format!("{FILE_AUDIT_LIMIT_TOKENS} tokens");
+            }
+            (model_id, provider, model)
+        }
+    };
     let repo_root = PathBuf::from(&repo_path);
     if !repo_root.is_dir() {
         return Err(format!("repository not found on disk: {repo_path}"));
     }
     let file = file_path.trim().trim_start_matches('/');
     indexed_path(&repo_root, &index_repo(store, &repo_root)?.files, file)?;
-    let (provider_name, model) = match model {
-        Some(m) => (provider, m),
-        None => {
-            let (kind, m) = build_live_model(&model_id)?;
-            (kind.as_str().to_owned(), m)
-        }
-    };
-
-    let mut budget = RunBudget {
-        max_cost_usd: Some(FILE_AUDIT_LIMIT_USD),
-        ..RunBudget::default()
-    };
-    let mut limit = format!("${FILE_AUDIT_LIMIT_USD:.2}");
-    if budget.validate(&[&model_id]).is_err() {
-        budget = RunBudget {
-            max_tokens: Some(FILE_AUDIT_LIMIT_TOKENS),
-            ..RunBudget::default()
-        };
-        limit = format!("{FILE_AUDIT_LIMIT_TOKENS} tokens");
-    }
     let live = LiveHandle::default();
     let cfg = RunConfig {
         repo_root,
@@ -514,7 +543,7 @@ pub async fn start_file_audit(
     };
     let bg_store = store.clone();
     let task = tokio::spawn(async move {
-        run_review(&bg_store, cfg)
+        run_review_with_options(&bg_store, cfg, opts)
             .await
             .inspect_err(|e| eprintln!("file audit failed: {e}"))
     });

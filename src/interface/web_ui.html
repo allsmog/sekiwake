@@ -499,7 +499,7 @@ dialog li small { font-size: 12.5px; color: var(--text-3); flex: none; max-width
     <div class="mentions" id="mentions" hidden></div>
     <p class="error" id="askError" role="alert" hidden></p>
     <textarea id="askInput" aria-label="Your question" placeholder="Type @ to mention a finding or file"></textarea>
-    <div><kbd id="sendKey">Ctrl Enter to send</kbd><button class="btn primary" id="askSend">Ask</button></div>
+    <div><kbd id="sendKey">Ctrl Enter to send</kbd><button class="btn primary" id="askSend" disabled>Ask</button></div>
   </form>
 </aside>
 
@@ -707,8 +707,17 @@ async function chooseRun(id, keepPlace = false) {
 }
 
 async function loadPreflight() {
-  try { state.preflight = await api('/api/preflight'); } catch (_) { return; }
+  try {
+    const info = await api('/api/preflight');
+    if (info.paid_model !== null && !info.paid_model) throw new Error();
+    if (!state.preflight) $('askSend').disabled = false;
+    state.preflight = info;
+  } catch (_) {
+    if (!state.preflight) $('askCost').textContent = 'Cannot check the workbench model. Refresh to try again.';
+    return;
+  }
   renderSetup();
+  render();
 }
 
 async function loadLive() {
@@ -775,7 +784,7 @@ function renderHeader() {
     const cov = state.overview.coverage;
     setHtml($('runFacts'), [
       `${cov.modules_audited} of ${plural(cov.modules_total, 'file')} read in full`,
-      run.est_cost_usd === null ? 'cost unknown' : `about ${usd(run.est_cost_usd)}`,
+      run.est_cost_usd === null ? 'cost unknown' : `about ${usd(run.est_cost_usd)} for reported usage`,
       duration(run),
     ].filter(Boolean).map(t => `<span>${esc(t)}</span>`).join(''));
     document.title = `${plural(findings().length, 'finding')}, ${run.target_name}, Sekiwake`;
@@ -907,6 +916,7 @@ function renderFinding() {
 }
 
 function findingBody(f) {
+  const paid = state.preflight?.paid_model;
   const q = f.quality || {};
   const notes = [
     q.disagreement && `<strong>Two checks disagree.</strong> ${esc(q.disagreement)}`,
@@ -921,9 +931,9 @@ function findingBody(f) {
     <section><h2>The proof</h2>${proofStory(f)}</section>
     ${explanation(f)}
     ${howFound(f)}
-    <section><h2>Ask a model</h2><p>These send the finding and its code to ${esc(state.overview.run.model)} and cost money.</p>
-      <div class="paid"><button class="btn" data-action="recheck" data-focus="recheck" data-id="${f.id}" ${state.busy.has(`recheck${f.id}`) ? 'disabled' : ''}>${state.busy.has(`recheck${f.id}`) ? 'Checking...' : 'Check it again (paid)'}</button>
-      <button class="btn plain" data-action="askFinding" data-id="${f.id}">Ask a question (paid with a key)</button></div></section>`;
+    <section><h2>Follow up</h2><p>${paid ? `Checks send this finding and its code to ${esc(paid)}. Charges may apply.` : 'For model checks, restart sekiwake ui with --profile NAME or --model MODEL.'}</p>
+      <div class="paid"><button class="btn" data-action="recheck" data-focus="recheck" data-id="${f.id}" ${!paid || state.busy.has(`recheck${f.id}`) ? 'disabled' : ''}>${state.busy.has(`recheck${f.id}`) ? 'Checking...' : 'Check it again (paid)'}</button>
+      <button class="btn plain" data-action="askFinding" data-id="${f.id}">Ask a question</button></div></section>`;
 }
 
 function codeLines(f) {
@@ -1193,12 +1203,12 @@ function renderDetails() {
     ['Files read in full', `${cov.modules_audited} of ${cov.modules_total}`], ['Files read in part', cov.modules_in_part],
     ['Lines read', `${thousands(cov.lines_read)} of ${thousands(cov.lines_total)}`],
     ['Entry points', `${cov.entry_points_audited} of ${cov.entry_points_total} looked at`],
-    ['Estimated cost', run.est_cost_usd === null ? 'Unknown, this model has no known price' : usd(run.est_cost_usd)],
+    ['Estimated run cost', run.est_cost_usd === null ? 'Unknown' : `${usd(run.est_cost_usd)} for reported usage. Excludes follow-ups.`],
     ['Tokens', `${thousands(run.input_tokens)} in, ${thousands(run.output_tokens)} out`],
     ['Input reused', run.cache_read_tokens === null ? 'Not recorded' : `${run.cache_read_ratio.toFixed(1)}% (${thousands(run.cache_read_tokens)} tokens from cache)`],
   ]));
-  setHtml($('steps'), lanes.length ? `<table><thead><tr><th>Step</th><th class="num">Tool calls</th><th class="num">Errors</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Estimated cost</th></tr></thead><tbody>${[...lanes].sort((a, b) => Object.keys(STEP).indexOf(a.lane) - Object.keys(STEP).indexOf(b.lane)).map(l =>
-    `<tr><td>${esc(say(STEP, l.lane))}</td><td class="num">${l.tool_calls}</td><td class="num">${l.errors}</td><td class="num">${thousands(l.input_tokens)}</td><td class="num">${thousands(l.output_tokens)}</td><td class="num">${usd(l.est_cost_usd, 3)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">No work recorded yet.</p>');
+  setHtml($('steps'), lanes.length ? `<table><thead><tr><th>Step</th><th class="num">Tool calls</th><th class="num">Errors</th><th class="num">Tokens in</th><th class="num">Tokens out</th></tr></thead><tbody>${[...lanes].sort((a, b) => Object.keys(STEP).indexOf(a.lane) - Object.keys(STEP).indexOf(b.lane)).map(l =>
+    `<tr><td>${esc(say(STEP, l.lane))}</td><td class="num">${l.tool_calls}</td><td class="num">${l.errors}</td><td class="num">${thousands(l.input_tokens)}</td><td class="num">${thousands(l.output_tokens)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">No work recorded yet.</p>');
   $('assumed').hidden = !threat;
   setHtml($('threatBody'), markdown(threat));
   renderGate();
@@ -1218,15 +1228,14 @@ function renderGate() {
 function renderSetup() {
   const p = state.preflight;
   if (!p) return;
-  const keys = [p.anthropic_key_set && 'Anthropic', p.openai_key_set && 'OpenAI'].filter(Boolean).join(' and ');
   const image = ok => (ok ? 'Ready' : 'Image not installed');
   setHtml($('setup'), pairs([
-    ['Sekiwake', p.version], ['API key', keys ? `${keys} key set` : 'None set, paid actions will not run'], ['C sandbox', image(p.twin_c_image)],
+    ['Sekiwake', p.version], ['Workbench model', p.paid_model || 'Off'], ['C sandbox', image(p.twin_c_image)],
     ['Foundry sandbox', image(p.twin_foundry_image)], ['Node sandbox', image(p.twin_node_image)], ['CodeQL', p.codeql_available ? 'Ready' : 'Not installed'],
   ]));
-  $('askCost').textContent = keys
-    ? `Sends your question and this run's findings to ${state.overview?.run.model || 'the model'}. Costs money.`
-    : 'Free. No API key is set, so answers come from searching this run.';
+  $('askCost').textContent = p.paid_model
+    ? `Sends your question, recent chat, findings and any referenced code to ${p.paid_model}. Charges may apply.`
+    : 'Free. Questions search this saved run on your computer.';
 }
 
 function renderActivity() {
@@ -1245,6 +1254,7 @@ function followActivity() {
 }
 
 function renderFiles() {
+  const paid = state.preflight?.paid_model;
   const all = state.graph?.modules || [];
   const words = $('fileFilter').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const list = all.filter(m => words.every(w => {
@@ -1253,8 +1263,8 @@ function renderFiles() {
     return m.file_path.toLowerCase().includes(w);
   }));
   const shown = list.slice(0, 200);
-  $('fileCount').textContent = `Showing ${shown.length} of ${plural(all.length, 'file')}. Reviewing a file starts a separate run and costs money.`;
-  setHtml($('fileRows'), shown.map(m => `<tr><td>${esc(m.file_path)}</td><td class="num">${thousands(m.lines)}</td><td class="${m.audited ? '' : 'muted'}">${m.audited ? 'Opened' : 'Not opened'}</td><td class="num">${m.audited ? '' : `<button class="link" data-action="reviewFile" data-file="${esc(m.file_path)}">Review (paid)</button>`}</td></tr>`).join(''));
+  $('fileCount').textContent = `Showing ${shown.length} of ${plural(all.length, 'file')}. ${paid ? `A file review sends code to ${paid} in a separate run with a $1 estimated limit.` : 'For file reviews, restart sekiwake ui with --profile NAME or --model MODEL.'}`;
+  setHtml($('fileRows'), shown.map(m => `<tr><td>${esc(m.file_path)}</td><td class="num">${thousands(m.lines)}</td><td class="${m.audited ? '' : 'muted'}">${m.audited ? 'Opened' : 'Not opened'}</td><td class="num">${m.audited || !paid ? '' : `<button class="link" data-action="reviewFile" data-file="${esc(m.file_path)}">Review (paid)</button>`}</td></tr>`).join(''));
 }
 
 /* Graph: goals, checks, facts and findings from left to right. */
@@ -1422,13 +1432,15 @@ const replay = id => work(`replay${id}`, async () => {
   }
 });
 
+const modelCost = value => value == null ? 'Cost unknown' : `Estimated cost ${usd(value, 4)}`;
 const recheck = id => work(`recheck${id}`, async () => {
+  if (!state.preflight?.paid_model) return;
   try {
     const res = await api(`/api/findings/${id}/retest`, { force_llm: true });
-    state.answers.set(id, { lead: `Checked again by the model: ${say(VERDICT, res.verdict).toLowerCase()}.`, text: res.notes });
+    state.answers.set(id, { lead: `The model reported ${say(VERDICT, res.verdict).toLowerCase()}. ${modelCost(res.cost_usd)}.`, text: res.notes });
     await loadRun();
   } catch (e) {
-    state.answers.set(id, { lead: 'The model check did not run.', text: e.message });
+    state.answers.set(id, { lead: 'The model check failed. Charges may apply.', text: e.message });
   }
 });
 
@@ -1441,6 +1453,7 @@ async function decide(id, status) {
 }
 
 async function reviewFile(path, btn) {
+  if (!state.preflight?.paid_model) return;
   btn.disabled = true;
   btn.textContent = 'Starting...';
   try {
@@ -1530,12 +1543,12 @@ async function sendQuestion() {
   try {
     const res = await api(`/api/runs/${runId}/side-question`, { question, history: state.talk.map(({ role, text }) => ({ role, text })) });
     if (runId !== state.runId) return;
-    const cost = res.mode === 'llm' ? (res.cost_usd === null || res.cost_usd === undefined ? 'Cost unknown' : `Cost ${usd(res.cost_usd, 4)}`) : 'Free';
+    const cost = res.mode === 'offline_snapshot' ? 'Free' : modelCost(res.cost_usd);
     state.talk.push({ role: 'user', text: question }, { role: 'assistant', text: res.answer, cost });
     $('askInput').value = '';
     renderTalk();
   } catch (e) {
-    $('askError').textContent = `Not sent: ${e.message}`;
+    $('askError').textContent = e.message;
     $('askError').hidden = false;
   } finally {
     $('askSend').disabled = false;

@@ -1341,6 +1341,17 @@ pub async fn verify_existing_run_twin(
     budget: RunBudget,
 ) -> Result<TwinVerifySummary, String> {
     budget.validate(&[model_id])?;
+    let model = BudgetTracker::new(model_id, budget).meter(model, model_id);
+    verify_twin_metered(store, run_id, repo_root, model, twin_cfg).await
+}
+
+pub(crate) async fn verify_twin_metered(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    model: MeteredModel,
+    twin_cfg: &TwinVerifyConfig,
+) -> Result<TwinVerifySummary, String> {
     let indexed = index_repo(store, repo_root)?;
     let goal_node_id: i64 = store.with_conn(|conn| {
         conn.query_row(
@@ -1361,7 +1372,6 @@ pub async fn verify_existing_run_twin(
     let nonce = hex_sha256(format!("sekiwake-twin-{run_id}-{}", std::process::id()).as_bytes())
         [..16]
         .to_owned();
-    let model = BudgetTracker::new(model_id, budget).meter(model, model_id);
     run_digital_twin_verification(
         store,
         repo_root,

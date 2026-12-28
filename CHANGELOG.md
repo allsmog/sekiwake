@@ -4,6 +4,14 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Choose where follow-up questions and code go.** `sekiwake ui` now searches
+  saved runs locally. Pass `--profile` or `--model` to enable model calls for
+  questions, rechecks and file reviews. A saved model name alone never selects
+  a provider.
+- **Keep custom prices when checking a saved run.** Standalone verification uses
+  the selected rates and checks every configured fallback before accepting a
+  cost limit. The workbench shows the saved run estimate and step token counts.
+  It no longer guesses a price for each step.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts

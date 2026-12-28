@@ -51,17 +51,18 @@ use crate::surface::{
 pub use budget::{
     BudgetTracker, DEFAULT_LIMIT_TURNS, RunBudget, SpendSummary, estimate_usage_cost_usd,
 };
-pub(crate) use followup::rounded_cost_usd;
 pub use followup::{
     ActivityRow, ReplayOutcome, RunRow, finding_status, list_runs, load_run, recent_activity,
     replay_finding, retest_with_model, start_file_audit,
 };
+pub(crate) use followup::{AuditModel, audit_with_selection, retest_metered};
 pub use live_verifier::LiveVerifySummary;
 use playbooks::REPO_RULES_PATH;
 pub use playbooks::{MAX_REPO_RULES_BYTES, PLAYBOOK_INDEX, get_playbook, load_repo_rules};
 pub use proof_router::{ProofLane, classify_finding_lane};
 pub use repo::find_semantic_duplicate_intent;
 pub use threat_model::ThreatModelMode;
+pub(crate) use twin_verifier::verify_twin_metered;
 pub use twin_verifier::{
     DEFAULT_TWIN_C_IMAGE, DEFAULT_TWIN_FOUNDRY_IMAGE, DEFAULT_TWIN_NODE_IMAGE, LOCAL_TWIN_C_IMAGE,
     LOCAL_TWIN_FOUNDRY_IMAGE, TwinReplayOutcome, TwinVerifyConfig, TwinVerifySummary,
@@ -1108,6 +1109,20 @@ pub async fn verify_existing_run_live_with_options(
     custom_prices: &BTreeMap<String, CustomPrice>,
 ) -> Result<LiveVerifySummary, String> {
     budget.validate_with_prices(&[model_id], custom_prices)?;
+    let model = BudgetTracker::new(model_id, budget)
+        .with_custom_prices(custom_prices.clone())
+        .meter(model, model_id);
+    verify_live_metered(store, run_id, repo_root, model, target, initial_vault).await
+}
+
+pub(crate) async fn verify_live_metered(
+    store: &Store,
+    run_id: i64,
+    repo_root: &Path,
+    model: budget::MeteredModel,
+    target: &ScopedTarget,
+    initial_vault: Option<&CredentialVault>,
+) -> Result<LiveVerifySummary, String> {
     let indexed = index_repo(store, repo_root)?;
     let goal_node_id: i64 = store.with_conn(|conn| {
         let _ = conn.execute(
@@ -1132,9 +1147,6 @@ pub async fn verify_existing_run_live_with_options(
     let nonce = hex_sha256(format!("sekiwake-live-{run_id}-{}", std::process::id()).as_bytes())
         [..16]
         .to_owned();
-    let model = BudgetTracker::new(model_id, budget)
-        .with_custom_prices(custom_prices.clone())
-        .meter(model, model_id);
     run_live_url_verification(
         store,
         repo_root,

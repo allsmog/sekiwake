@@ -269,6 +269,15 @@ live runs expose a Live Control bar to pause, resume, send steering guidance,
 or stop a worker. Run `sekiwake demo` first to explore with zero API keys. Set
 a different port with `--port`.
 
+**Source builds after v0.4.0** start the workbench without a model. Questions
+search the saved run locally. To use a model for a question, recheck or file
+review, start the workbench with `sekiwake ui --profile ollama` or
+`sekiwake ui --model claude-haiku-5-5`. Check the selected model and any
+fallbacks before continuing. This choice applies to every run you open in that
+workbench. Model actions may send code to the provider and incur charges.
+Replaying saved checks needs no model. The released v0.4.0 workbench can
+select a provider from a saved model name when a key is available.
+
 ## Benchmark Highlights
 
 The [scoreboard](ROADMAP.md#scoreboard) records these December 21, 2026 runs

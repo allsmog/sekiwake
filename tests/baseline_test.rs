@@ -8752,7 +8752,7 @@ async fn follow_up_actions_refuse_unindexed_files_and_record_their_spend() {
         .await
         .unwrap_err();
     assert!(err.contains("not in the file index"), "{err}");
-    assert_eq!(unused.call_count(), 0);
+    assert!(unused.requests().is_empty());
 
     let answer = r#"{"verdict":"reproduced","notes":"login uses password=hunter2secret"}"#;
     let turn = MockTurn::text(answer).with_usage(strands::Usage::new(1_200, 30, 1_230));
@@ -10468,7 +10468,7 @@ async fn findings_without_a_matching_check_stay_unproven_and_say_why() {
         .await
         .unwrap();
     assert_eq!(
-        (done.attempted, done.blocked, model.call_count()),
+        (done.attempted, done.blocked, model.requests().len()),
         (0, 0, 0)
     );
 

@@ -724,6 +724,11 @@ async fn review_changes_with_fake_model_scopes_diff_frames_and_fast_returns() {
         (Some(1), Some(1))
     );
     assert_eq!(sc["findings"][0]["file_path"], "src/inv.js");
+    assert_eq!(
+        sc.get("cost_usd"),
+        Some(&serde_json::Value::Null),
+        "No usage was reported"
+    );
     let run_id = sc["run_id"].as_i64().unwrap();
     assert_eq!(list_findings_detailed(&store, run_id).unwrap().len(), 1);
 
@@ -735,7 +740,7 @@ async fn review_changes_with_fake_model_scopes_diff_frames_and_fast_returns() {
             "verify_finding",
             json!({ "finding_id": fid, "mode": "verify", "url": "http://127.0.0.1:9" }),
         ),
-        Some(("claude-haiku-5-5", vmod)),
+        Some(("claude-haiku-5-5", vmod.clone())),
         &[],
     )
     .await
@@ -743,5 +748,10 @@ async fn review_changes_with_fake_model_scopes_diff_frames_and_fast_returns() {
     assert_eq!(vres["result"]["isError"], false, "{vres}");
     assert_eq!(vres["result"]["structuredContent"]["mode"], "verify");
     assert_eq!(vres["result"]["structuredContent"]["finding_id"], fid);
+    assert_eq!(vmod.requests().len(), 1);
+    assert_eq!(
+        vres["result"]["structuredContent"].get("cost_usd"),
+        Some(&serde_json::Value::Null)
+    );
     let _ = fs::remove_dir_all(&root);
 }

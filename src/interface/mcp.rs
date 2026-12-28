@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -732,10 +731,6 @@ async fn tool_replay_proof(
 }
 
 type ModelOver<'a> = Option<(&'a str, Arc<dyn Model>)>;
-type Prices = BTreeMap<String, CustomPrice>;
-/// Model name, provider, model, custom prices, and the fallback models that can take over.
-type ModelPick = (String, String, Arc<dyn Model>, Prices, Vec<String>);
-
 fn opt_str<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
     a.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -749,25 +744,22 @@ fn load_vault(store: &Store, name: Option<&str>) -> Result<Option<CredentialVaul
     Ok(Some(v))
 }
 
-fn resolve_model(args: &Value, over: ModelOver<'_>) -> Result<ModelPick, String> {
+fn resolve_model(args: &Value, over: ModelOver<'_>) -> Result<ResolvedModel, String> {
     let (m_arg, p_arg) = (opt_str(args, "model"), opt_str(args, "profile"));
     if m_arg.is_some() && p_arg.is_some() {
         return Err("model and profile cannot be combined; pass one or the other".into());
     }
     if let Some((mid, m)) = over {
-        let p = provider_for_model(mid).map_or("anthropic", |k| k.as_str());
-        return Ok((mid.into(), p.into(), m, Prices::new(), Vec::new()));
+        return Ok(ResolvedModel {
+            profile_name: String::new(),
+            provider: provider_for_model(mid).unwrap_or(ProviderKind::Anthropic),
+            model_id: mid.into(),
+            model: m,
+            custom_prices: Default::default(),
+            fallback_models: Vec::new(),
+        });
     }
-    let cfg = load_config(None)?;
-    let prof = p_arg.or(cfg.default_profile.as_deref().filter(|_| m_arg.is_none()));
-    if let Some(name) = prof {
-        let r = build_model_from_profile(&cfg, name)?;
-        let p = r.provider.as_str().into();
-        return Ok((r.model_id, p, r.model, r.custom_prices, r.fallback_models));
-    }
-    let mid = m_arg.unwrap_or(DEFAULT_MODEL);
-    let (k, m) = build_live_model(mid)?;
-    Ok((mid.into(), k.as_str().into(), m, Prices::new(), Vec::new()))
+    super::resolve_cli_model(m_arg, p_arg)
 }
 
 fn finding_target(store: &Store, id: i64) -> Result<(i64, PathBuf, String), String> {
@@ -815,24 +807,20 @@ async fn tool_review_changes(
             "changed_files_count": 0, "findings_count": 0, "executed_proofs": 0, "cost_usd": 0.0, "findings": [] }),
         );
     }
-    let (model_id, provider_name, model, custom_prices, fallbacks) = resolve_model(args, over)?;
+    let selected = resolve_model(args, over)?;
     let budget = RunBudget {
         max_turns: Some(limit),
         max_tokens: None,
         max_cost_usd,
     };
-    let models: Vec<&str> = std::iter::once(&model_id)
-        .chain(&fallbacks)
-        .map(String::as_str)
-        .collect();
-    budget.validate_with_prices(&models, &custom_prices)?;
+    budget.validate_with_prices(&selected.model_ids(), &selected.custom_prices)?;
     let goal = opt_str(args, "goal").map_or_else(|| default_goal(&repo_root), str::to_owned);
     let cfg = RunConfig {
         repo_root,
         goal,
-        model_id,
-        provider_name,
-        model,
+        model_id: selected.model_id,
+        provider_name: selected.provider.as_str().to_owned(),
+        model: selected.model,
         planner_model: None,
         threat_model: ThreatModelMode::None,
         enable_sweep: args["no_sweep"] != true,
@@ -846,7 +834,7 @@ async fn tool_review_changes(
     };
     let opts = ReviewOptions {
         diff_scope: Some(changed),
-        custom_prices,
+        custom_prices: selected.custom_prices,
         ..Default::default()
     };
     let s = run_review_with_options(store, cfg, opts).await?;
@@ -864,7 +852,7 @@ async fn tool_review_changes(
     let mut out = json!({
         "run_id": s.run_id, "status": s.status, "stop_reason": s.stop_reason,
         "changed_files_count": n_changed, "findings_count": findings.len(),
-        "executed_proofs": exec, "cost_usd": s.spend.cost_usd, "findings": findings,
+        "executed_proofs": exec, "cost_usd": s.spend.reported_cost(), "findings": findings,
     });
     bound_strings(&mut out);
     Ok(out)
@@ -959,38 +947,41 @@ async fn tool_verify_finding(
     if !repo.is_dir() {
         return Err(format!("repository not found: {}", repo.display()));
     }
-    let (mid, _, model, prices, _) = resolve_model(args, over)?;
+    let model = resolve_model(args, over)?;
     let budget = RunBudget {
         max_turns: Some(DEFAULT_MCP_TURNS),
         ..Default::default()
     };
-    let (mut att, mut exec, mut usage, mut fails) = (0, 0, TokenUsage::default(), Vec::new());
-    let mut add = |a, e, u, f: Vec<String>| {
-        (att, exec) = (att + a, exec + e);
-        usage.add(u);
-        fails.extend(f);
-    };
+    // Live and twin have separate turn limits. A total needs usage from both.
+    let (mut att, mut exec, mut fails, mut cost) = (0, 0, Vec::new(), Some(0.0));
     if let Some(t) = &admitted {
-        let live = verify_existing_run_live_with_options;
-        let (m, v) = (model.clone(), vault.as_ref());
-        let lv = live(store, run_id, &repo, &mid, m, t, budget, v, &prices).await?;
-        add(lv.attempted, lv.executed_proofs, lv.usage, lv.failures);
+        let meter = budget.meter(&model)?;
+        let lv =
+            verify_live_metered(store, run_id, &repo, meter.clone(), t, vault.as_ref()).await?;
+        cost = meter.budget().spend().reported_cost();
+        att += lv.attempted;
+        exec += lv.executed_proofs;
+        fails.extend(lv.failures);
     }
     if twin {
+        let meter = budget.meter(&model)?;
         let tc = TwinVerifyConfig::default();
-        let tv = verify_existing_run_twin(store, run_id, &repo, &mid, model, &tc, budget).await?;
-        add(tv.attempted, tv.executed_proofs, tv.usage, tv.failures);
+        let tv = verify_twin_metered(store, run_id, &repo, meter.clone(), &tc).await?;
+        cost = cost
+            .zip(meter.budget().spend().reported_cost())
+            .map(|(a, b)| a + b);
+        att += tv.attempted;
+        exec += tv.executed_proofs;
+        fails.extend(tv.failures);
     }
     let q = "SELECT status, proof_level, verification_status FROM findings WHERE id = ?1";
     let (st, pl, vs): (String, String, String) = store.with_conn(|c| {
         c.query_row(q, params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|_| format!("finding #{id} not found"))
     })?;
-    let bt = BudgetTracker::new(&mid, RunBudget::default()).with_custom_prices(prices);
-    bt.record(usage);
     let mut out = json!({ "finding_id": id, "run_id": run_id, "mode": "verify", "status": st,
         "proof_level": pl, "verification_status": vs, "attempted": att, "executed_proofs": exec,
-        "cost_usd": bt.spend().cost_usd, "failures": fails });
+        "cost_usd": cost, "failures": fails });
     bound_strings(&mut out);
     Ok(out)
 }

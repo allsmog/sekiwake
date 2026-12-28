@@ -31,8 +31,7 @@ use crate::investigation::{
     LOCAL_TWIN_C_IMAGE, LOCAL_TWIN_FOUNDRY_IMAGE, LiveHandle, LiveState, ReviewOptions, RunBudget,
     RunConfig, RunSummary, ThreatModelMode, TwinVerifyConfig, assert_fixed_twins,
     commit_twin_proof, default_goal, load_run, replay_run_twins, resolve_twin_image,
-    run_review_with_options, run_to_continue, stop_run, verify_existing_run_live_with_options,
-    verify_existing_run_twin,
+    run_review_with_options, run_to_continue, stop_run, verify_live_metered, verify_twin_metered,
 };
 use crate::platform::{Store, default_data_dir};
 use crate::runtime::{
@@ -127,11 +126,16 @@ enum Command {
         #[command(flatten)]
         data: DataArgs,
     },
-    /// Open the local web workbench on 127.0.0.1.
+    /// Open the workbench on 127.0.0.1. Use --profile or --model to enable model calls.
+    ///
+    /// Questions search the saved run locally by default. A selected model applies to
+    /// every run opened here and may incur charges.
     Ui {
         /// Port to listen on.
         #[arg(long, default_value_t = 7777)]
         port: u16,
+        #[command(flatten)]
+        model: ModelArgs,
         #[command(flatten)]
         target: LiveTargetArgs,
         #[command(flatten)]
@@ -440,7 +444,7 @@ impl SourceArgs {
 
 #[derive(Args)]
 struct ModelArgs {
-    /// Model name (Anthropic claude-* or OpenAI gpt-*/o*; defaults to claude-haiku-5-5).
+    /// Model name (Anthropic claude-* or OpenAI gpt-*/o*).
     #[arg(long, value_name = "MODEL", help_heading = "Model and method")]
     model: Option<String>,
 
@@ -591,7 +595,18 @@ pub async fn run_cli() -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Ui { port, target, data } => serve_ui(data.store()?, port, target.admit()?).await,
+        Command::Ui {
+            port,
+            target,
+            data,
+            model,
+        } => {
+            let target = target.admit()?;
+            let paid = (model.model.is_some() || model.profile.is_some())
+                .then(|| resolve_cli_model(model.model.as_deref(), model.profile.as_deref()))
+                .transpose()?;
+            web::serve_workbench(data.store()?, port, target, None, paid).await
+        }
         Command::Mcp { allow_host, data } => serve_mcp(data.store()?, allow_host).await,
         Command::AuthProfile { action } => auth_profile_cmd(action),
         Command::Check => {
@@ -861,19 +876,17 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
     let data_dir = args.data.path()?;
     let initial_vault = args.proof.load_vault(&data_dir)?;
     let resolved = resolve_cli_model(args.model.model.as_deref(), args.model.profile.as_deref())?;
+    let metered = budget.meter(&resolved)?;
     let store = Store::open(&data_dir)?;
     let repo_path = args.source.path(&store, run_id)?;
     if let Some(target_url) = &live_url {
-        let lv = verify_existing_run_live_with_options(
+        let lv = verify_live_metered(
             &store,
             run_id,
             &repo_path,
-            &resolved.model_id,
-            resolved.model,
+            metered.clone(),
             target_url,
-            budget,
             initial_vault.as_ref(),
-            &resolved.custom_prices,
         )
         .await?;
         eprintln!(
@@ -887,16 +900,8 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
         warn_failed_proofs(lv.attempted, &lv.failures);
     } else {
         let twin_cfg = args.proof.twin_config();
-        let tv = verify_existing_run_twin(
-            &store,
-            run_id,
-            &repo_path,
-            &resolved.model_id,
-            resolved.model,
-            &twin_cfg,
-            budget,
-        )
-        .await?;
+        let tv =
+            verify_twin_metered(&store, run_id, &repo_path, metered.clone(), &twin_cfg).await?;
         eprintln!(
             "digital twin run #{run_id} | attempted: {} of {} | executed_proofs: {} | blocked: {} | skipped_static_only: {} | {}",
             tv.attempted,
@@ -908,6 +913,7 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
         );
         warn_failed_proofs(tv.attempted, &tv.failures);
     }
+    eprintln!("{}", metered.budget().spend());
     args.output.print(&store, run_id)?;
     args.output.check_gate(&list_findings(&store, run_id)?)
 }
