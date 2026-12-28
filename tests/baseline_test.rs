@@ -4796,12 +4796,22 @@ fn killed_run_keeps_its_usage_and_is_settled_once_its_heartbeat_is_stale() {
     assert_eq!(durability_sql(&live, RUN_ROW), "running|1500|120|0");
     assert_eq!(durability_sql(&live, INTENT_STATE), "running");
 
+    // Record a workbench decision while the other process still owns the run.
+    let id = sekiwake::finding::list_findings(&live, 1).unwrap()[0].id;
+    let decision = runtime.block_on(sekiwake::interface::handle_api_request(
+        &live,
+        "POST",
+        &format!("/api/findings/{id}/triage"),
+        r#"{"status":"fixed"}"#,
+    ));
+
     let cfg = |model| durability_review_config(root.join("repo"), model);
     let ask = || run_to_continue(&store, &cfg(fake_model([])), &GO_ON);
     let err = ask().unwrap_err();
     assert!(err.contains("run #1 is still going"), "{err}");
     child.kill().unwrap();
     child.wait().unwrap();
+    assert_eq!(decision.status, 200, "{}", decision.body);
     // Going on does not wait for the heartbeat to get old.
     assert_eq!(ask(), Ok(1));
     store
@@ -4828,6 +4838,14 @@ fn killed_run_keeps_its_usage_and_is_settled_once_its_heartbeat_is_stale() {
     assert_eq!((model.requests().len(), summary.spend.turns), (1, 1));
     assert_eq!(durability_sql(&store, RUN_ROW), "completed|1540|125|1");
     assert_eq!(durability_sql(&store, INTENT_STATE), "done");
+    let rows = sekiwake::finding::list_findings_detailed(&settled, 1).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id, rows[0].status.as_str()), (id, "fixed"));
+    assert!(
+        sekiwake::finding::check_review_gate(&rows, "high")
+            .unwrap()
+            .is_none()
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -478,46 +478,28 @@ pub(super) fn ensure_run_exists(store: &Store, run_id: i64) -> Result<(), String
     })
 }
 
-pub(super) fn tool_list_runs(store: &Store, limit: i64) -> Result<Value, String> {
-    store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT r.id, t.name, t.repo_path, r.model, r.status, r.stop_reason,
-                        r.created_at, COALESCE(r.finished_at, ''),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status IN ('open','confirmed')),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'fixed'),
-                        (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.status = 'false_positive')
-                 FROM runs r
-                 JOIN targets t ON t.id = r.target_id
-                 ORDER BY r.id DESC
-                 LIMIT ?1",
-            )
-            .map_err(|e| format!("query runs failed: {e}"))?;
-        let rows = stmt
-            .query_map(params![limit], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "target_name": r.get::<_, String>(1)?,
-                    "repo_path": r.get::<_, String>(2)?,
-                    "model": r.get::<_, String>(3)?,
-                    "status": r.get::<_, String>(4)?,
-                    "stop_reason": r.get::<_, String>(5)?,
-                    "created_at": r.get::<_, String>(6)?,
-                    "finished_at": r.get::<_, String>(7)?,
-                    "findings_total": r.get::<_, i64>(8)?,
-                    "findings_active": r.get::<_, i64>(9)?,
-                    "findings_fixed": r.get::<_, i64>(10)?,
-                    "findings_fp": r.get::<_, i64>(11)?,
-                }))
+fn tool_list_runs(store: &Store, limit: i64) -> Result<Value, String> {
+    let rows = crate::investigation::list_runs(store, limit)?;
+    let runs: Vec<_> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "target_name": r.target_name,
+                "repo_path": r.repo_path,
+                "model": r.model,
+                "status": r.status,
+                "stop_reason": r.stop_reason,
+                "created_at": r.created_at,
+                "finished_at": r.finished_at,
+                "findings_total": r.findings_total,
+                "findings_active": r.findings_active,
+                "findings_fixed": r.findings_total - r.findings_active - r.findings_fp,
+                "findings_fp": r.findings_fp,
             })
-            .map_err(|e| format!("map runs failed: {e}"))?;
-        let mut runs = Vec::new();
-        for row in rows {
-            runs.push(row.map_err(|e| format!("decode run failed: {e}"))?);
-        }
-        Ok(json!({ "runs": runs }))
-    })
+        })
+        .collect();
+    Ok(json!({ "runs": runs }))
 }
 
 fn tool_get_findings(

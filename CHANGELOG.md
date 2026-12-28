@@ -4,6 +4,9 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Honor review decisions in CI.** `--fail-on` counts open and confirmed
+  findings. Fixed and dismissed findings stay in SARIF. Reopen a finding to
+  include it in the check again.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts

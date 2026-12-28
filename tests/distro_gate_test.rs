@@ -135,6 +135,135 @@ fn fail_on_gate_filters_and_reports_across_thresholds() {
     assert!(err.contains("critical, high, medium, low, info"), "{err}");
 }
 
+#[tokio::test]
+async fn severity_gate_follows_saved_decisions_and_keeps_every_finding() {
+    use sekiwake::finding::{
+        check_review_gate, list_findings, list_findings_detailed, record_verification,
+        to_html_report, to_judge_findings, to_markdown_report, to_sarif_json,
+        update_finding_status,
+    };
+    use sekiwake::interface::{handle_api_request, handle_mcp_request, seed_demo_run};
+    use sekiwake::platform::Store;
+
+    let root = temp_dir("gate-decisions");
+    let seed = seed_demo_run(&root).unwrap();
+    let run = seed.run_id;
+    let store = Store::open(&root).unwrap();
+    for &id in &seed.finding_ids {
+        update_finding_status(&store, id, "fixed").unwrap();
+    }
+    let snapshot = || list_findings_detailed(&store, run).unwrap();
+    assert!(check_review_gate(&snapshot(), "invalid").is_err());
+    let saved = list_findings(&store, run).unwrap();
+    let high = saved.iter().find(|f| f.severity == "high").unwrap();
+    for (status, trips) in [
+        ("open", true),
+        ("confirmed", true),
+        ("false_positive", false),
+        ("fixed", false),
+        ("open", true),
+    ] {
+        update_finding_status(&store, high.id, status).unwrap();
+        if status == "fixed" {
+            record_verification(
+                &store,
+                high.id,
+                "static_falsifier",
+                "reproduced",
+                "Rechecked",
+            )
+            .unwrap();
+        }
+        let detailed = snapshot();
+        let f = detailed.iter().find(|f| f.id == high.id).unwrap();
+        assert_eq!(f.status, status);
+        if status == "fixed" {
+            assert_eq!(f.verifications[0].notes, "Rechecked");
+            assert_eq!(f.verification_status, "verified");
+        }
+        let failure = check_review_gate(&detailed, "high").unwrap();
+        assert_eq!(failure.is_some(), trips, "{status}");
+        if let Some(msg) = failure {
+            assert!(
+                msg.contains("1 finding met") && msg.contains("highest: high"),
+                "{msg}"
+            );
+        }
+        assert_eq!(check_review_gate(&detailed, "critical").unwrap(), None);
+        let all = list_findings(&store, run).unwrap();
+        assert_eq!(
+            all.iter().map(|f| f.id).collect::<Vec<_>>(),
+            seed.finding_ids
+        );
+        assert_eq!(to_judge_findings(&all).len(), all.len());
+        let sarif = to_sarif_json(&store, run, &detailed);
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), all.len());
+        let result = results
+            .iter()
+            .find(|r| r["properties"]["finding_id"] == high.id)
+            .unwrap();
+        assert_eq!(result["properties"]["status"], status);
+        let dismissed = status == "false_positive";
+        assert_eq!(result["suppressions"][0]["status"] == "accepted", dismissed);
+        for report in [to_markdown_report(&store, run), to_html_report(&store, run)] {
+            assert_eq!(report.unwrap().contains(&high.name), !dismissed);
+        }
+
+        let reply = handle_mcp_request(
+            &store,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "list_runs", "arguments": { "limit": 1 } }
+            }),
+        )
+        .await
+        .unwrap();
+        let row = &reply["result"]["structuredContent"]["runs"][0];
+        assert_eq!(row.as_object().unwrap().len(), 12);
+        for key in [
+            "target_name",
+            "repo_path",
+            "model",
+            "status",
+            "stop_reason",
+            "created_at",
+            "finished_at",
+        ] {
+            assert!(row[key].is_string(), "{key}");
+        }
+        assert_eq!(row["id"], run);
+        assert_eq!(row["findings_total"], 3);
+        assert_eq!(row["findings_active"], i64::from(trips));
+        assert_eq!(row["findings_fp"], i64::from(dismissed));
+        assert_eq!(row["findings_fixed"], if status == "fixed" { 3 } else { 2 });
+
+        let path = format!("/api/runs/{run}/overview");
+        let response = handle_api_request(&store, "GET", &path, "").await;
+        assert_eq!(response.status, 200);
+        let overview: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        let rows = overview["findings"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r["id"] == high.id).unwrap()["status"],
+            status
+        );
+    }
+    let medium = saved.iter().find(|f| f.severity == "medium").unwrap();
+    update_finding_status(&store, high.id, "fixed").unwrap();
+    update_finding_status(&store, medium.id, "open").unwrap();
+    record_verification(
+        &store,
+        medium.id,
+        "static_falsifier",
+        "disproved",
+        "Check again",
+    )
+    .unwrap();
+    assert!(check_review_gate(&snapshot(), "medium").unwrap().is_some());
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn twin_default_images_use_ghcr_and_resolve_with_local_fallback() {
     assert!(

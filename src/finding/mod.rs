@@ -116,16 +116,14 @@ pub struct SavedFinding {
     pub duplicate: bool,
 }
 
+const SEVERITIES: [&str; 5] = ["info", "low", "medium", "high", "critical"];
+
 /// Maps `info..critical` to `1..=5` (case-insensitive).
 pub fn severity_rank(severity: &str) -> Option<u8> {
-    match severity.trim().to_ascii_lowercase().as_str() {
-        "info" => Some(1),
-        "low" => Some(2),
-        "medium" => Some(3),
-        "high" => Some(4),
-        "critical" => Some(5),
-        _ => None,
-    }
+    SEVERITIES
+        .iter()
+        .position(|label| label.eq_ignore_ascii_case(severity.trim()))
+        .map(|i| i as u8 + 1)
 }
 
 /// Parses a `--fail-on` severity threshold into its rank (`1..=5`).
@@ -149,31 +147,42 @@ pub fn findings_meeting_threshold(
         .collect()
 }
 
-/// Evaluates a `--fail-on` gate: `Ok(None)` when clean, `Ok(Some(msg))` when tripped,
-/// and `Err(msg)` for an invalid threshold.
+/// Check a caller-selected list of records without triage data.
 pub fn check_fail_on_gate(
     findings: &[FindingRecord],
     fail_on: &str,
 ) -> Result<Option<String>, String> {
-    let rank = parse_severity_threshold(fail_on)?;
-    let matched = findings_meeting_threshold(findings, rank);
-    if matched.is_empty() {
-        return Ok(None);
-    }
-    let labels = ["info", "low", "medium", "high", "critical"];
-    let label = labels[(rank as usize) - 1];
-    let highest = matched
+    severity_gate(findings.iter().map(|f| f.severity.as_str()), fail_on)
+}
+
+/// Use the same saved decisions as the report. A new proof does not reopen a finding.
+pub fn check_review_gate(
+    findings: &[DetailedFinding],
+    fail_on: &str,
+) -> Result<Option<String>, String> {
+    let active = findings
         .iter()
-        .filter_map(|f| severity_rank(&f.severity))
-        .max()
-        .map_or(label, |r| labels[(r as usize) - 1]);
-    let noun = if matched.len() == 1 {
-        "finding"
-    } else {
-        "findings"
+        .filter(|f| matches!(f.status.as_str(), "open" | "confirmed"));
+    severity_gate(active.map(|f| f.severity.as_str()), fail_on)
+}
+
+fn severity_gate<'a>(
+    severities: impl Iterator<Item = &'a str>,
+    fail_on: &str,
+) -> Result<Option<String>, String> {
+    let rank = parse_severity_threshold(fail_on)?;
+    let matched: Vec<_> = severities
+        .filter_map(severity_rank)
+        .filter(|&r| r >= rank)
+        .collect();
+    let Some(&top) = matched.iter().max() else {
+        return Ok(None);
     };
+    let label = SEVERITIES[usize::from(rank - 1)];
+    let highest = SEVERITIES[usize::from(top - 1)];
+    let count = matched.len();
+    let noun = if count == 1 { "finding" } else { "findings" };
     Ok(Some(format!(
-        "fail-on gate ({label}): {} {noun} met or exceeded '{label}' (highest: {highest})",
-        matched.len()
+        "fail-on gate ({label}): {count} {noun} met or exceeded '{label}' (highest: {highest})"
     )))
 }

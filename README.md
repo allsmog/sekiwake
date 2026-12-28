@@ -320,7 +320,7 @@ These belong to a review, `sekiwake <repo>`:
 | `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. When the sweep starts, it leaves a third of what is left for the checks, also under `--max-cost` and `--max-tokens`. |
 | `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
 | `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` works with priced Anthropic/OpenAI models and profiles with custom per-million-token prices; use `--max-tokens` for unpriced models. |
-| `--fail-on <SEVERITY>` | Exit non-zero after printing output/SARIF when any finding meets or exceeds `critical`, `high`, `medium`, `low`, or `info` (also supported on `sekiwake verify`). |
+| `--fail-on <SEVERITY>` | Exit non-zero after printing the results if a finding meets or exceeds the chosen level (`critical`, `high`, `medium`, `low`, or `info`). In source builds after v0.4.0, review and `verify` count only open and confirmed findings. Reopen a fixed or dismissed finding to include it again, even if a new check reproduces it. |
 | `--threat-model <MODE>` | Use `pasta` (default) or `none`. |
 | `--no-sweep`, `--no-variant-analysis` | Skip the file sweep or the repository-wide search for related findings. |
 | `--plain`, `--json`, `--sarif` | Choose line-oriented output, benchmark JSON, or SARIF. `--json` and `--sarif` are mutually exclusive. |

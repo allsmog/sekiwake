@@ -15,8 +15,8 @@ use rusqlite::params;
 use serde_json::json;
 
 use crate::finding::{
-    FindingRecord, NewFinding, ProofBaseline, ProofOracle, ProofRunResult, ProofSpec,
-    assert_fixed_proofs, check_fail_on_gate, commit_http_proof, format_quality_badge,
+    DetailedFinding, FindingRecord, NewFinding, ProofBaseline, ProofOracle, ProofRunResult,
+    ProofSpec, assert_fixed_proofs, check_review_gate, commit_http_proof, format_quality_badge,
     list_findings, list_findings_detailed, load_saved_proof, parse_severity_threshold,
     record_finding, replay_saved_proof, to_html_report, to_judge_findings_with_store,
     to_markdown_report, to_sarif_json,
@@ -459,7 +459,7 @@ struct OutputArgs {
     #[arg(long, help_heading = "Output")]
     sarif: bool,
 
-    /// Exit non-zero if any finding meets or exceeds this severity: critical, high, medium, low, or info.
+    /// Fail on open or confirmed findings at or above the chosen level (critical, high, medium, low, info).
     #[arg(long, value_name = "SEVERITY", help_heading = "Output")]
     fail_on: Option<String>,
 }
@@ -477,26 +477,31 @@ impl OutputArgs {
         Ok(())
     }
 
-    fn check_gate(&self, findings: &[FindingRecord]) -> Result<(), String> {
+    fn check_gate(&self, findings: &[DetailedFinding]) -> Result<(), String> {
         if let Some(raw) = self.fail_on.as_deref()
-            && let Some(msg) = check_fail_on_gate(findings, raw)?
+            && let Some(msg) = check_review_gate(findings, raw)?
         {
             return Err(msg);
         }
         Ok(())
     }
 
-    /// Prints the findings of a run in the format asked for, if any.
-    fn print(&self, store: &Store, run_id: i64) -> Result<(), String> {
+    /// Print the requested export before returning a gate failure.
+    fn finish(&self, store: &Store, run_id: i64) -> Result<(), String> {
+        let findings = if self.sarif || self.fail_on.is_some() {
+            list_findings_detailed(store, run_id)?
+        } else {
+            Vec::new()
+        };
         if self.sarif {
-            println!("{}", sarif_text(store, run_id)?);
+            println!("{}", sarif_text(store, run_id, &findings)?);
         } else if self.json {
             let judge_rows = to_judge_findings_with_store(store, &list_findings(store, run_id)?);
             let text = serde_json::to_string_pretty(&judge_rows)
                 .map_err(|e| format!("cannot serialize findings: {e}"))?;
             println!("{text}");
         }
-        Ok(())
+        self.check_gate(&findings)
     }
 }
 
@@ -544,8 +549,9 @@ pub async fn run_cli() -> Result<(), String> {
                     mcp::ensure_run_exists(&store, id)?;
                     id
                 }
-                None => mcp::tool_list_runs(&store, 1)?["runs"][0]["id"]
-                    .as_i64()
+                None => crate::investigation::list_runs(&store, 1)?
+                    .first()
+                    .map(|run| run.id)
                     .ok_or_else(|| format!("no saved runs yet. {FIRST_RUN}"))?,
             };
             if !std::io::stdout().is_terminal() {
@@ -578,7 +584,7 @@ pub async fn run_cli() -> Result<(), String> {
                 ReportFormat::Html => to_html_report(&store, run)?,
                 ReportFormat::Sarif => {
                     mcp::ensure_run_exists(&store, run)?;
-                    sarif_text(&store, run)? + "\n"
+                    sarif_text(&store, run, &list_findings_detailed(&store, run)?)? + "\n"
                 }
             };
             match output {
@@ -633,28 +639,25 @@ fn moved_flag_hint(err: &clap::Error) -> Option<String> {
     ))
 }
 
-fn sarif_text(store: &Store, run_id: i64) -> Result<String, String> {
-    let detailed = list_findings_detailed(store, run_id)?;
-    serde_json::to_string_pretty(&to_sarif_json(store, run_id, &detailed))
+fn sarif_text(store: &Store, run_id: i64, detailed: &[DetailedFinding]) -> Result<String, String> {
+    serde_json::to_string_pretty(&to_sarif_json(store, run_id, detailed))
         .map_err(|e| format!("cannot serialize SARIF findings: {e}"))
 }
 
 fn print_runs(store: &Store) -> Result<(), String> {
-    let listed = mcp::tool_list_runs(store, i64::MAX)?;
-    let runs = listed["runs"].as_array().map_or(&[][..], Vec::as_slice);
+    let runs = crate::investigation::list_runs(store, i64::MAX)?;
     if runs.is_empty() {
         println!("No saved runs yet. {FIRST_RUN}");
     }
     for run in runs {
-        let text = |key: &str| run[key].as_str().unwrap_or_default();
         println!(
-            "#{:<4} {} UTC  {:<9}  {:>3} finding(s), {} open  {}",
-            run["id"].as_i64().unwrap_or_default(),
-            text("created_at").replace('T', " ").get(..16).unwrap_or(""),
-            text("status"),
-            run["findings_total"].as_i64().unwrap_or_default(),
-            run["findings_active"],
-            text("repo_path")
+            "#{:<4} {} UTC  {:<9}  {:>3} finding(s), {} open or confirmed  {}",
+            run.id,
+            run.created_at.replace('T', " ").get(..16).unwrap_or(""),
+            run.status,
+            run.findings_total,
+            run.findings_active,
+            run.repo_path
         );
     }
     Ok(())
@@ -908,8 +911,7 @@ async fn verify(args: VerifyArgs) -> Result<(), String> {
         );
         warn_failed_proofs(tv.attempted, &tv.failures);
     }
-    args.output.print(&store, run_id)?;
-    args.output.check_gate(&list_findings(&store, run_id)?)
+    args.output.finish(&store, run_id)
 }
 
 fn usage_line(u: &crate::investigation::TokenUsage) -> String {
@@ -1195,7 +1197,7 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
         println!("{closing}");
         tui_res??;
         if let Some(run_id) = live.lock().ok().and_then(|s| s.run_id) {
-            cli.output.check_gate(&list_findings(&store, run_id)?)?;
+            cli.output.finish(&store, run_id)?;
         }
         return Ok(());
     }
@@ -1218,21 +1220,21 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
     );
     if cli.output.sarif || cli.output.json {
         eprintln!("{line}");
-        cli.output.print(&store, summary.run_id)?;
-        return cli.output.check_gate(&summary.findings);
+        return cli.output.finish(&store, summary.run_id);
     }
 
     println!("{line}");
     let detailed = list_findings_detailed(&store, summary.run_id)?;
     for f in &detailed {
         println!(
-            "- [#{} {}] {} ({}:{}-{}) [{}]{}\n  {}",
+            "- [#{} {}] {} ({}:{}-{}) [{}] [{}]{}\n  {}",
             f.id,
             f.severity,
             f.name,
             f.file_path,
             f.line_start,
             f.line_end,
+            f.status,
             format_quality_badge(&f.quality),
             f.possible_duplicate_of
                 .map(|id| format!(" [possible duplicate of #{id}]"))
@@ -1240,7 +1242,7 @@ async fn review(cli: ReviewArgs) -> Result<(), String> {
             f.summary
         );
     }
-    cli.output.check_gate(&summary.findings)
+    cli.output.check_gate(&detailed)
 }
 
 /// Runs a review without a live view. Ctrl-C ends the run now: dropping the review settles
