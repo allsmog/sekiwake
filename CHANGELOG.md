@@ -4,6 +4,8 @@ Each release gets an entry a user can read: what changed for them and why.
 
 ## Unreleased
 
+- **Estimate costs per request.** When a review switches to a fallback,
+  requests already in progress keep the rate of the model that served them.
 - **A review that stopped early can go on.** Run the same command with `--continue`
   after Ctrl-C, a crash, a shutdown, a provider outage, or a limit. Finished checks, files
   already read, and findings stay, and only the rest is done. Work that was cut off starts

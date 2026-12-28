@@ -320,6 +320,7 @@ pub fn profile_health_summary(cfg: &SekiwakeConfig) -> Vec<ProfileStatus> {
         .collect()
 }
 
+type Candidates = Arc<[(String, Arc<dyn Model>)]>;
 type FailoverEntry = (usize, Weak<FailoverModel>);
 static FAILOVER_REGISTRY: LazyLock<Mutex<Vec<FailoverEntry>>> = LazyLock::new(Mutex::default);
 
@@ -336,8 +337,9 @@ pub(crate) fn lookup_failover(model: &Arc<dyn Model>) -> Option<Arc<FailoverMode
 
 /// Advances ONLY along operator-configured `fallback` profiles on transient errors.
 pub struct FailoverModel {
-    candidates: Vec<(String, Arc<dyn Model>)>,
-    active: AtomicUsize,
+    candidates: Candidates,
+    active: Arc<AtomicUsize>,
+    dispatched: Option<Arc<AtomicUsize>>, // Per agent only. Root callers share the chain.
 }
 
 impl FailoverModel {
@@ -345,9 +347,18 @@ impl FailoverModel {
         if candidates.is_empty() {
             return Err("FailoverModel requires at least one candidate".to_owned());
         }
+        Ok(Self::register(candidates.into(), None))
+    }
+
+    pub(crate) fn for_agent(&self) -> Arc<Self> {
+        Self::register(self.candidates.clone(), Some(self.active.clone()))
+    }
+
+    fn register(candidates: Candidates, shared: Option<Arc<AtomicUsize>>) -> Arc<Self> {
         let arc = Arc::new(Self {
             candidates,
-            active: AtomicUsize::new(0),
+            dispatched: shared.is_some().then(Arc::default),
+            active: shared.unwrap_or_default(),
         });
         let ptr = Arc::as_ptr(&arc).cast::<()>() as usize;
         let mut reg = FAILOVER_REGISTRY
@@ -355,13 +366,16 @@ impl FailoverModel {
             .unwrap_or_else(PoisonError::into_inner);
         reg.retain(|(_, w)| w.strong_count() > 0);
         reg.push((ptr, Arc::downgrade(&arc)));
-        Ok(arc)
+        arc
+    }
+
+    pub(crate) fn stream_model_id(&self) -> &str {
+        let index = self.dispatched.as_ref().unwrap_or(&self.active);
+        &self.candidates[index.load(Ordering::Acquire)].0
     }
 
     pub fn active_index(&self) -> usize {
-        self.active
-            .load(Ordering::Acquire)
-            .min(self.candidates.len().saturating_sub(1))
+        self.active.load(Ordering::Acquire)
     }
 
     pub fn active_model_id(&self) -> &str {
@@ -405,11 +419,13 @@ impl FailoverModel {
     }
 
     pub fn attach_to_agent(self: &Arc<Self>, agent: &mut Agent) {
-        let started = Arc::new(AtomicUsize::new(self.active_index()));
-        let (b_fo, b_idx) = (Arc::clone(self), Arc::clone(&started));
-        agent.add_hook(move |_: &mut BeforeModelCallEvent<'_>| {
-            b_idx.store(b_fo.active_index(), Ordering::Release);
-        });
+        let started = self.dispatched.clone().unwrap_or_default();
+        if self.dispatched.is_none() {
+            let (b_fo, b_idx) = (Arc::clone(self), Arc::clone(&started));
+            agent.add_hook(move |_: &mut BeforeModelCallEvent<'_>| {
+                b_idx.store(b_fo.active_index(), Ordering::Release);
+            });
+        }
         let a_fo = Arc::clone(self);
         agent.add_hook_with(
             move |ev: &mut AfterModelCallEvent<'_>| {
@@ -433,7 +449,11 @@ impl Model for FailoverModel {
         &self,
         request: ModelRequest,
     ) -> BoxStream<'static, strands::Result<ModelStreamEvent>> {
-        self.candidates[self.active_index()].1.stream(request)
+        let index = self.active_index();
+        if let Some(slot) = &self.dispatched {
+            slot.store(index, Ordering::Release);
+        }
+        self.candidates[index].1.stream(request)
     }
 
     fn get_config(&self) -> BaseModelConfig {

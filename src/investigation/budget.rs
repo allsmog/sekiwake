@@ -677,7 +677,7 @@ impl AgentMeter {
 
 impl MeteredModel {
     pub(crate) fn model(&self) -> Arc<dyn Model> {
-        self.model.clone()
+        lookup_failover(&self.model).map_or_else(|| self.model.clone(), |fo| fo.for_agent())
     }
 
     pub(crate) fn budget(&self) -> &BudgetTracker {
@@ -695,7 +695,7 @@ impl MeteredModel {
     /// stream, so a call that fails after reporting usage is still counted.
     pub(crate) fn attach(&self, agent: &mut Agent) -> AgentMeter {
         let meter = AgentMeter::default();
-        let failover = lookup_failover(&self.model);
+        let failover = lookup_failover(agent.model());
         if let Some(ref fo) = failover {
             fo.attach_to_agent(agent);
         }
@@ -718,7 +718,7 @@ impl MeteredModel {
             {
                 let usage = split_usage(usage);
                 match &stream_fo {
-                    Some(fo) => budget.record_for(fo.active_model_id(), usage),
+                    Some(fo) => budget.record_for(fo.stream_model_id(), usage),
                     None => budget.record(usage),
                 }
                 let mut calls = calls.calls();
@@ -757,6 +757,76 @@ impl MeteredModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_calls_keep_the_rate_of_the_client_that_streamed_each_reply() {
+        use crate::runtime::{FailoverModel, fake_model};
+        use strands::{error::ModelError, testing::MockTurn};
+        use tokio::{
+            sync::Notify,
+            time::{Duration, timeout},
+        };
+
+        let reply = || MockTurn::text("done").with_usage(Usage::new(1_000_000, 0, 1_000_000));
+        let primary = fake_model([
+            reply(),
+            MockTurn::error(|| ModelError::new("HTTP 503").into()),
+        ]);
+        let backup = fake_model([reply()]);
+        let chain = FailoverModel::new(vec![
+            ("primary".into(), primary.clone()),
+            ("backup".into(), backup.clone()),
+        ])
+        .unwrap();
+        let budget = BudgetTracker::new("primary", RunBudget::default())
+            .with_custom_price("primary", 1., 0., 0.)
+            .with_custom_price("backup", 7., 0., 0.);
+        let model = budget.meter(chain.clone(), "primary");
+        let agent = || {
+            let mut a = Agent::builder()
+                .model(model.model())
+                .retry_strategy(Vec::new())
+                .printer(false)
+                .build()
+                .unwrap();
+            model.attach(&mut a);
+            a
+        };
+        let (mut a, mut b) = (agent(), agent());
+        let (paused, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (started, wait) = (paused.clone(), resume.clone());
+        a.add_async_hook::<ModelStreamUpdateEvent<'_>>(move |ev| {
+            let (started, wait) = (started.clone(), wait.clone());
+            Box::pin(async move {
+                if matches!(ev.event(), ModelStreamEvent::MessageStart(_)) {
+                    started.notify_one();
+                    wait.notified().await;
+                }
+            })
+        });
+
+        // Hold A's usage until B has failed over and finished on the backup.
+        timeout(Duration::from_secs(5), async {
+            let (first, second) = tokio::join!(a.invoke("a"), async {
+                paused.notified().await;
+                let result = b.invoke("b").await;
+                resume.notify_one();
+                result
+            });
+            first.unwrap();
+            second.unwrap();
+        })
+        .await
+        .expect("overlapping requests timed out");
+        // Single-turn scripts repeat without advancing the mock's turn counter.
+        assert_eq!(primary.requests().len(), 2);
+        assert_eq!(backup.requests().len(), 1);
+        assert_eq!(chain.active_model_id(), "backup");
+        let spend = budget.spend();
+        assert_eq!(spend.turns, 3);
+        assert_eq!(spend.unreported_calls, 0);
+        assert_eq!(spend.cost_usd, Some(8.0));
+    }
 
     #[test]
     fn the_fullest_cap_ends_the_sweep_and_is_named() {
