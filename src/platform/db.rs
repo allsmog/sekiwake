@@ -25,6 +25,15 @@ pub struct Store {
     spill_root: PathBuf,
 }
 
+pub(crate) struct RunLock(File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A copied handle can keep the lock alive after this file closes.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         create_private_dir(data_dir)
@@ -92,15 +101,15 @@ impl Store {
         })
     }
 
-    /// Holds a run while it goes. The system frees the lock when the process ends, however it
-    /// ends, so unlike the heartbeat this tells at once whether a run is still going.
-    pub(crate) fn lock_run(&self, run_id: i64) -> Result<File, TryLockError> {
+    /// Keep one owner while a run is active. Explicit unlock covers copied handles.
+    /// If the process dies, the system releases the lock when the last handle closes.
+    pub(crate) fn lock_run(&self, run_id: i64) -> Result<RunLock, TryLockError> {
         let path = self.spill_root.join(format!("run_{run_id}.lock"));
         let mut options = File::options();
-        let file = options.create(true).append(true).open(path);
+        let file = options.create(true).read(true).append(true).open(path);
         let file = file.map_err(TryLockError::Error)?;
         file.try_lock()?;
-        Ok(file)
+        Ok(RunLock(file))
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<(String, i64), String> {
@@ -275,4 +284,36 @@ pub(crate) fn settle_interrupted_run(conn: &Connection, run_id: i64) -> rusqlite
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_lock_ends_with_the_owner_even_if_a_handle_is_copied() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "sekiwake-lock-{}-{}",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        let store = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        let first = store.lock_run(1).unwrap();
+        let copy = first.0.try_clone().unwrap();
+        assert!(matches!(other.lock_run(1), Err(TryLockError::WouldBlock)));
+        drop(first);
+        let second = other
+            .lock_run(1)
+            .expect("a finished review must release its run immediately");
+        drop(copy);
+        assert!(matches!(store.lock_run(1), Err(TryLockError::WouldBlock)));
+        drop(second);
+        drop(store.lock_run(1).unwrap());
+        drop((store, other));
+        fs::remove_dir_all(path).unwrap();
+    }
 }

@@ -5265,6 +5265,15 @@ async fn closing_the_terminal_ui_records_stopped_runs_and_returns_errors() {
     while live.lock().unwrap().run_id.is_none() || newest_run_outcome(&store).3 != "running" {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    // A terminal can finish closing after another review has taken over the same run.
+    let old = LiveHandle::default();
+    old.lock().unwrap().run_id = Some(1);
+    let before = newest_run_outcome(&store);
+    let pending = tokio::spawn(std::future::pending());
+    let late = close_tui_run(&store, &old, pending, &data).await;
+    assert_eq!(newest_run_outcome(&store), before);
+    assert!(late.unwrap_err().contains("Run #1 left unchanged"));
+
     let text = close_tui_run(&store, &live, review, &data).await.unwrap();
     assert!(text.contains("Run #1 stopped"), "{text}");
     assert!(text.contains("sekiwake open 1"), "{text}");

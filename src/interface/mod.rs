@@ -1291,6 +1291,14 @@ pub async fn close_tui_run(
             (summary.run_id, summary.status, summary.warning)
         }
         Err(join) => {
+            // A different terminal may have resumed this run since the task ended.
+            let id = live.lock().ok().and_then(|s| s.run_id);
+            let _lock = match id {
+                Some(id) => Some(store.lock_run(id).map_err(|e| {
+                    format!("Run #{id} left unchanged after {join}. Could not lock it ({e}). Check `sekiwake runs`.")
+                })?),
+                None => None,
+            };
             if join.is_panic() {
                 let msg = format!(
                     "the review crashed: {join}. Run the same command with --continue to go on."

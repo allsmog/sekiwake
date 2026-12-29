@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::finding::{FindingRecord, class_key, list_findings};
 use crate::governance::redact_secrets;
 use crate::investigation::sweep::CandidateBug;
-use crate::investigation::{IntentTask, LiveHandle, TokenUsage, tell_user};
-use crate::platform::{INTERRUPTED_REASON, Store, settle_interrupted_run};
+use crate::investigation::{IntentTask, LiveHandle, START_NEW, TokenUsage, tell_user};
+use crate::platform::{INTERRUPTED_REASON, RunLock, Store, settle_interrupted_run};
 use crate::surface::{
     SymbolIndex, dir_coverage_summary_ranked, find_git_dir, hub_files_summary_ranked,
 };
@@ -121,7 +121,7 @@ pub(crate) struct RunStart {
     pub run_id: i64,
     pub goal_node_id: i64,
     /// Held while the run goes. A file system without locks leaves a new run without one.
-    pub lock: Option<File>,
+    pub lock: Option<RunLock>,
     pub has_threat_model: bool,
     /// Planning rounds that have at least one check.
     pub rounds: usize,
@@ -146,12 +146,9 @@ pub(crate) fn init_run_graph(
     begin: &str,
 ) -> Result<RunStart, String> {
     store.with_tx(|conn| {
+        let target_sql = "SELECT repo_path FROM targets WHERE id = ?1";
         let repo_path: String = conn
-            .query_row(
-                "SELECT repo_path FROM targets WHERE id = ?1",
-                [target_id],
-                |r| r.get(0),
-            )
+            .query_row(target_sql, [target_id], |r| r.get(0))
             .map_err(|e| format!("read target path failed: {e}"))?;
         conn.execute(
             "INSERT INTO runs(target_id, goal, model, provider, limit_turns, commit_sha)
@@ -210,7 +207,6 @@ pub(crate) fn init_run_graph(
 pub(crate) struct SavedRun {
     pub id: i64,
     pub repo_path: String,
-    pub status: String,
     pub goal: String,
     /// `None` when an older release made the run.
     pub method: Option<String>,
@@ -227,7 +223,7 @@ pub(crate) fn find_saved_run(
 ) -> Result<Option<SavedRun>, String> {
     store.with_conn(|conn| {
         conn.query_row(
-            "SELECT r.id, t.repo_path, r.status, r.goal, json_extract(b.payload, '$.method')
+            "SELECT r.id, t.repo_path, r.goal, json_extract(b.payload, '$.method')
              FROM runs r JOIN targets t ON t.id = r.target_id
              LEFT JOIN exploration_nodes b ON b.run_id = r.id AND b.kind = 'begin'
              WHERE r.id = ?1 OR (?1 IS NULL AND t.repo_path = ?2)
@@ -238,9 +234,8 @@ pub(crate) fn find_saved_run(
                 Ok(SavedRun {
                     id: r.get(0)?,
                     repo_path: r.get(1)?,
-                    status: r.get(2)?,
-                    goal: r.get(3)?,
-                    method: r.get(4)?,
+                    goal: r.get(2)?,
+                    method: r.get(3)?,
                 })
             },
         )
@@ -249,26 +244,35 @@ pub(crate) fn find_saved_run(
     })
 }
 
+pub(super) fn ensure_unfinished(conn: &Connection, id: i64) -> Result<(), String> {
+    let sql = "SELECT status = 'completed' FROM runs WHERE id = ?1";
+    let done = conn
+        .query_row(sql, [id], |r| r.get(0))
+        .map_err(|e| format!("cannot read run #{id}: {e}"))?;
+    if done {
+        return Err(format!(
+            "run #{id} is complete, so there is nothing to continue. See it with `sekiwake open {id}`, or {START_NEW}"
+        ));
+    }
+    Ok(())
+}
+
 /// Sets a run back to running. What finished stays. What `settle_run` counts as lost, and what
 /// belongs to files that changed since, is open again. The caller holds the run's lock.
 pub(crate) fn reopen_run(
     store: &Store,
     run_id: i64,
-    lock: File,
+    lock: RunLock,
     hashes: &BTreeMap<String, String>,
     limit_turns: u64,
     begin: &str,
 ) -> Result<RunStart, String> {
     let sql = |e: rusqlite::Error| format!("continue run #{run_id} failed: {e}");
     store.with_tx(|conn| {
+        ensure_unfinished(conn, run_id)?;
         settle_interrupted_run(conn, run_id).map_err(sql)?;
-        let before: String = conn
-            .query_row(
-                "SELECT payload FROM exploration_nodes WHERE run_id = ?1 AND kind = 'begin'",
-                [run_id],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
+        let begin_sql = "SELECT payload FROM exploration_nodes WHERE run_id = ?1 AND kind = 'begin'";
+        let before: String = conn.query_row(begin_sql, [run_id], |r| r.get(0)).map_err(sql)?;
         let before: serde_json::Value = serde_json::from_str(&before).map_err(|e| e.to_string())?;
         let read_before = before["files"].as_object().into_iter().flatten();
         let changed: Vec<&String> = read_before

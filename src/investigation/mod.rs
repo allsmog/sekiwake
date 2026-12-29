@@ -17,7 +17,7 @@ mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,7 @@ use crate::investigation::twin_verifier::run_digital_twin_verification;
 use crate::investigation::variant::run_variant_analysis;
 use crate::investigation::verifier::verify_candidates;
 use crate::investigation::worker::run_worker;
-use crate::platform::{Store, hex_sha256};
+use crate::platform::{RunLock, Store, hex_sha256};
 use crate::runtime::CustomPrice;
 use crate::surface::{
     CoverageCounts, SymbolIndex, coverage_counts, index_repo, save_module_features,
@@ -322,8 +322,8 @@ pub async fn run_review_with_options(
     let mut started = None;
     let res = review(store, cfg, opts, &mut started).await;
     if let Err(msg) = &res {
-        if let Some(run_id) = started {
-            let _ = close_open_run(store, run_id, "failed", msg, TokenUsage::default());
+        if let Some((run_id, _)) = &started {
+            let _ = close_open_run(store, *run_id, "failed", msg, TokenUsage::default());
         }
         update_live(&live, |s| {
             s.status = "failed".to_owned();
@@ -387,12 +387,13 @@ pub fn run_to_continue(
     claim_saved_run(store, cfg, opts).map(|(run, _)| run.id)
 }
 
+const START_NEW: &str = "leave out --continue to start a new run";
+
 fn claim_saved_run(
     store: &Store,
     cfg: &RunConfig,
     opts: &ReviewOptions,
-) -> Result<(SavedRun, File), String> {
-    const START_NEW: &str = "leave out --continue to start a new run";
+) -> Result<(SavedRun, RunLock), String> {
     let folder = cfg.repo_root.canonicalize();
     let folder = folder.map_err(|e| format!("cannot open {}: {e}", cfg.repo_root.display()))?;
     let folder = folder.to_string_lossy();
@@ -412,17 +413,16 @@ fn claim_saved_run(
             "run #{id} reviewed {theirs}, not {folder}. Name that folder to continue it"
         ));
     }
-    if run.status == "completed" {
-        return Err(format!(
-            "run #{id} is complete, so there is nothing to continue. See it with `sekiwake open {id}`, or {START_NEW}"
-        ));
-    }
+    // A previous owner can finish after selection. Read status under the lock,
+    // keeping completion and older-run diagnostics even if locking failed.
+    let lock = store.lock_run(id);
+    store.with_conn(|conn| repo::ensure_unfinished(conn, id))?;
     let Some(before) = &run.method else {
         return Err(format!(
             "run #{id} is from an older sekiwake that did not save what is needed to go on, so {START_NEW}"
         ));
     };
-    let lock = store.lock_run(id).map_err(|e| match e {
+    let lock = lock.map_err(|e| match e {
         TryLockError::WouldBlock => format!(
             "run #{id} is still going in another process, maybe a paused one. Wait for it or stop it first"
         ),
@@ -455,7 +455,7 @@ async fn review(
     store: &Store,
     mut cfg: RunConfig,
     opts: ReviewOptions,
-    started: &mut Option<i64>,
+    started: &mut Option<(i64, Option<RunLock>)>,
 ) -> Result<RunSummary, String> {
     let method = method(&cfg, &opts);
     let saved = match opts.continue_run {
@@ -503,12 +503,11 @@ async fn review(
         )?,
     };
     let (run_id, goal_node_id) = (start.run_id, start.goal_node_id);
-    // Dropped after the heartbeat, which settles the run, so nobody goes on with it before that.
-    let _lock = start.lock.take();
+    // Keep the lock through heartbeat shutdown and the caller's final error update.
+    *started = Some((run_id, start.lock.take()));
     let _heartbeat = RunHeartbeat::start(store, run_id, goal_node_id);
     budget.carry_on(start.usage, start.cost_usd);
     budget.save_to(store, run_id);
-    *started = Some(run_id);
     update_live(&cfg.live, |s| s.run_id = Some(run_id));
     if start.changed_files > 0 {
         let notice = format!(
@@ -1211,6 +1210,59 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn a_run_completed_before_lock_acquisition_stays_complete() {
+        let root = temp_dir("late-continue");
+        let owner = Store::open(&root).unwrap();
+        let reader = Store::open(&root).unwrap();
+        let held = owner.lock_run(1).unwrap();
+        owner
+            .with_conn(|c| {
+                c.execute_batch(
+                    r#"INSERT INTO targets(name, repo_path) VALUES ('fixture', '/fixture');
+                       INSERT INTO runs(target_id, goal, model, provider) VALUES (1, 'goal', 'm', 'p');
+                       INSERT INTO exploration_nodes(run_id, kind, payload)
+                       VALUES (1, 'begin', '{"method":"test","files":{}}'), (1, 'goal', '{}');"#,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let stale = find_saved_run(&reader, None, "/fixture", "test", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(load_run(&reader, stale.id).unwrap().status, "running");
+        finish_run(&owner, 1, 2, "completed", "done", TokenUsage::default()).unwrap();
+        drop(held);
+
+        let state = || {
+            owner
+                .with_conn(|c| {
+                    c.query_row(
+                        "SELECT json_array(r.status, r.stop_reason, r.finished_at, r.limit_turns,
+                                           b.payload, g.state, g.last_heartbeat_at),
+                                (SELECT count(*) FROM activity WHERE run_id = r.id)
+                         FROM runs r JOIN exploration_nodes b ON b.run_id = r.id AND b.kind = 'begin'
+                         JOIN exploration_nodes g ON g.run_id = r.id AND g.kind = 'goal'
+                         WHERE r.id = 1",
+                        [],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+        let before = state();
+        assert_eq!(before.1, 0);
+        let lock = reader.lock_run(stale.id).unwrap();
+        let err = reopen_run(&reader, stale.id, lock, &BTreeMap::new(), 99, "{}")
+            .err()
+            .expect("a late claim must leave a completed run alone");
+        assert!(err.contains("run #1 is complete"), "{err}");
+        assert_eq!(state(), before);
+        drop((owner, reader));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
