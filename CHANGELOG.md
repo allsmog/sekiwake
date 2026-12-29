@@ -2,7 +2,9 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
-## Unreleased
+## v0.5.0
+
+Released on 2026-12-29.
 
 - **Resume as soon as the review ends.** A copied file handle no longer keeps
   the run locked after its owner finishes. Closing an old terminal leaves a
