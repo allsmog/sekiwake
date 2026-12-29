@@ -124,7 +124,7 @@ main() {
             ;;
         *)
             echo
-            echo "$dir is not on your PATH. Add this line to your shell profile and open a new terminal:"
+            echo "Run this line now to use Sekiwake in this terminal. Add it to your shell profile for future terminals."
             echo "  export PATH=\"$dir:\$PATH\""
             ;;
     esac

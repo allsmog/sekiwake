@@ -10712,6 +10712,276 @@ fn saved_runs_are_listed_opened_and_exported_by_number() {
     let _ = fs::remove_dir_all(&root);
 }
 
+// The existing archive matrix exercises names and checksums. This test installs the
+// actual host binary, then runs the quickstart in an empty home with no network
+// beyond a loopback transport for the same scripted model as the other tests.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod installed_quickstart {
+    use super::*;
+    use std::path::Path;
+    use std::process::{Output, Stdio};
+    use strands::models::AggregatedEvent;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const ADD_PATH: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
+    const DEMO: &str = "sekiwake demo";
+    const REVIEW: &str = "sekiwake ../my-app";
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn package_binary(root: &Path) {
+        let binary = Path::new(env!("CARGO_BIN_EXE_sekiwake"));
+        let version = env!("CARGO_PKG_VERSION");
+        let arch = std::env::consts::ARCH;
+        let os = if cfg!(target_os = "macos") {
+            "apple-darwin"
+        } else {
+            "unknown-linux-gnu"
+        };
+        let dir = root.join(format!("download/v{version}"));
+        fs::create_dir_all(&dir).unwrap();
+        let name = format!("sekiwake-v{version}-{arch}-{os}.tar.gz");
+        let archive = dir.join(&name);
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(binary.parent().unwrap())
+            .arg("sekiwake")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let digest = sekiwake::platform::hex_sha256(&fs::read(archive).unwrap());
+        fs::write(dir.join("SHA256SUMS.txt"), format!("{digest}  {name}\n")).unwrap();
+    }
+
+    fn success(out: Output) -> String {
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    // Only translate the fake model's text and tool turns into the default
+    // provider's streaming format. All responses come from the scripted model.
+    async fn wire_turn(model: &MockModel) -> String {
+        let mut stream = model.stream_aggregated(Default::default());
+        let result = loop {
+            let event = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+            if let AggregatedEvent::Done(result) = event.unwrap().unwrap() {
+                break result;
+            }
+        };
+        let (start, delta, stop) = match result.message.content.as_slice() {
+            [ContentBlock::Text(t)] => (
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":t.text}),
+                "end_turn",
+            ),
+            [ContentBlock::ToolUse(t)] => (
+                json!({"type":"tool_use","id":t.tool_use_id,"name":t.name,"input":{}}),
+                json!({"type":"input_json_delta","partial_json":t.input.to_string()}),
+                "tool_use",
+            ),
+            _ => panic!("expected one text or tool block"),
+        };
+        [
+            json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":10}}}),
+            json!({"type":"content_block_start","index":0,"content_block":start}),
+            json!({"type":"content_block_delta","index":0,"delta":delta}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":5}}),
+            json!({"type":"message_stop"}),
+        ].into_iter().map(|event| {
+            format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
+        }).collect()
+    }
+
+    async fn serve_turns(listener: TcpListener, turns: Vec<MockTurn>) {
+        let count = turns.len();
+        let model = fake_model(turns);
+        let mut saw_source = false;
+        for _ in 0..count {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut input = BufReader::new((&mut socket).take(1024 * 1024));
+            let mut line = String::new();
+            input.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/messages "), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert!(input.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let size = length.unwrap();
+            assert!(size <= 1024 * 1024);
+            let mut body = vec![0; size];
+            input.read_exact(&mut body).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["model"], sekiwake::runtime::DEFAULT_MODEL);
+            assert_eq!(request["stream"], true);
+            saw_source |= request["messages"].to_string().contains("quickstart_blue");
+            let reply = wire_turn(&model).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+        assert!(saw_source, "review never read the fixture");
+        assert_eq!(model.requests().len(), count);
+    }
+
+    #[tokio::test]
+    async fn readme_installs_demo_and_reviews_one_fixture() {
+        // Never evaluate text from the README. Check the exact commands before
+        // running their allowlisted equivalents with the download supplied locally.
+        let quickstart = include_str!("../README.md")
+            .split_once("## Quickstart\n")
+            .unwrap()
+            .1
+            .split_once("\n## Commands")
+            .unwrap()
+            .0;
+        let blocks: Vec<_> = quickstart
+            .split("```bash\n")
+            .skip(1)
+            .map(|block| block.split_once("\n```").unwrap().0)
+            .collect();
+        let install =
+            "curl -fsSL https://raw.githubusercontent.com/allsmog/sekiwake/main/install.sh | sh";
+        assert_eq!(blocks[0], format!("{install}\n{ADD_PATH}\n{DEMO}"));
+        assert_eq!(blocks.last(), Some(&REVIEW));
+
+        let root = Fixture(temp_dir("first-run"));
+        let home = root.0.join("empty home");
+        fs::create_dir(&home).unwrap();
+        package_binary(&root.0);
+        let shell = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.current_dir(&home)
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .args(["-ec", script, "quickstart"]);
+            cmd
+        };
+        let setup = format!(
+            "sh < \"$1\"\n{ADD_PATH}\ntest \"$(command -v sekiwake)\" = \"$HOME/.local/bin/sekiwake\"\n{DEMO}\nsekiwake runs"
+        );
+        let demo = success(
+            shell(&setup)
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
+                .env(
+                    "SEKIWAKE_RELEASES_URL",
+                    format!("file://{}", root.0.display()),
+                )
+                .env("SEKIWAKE_VERSION", env!("CARGO_PKG_VERSION"))
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            demo.lines().any(|s| s.starts_with("#1 ")
+                && s.contains("3 finding(s)")
+                && s.contains("demo-repo")),
+            "{demo}"
+        );
+
+        let app = root.0.join("my-app");
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("palette.js"),
+            "export const color = 'quickstart_blue';\n",
+        )
+        .unwrap();
+        let turns = vec![
+            tool_turn(
+                "save_threat_model",
+                "t",
+                json!({"content":"One static palette."}),
+            ),
+            MockTurn::text("Saved."),
+            intent_turn("p", "Read the palette", "palette.js"),
+            MockTurn::text("Dispatched."),
+            tool_turn("read_file", "r", json!({"file_path":"palette.js"})),
+            tool_turn(
+                "record_finding",
+                "f",
+                json!({
+                    "name":"Quickstart palette note", "severity":"info", "vuln_class":"fixture",
+                    "file_path":"palette.js", "line_start":1, "line_end":1,
+                    "summary":"The sample uses a constant color.", "counterevidence":"A static test value.",
+                    "report_md":"Synthetic note for the first run."
+                }),
+            ),
+            MockTurn::text("Done."),
+            tool_turn("finish_review", "end", json!({"reason":"All files read."})),
+            MockTurn::text("Review complete."),
+            MockTurn::text(r#"{"patterns":[]}"#),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let mut child = shell(&format!("{ADD_PATH}\nexec {REVIEW}"))
+            .env("ANTHROPIC_BASE_URL", address)
+            .env("ANTHROPIC_API_KEY", "test-only")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let adapter = tokio::spawn(serve_turns(listener, turns));
+        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+            while child.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if finished.is_err() {
+            let _ = child.kill();
+        }
+        let result = child.wait_with_output().unwrap();
+        adapter.abort();
+        let served = adapter.await;
+        let output = success(result);
+        served.unwrap();
+        assert!(
+            output.contains("run #2") && output.contains("Quickstart palette note"),
+            "{output}"
+        );
+        let saved = success(
+            shell(&format!("{ADD_PATH}\nsekiwake runs\nsekiwake report 2"))
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            saved.lines().any(|s| s.starts_with("#2 ")
+                && s.contains("completed")
+                && s.contains("1 finding(s)")
+                && s.contains("my-app")),
+            "{saved}"
+        );
+        assert!(
+            saved.contains("Quickstart palette note") && saved.contains("palette.js"),
+            "{saved}"
+        );
+    }
+}
+
 /// Runs install.sh against release files in `root` as if on the given system. No network.
 #[cfg(unix)]
 fn run_installer(

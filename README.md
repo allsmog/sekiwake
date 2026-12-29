@@ -22,14 +22,18 @@ then **replay the proof after a fix for $0 in model costs**.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/allsmog/sekiwake/main/install.sh | sh
-sekiwake demo             # Save a sample run and look around: free, no API key
-sekiwake ../my-app        # Review a repository: paid, needs an API key
+export PATH="$HOME/.local/bin:$PATH"
+sekiwake demo
 ```
 
 The installer supports macOS and Linux (glibc 2.31 or newer). It checks the
 download against the release checksums and puts one program in `~/.local/bin`.
-Run it again to upgrade. Set `SEKIWAKE_INSTALL_DIR` to use another folder, or
-`SEKIWAKE_VERSION` to pick a release. Releases also publish Windows binaries
+The export adds that folder to your current terminal. Add the same line to
+your shell profile for future terminals. If you set `SEKIWAKE_INSTALL_DIR`,
+use that folder in the export instead. The demo is free and needs no API key.
+
+Run the installer again to upgrade, or set `SEKIWAKE_VERSION` to pick a
+release. Releases also publish Windows binaries
 (`x86_64-pc-windows-msvc` `.zip`), a Homebrew formula (`sekiwake.rb`), a
 CycloneDX 1.5 JSON SBOM (`sekiwake-<tag>.cdx.json`), and Sigstore provenance
 attestations. With Rust 1.96+ you can build from source instead:
@@ -47,14 +51,19 @@ operator-configured failover, add `~/.sekiwake/config.toml` and pass
 Replace `../my-app` with a repository you have permission to review.
 Starting a review sends code to the selected provider and incurs model charges.
 
+```bash
+sekiwake ../my-app
+```
+
 The first run reviews source only. In a terminal, Sekiwake opens an interactive
 view where you can inspect active workers, pause (`p`), send steering guidance
 (`s`), or cancel a worker (`x`). Add `--plain` for a summary with the run ID,
 file paths, line numbers, and proof status. The default limit is 300 model turns
 for the whole run.
 
-If a review stops early, at its limit, with Ctrl-C, or because the computer shut
-down, run the same command with `--continue`. It keeps what is done and does the rest.
+You can resume an interrupted review in v0.5.0 and later. Check for
+`--continue` in `sekiwake --help`, then repeat the review command with that
+flag. Runs started with the v0.4.0 release or earlier cannot resume.
 
 ## Commands
 
@@ -64,7 +73,7 @@ down, run the same command with `--continue`. It keeps what is done and does the
 | `sekiwake open [RUN]` | Open a saved run in the terminal UI. Without a number, the latest run. |
 | `sekiwake runs` | List saved runs. |
 | `sekiwake verify RUN` | Try to prove findings, with `--url` or `--twin` (paid). |
-| `sekiwake replay RUN` | Recheck saved proofs (free). Add `--assert-fixed` to fail unless every bug is fixed. |
+| `sekiwake replay RUN` | Recheck saved proofs (free). `--assert-fixed` fails if there are no saved proofs or any proof fails to verify a fix. It skips findings with only source evidence. |
 | `sekiwake report RUN` | Export as Markdown, or with `--format html` or `--format sarif`. |
 | `sekiwake ui` | Open the web workbench. |
 | `sekiwake mcp` | Serve saved runs, diff reviews, and proof checks to coding agents. |
@@ -316,7 +325,7 @@ These belong to a review, `sekiwake <repo>`:
 | `--diff <RANGE>`, `--staged` | Focus review on files changed in a git diff range or staged changes while keeping full-repo symbol resolution. |
 | `--allow-host <HOST>` | Allowlist an exact non-loopback or HTTPS target host for `--url` (repeatable; no wildcards). |
 | `--auth-profile <NAME>` | Load encrypted role credentials from `sekiwake auth-profile` into the verification vault. |
-| `--continue[=RUN]` | Go on with the last run of this command if it did not finish, or with the run of that number. Use the same options as before. The limits count from here, so each `--continue` can spend up to them again. Files that changed since are read again. |
+| `--continue[=RUN]` | Available in v0.5.0 and later. Go on with the last run of this command if it did not finish, or with the run of that number. Use the same options as before. The limits count from here, so each `--continue` can spend up to them again. Files that changed since are read again. |
 | `--limit <TURNS>` | Cap model turns across the whole run, every phase included (default `300`). 5% is held back to save results. When the sweep starts, it leaves a third of what is left for the checks, also under `--max-cost` and `--max-tokens`. |
 | `--workers <N>` | Run 1 to 8 workers in parallel (default `4`). A planning round has at most 4 investigations, so values above 4 only speed up the sweep and verification passes. |
 | `--max-cost <USD>`, `--max-tokens <N>` | Cap estimated spend or token usage, checked before every model call, with a 5% reserve to save results. Calls already running can go slightly over. `--max-cost` works with priced Anthropic/OpenAI models and profiles with custom per-million-token prices; use `--max-tokens` for unpriced models. |

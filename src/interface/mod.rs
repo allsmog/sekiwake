@@ -297,7 +297,8 @@ struct ReplayArgs {
     /// Run number, as listed by `sekiwake runs`.
     run: i64,
 
-    /// Fail unless every saved proof now shows its bug as fixed.
+    /// Require at least one saved proof and a verified fix for every saved proof.
+    /// Findings with only source evidence do not count.
     #[arg(long)]
     assert_fixed: bool,
 
