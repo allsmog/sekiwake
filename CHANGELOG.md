@@ -2,6 +2,11 @@
 
 Each release gets an entry a user can read: what changed for them and why.
 
+## Unreleased
+
+- **Use the installed command right away.** The quickstart adds the default
+  install folder to the current terminal before the free demo.
+
 ## v0.5.0
 
 Released on 2026-12-29.
